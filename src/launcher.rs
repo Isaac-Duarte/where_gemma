@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{CursorBlink, Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -38,6 +38,9 @@ pub fn style_theme(cx: &mut App) {
     let theme = gpui_kit::component::Theme::global_mut(cx);
     theme.window_radius = px(RADIUS);
     theme.tokens.background = glass().into();
+    // An idle launcher draws nothing: the caret stops blinking, too.
+    theme.cursor_blink = CursorBlink::default().with_idle_timeout(Duration::from_secs(5));
+    gpui_kit::component::Theme::sync_base(cx);
 }
 
 fn glass() -> Hsla {
@@ -221,11 +224,19 @@ impl Launcher {
                 close(window, cx);
             }
         });
-        // Repaint the indexing status while it runs.
+        // Repaint the indexing status when it changes.
         let _ticker = cx.spawn(async move |this, cx| {
+            let mut last = String::new();
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let changed = this.update(cx, |this, cx| {
+                    let line = this.core.status_line();
+                    if line != last {
+                        last = line;
+                        cx.notify();
+                    }
+                });
+                if changed.is_err() {
                     break;
                 }
             }
