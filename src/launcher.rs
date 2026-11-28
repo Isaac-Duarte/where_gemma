@@ -1,13 +1,16 @@
-//! The launcher: a dark glass panel with a query field, ranked results and a preview.
+//! The launcher: a layer-shell panel anchored in the top part of the screen. It
+//! opens as a search bar and grows into results and a preview when there are any.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
+use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -18,13 +21,23 @@ actions!(launcher, [SelectNext, SelectPrev, Close]);
 const CONTEXT: &str = "Launcher";
 const DEBOUNCE: Duration = Duration::from_millis(120);
 
-const WINDOW_RADIUS: f32 = 14.;
+const PANEL_W: f32 = 760.;
+const BAR_H: f32 = 64.;
+const FULL_H: f32 = 500.;
+/// gpui-kit's client frame margin for its shadow (`window_border::SHADOW_SIZE`); layer
+/// surfaces get the frame too, since they have no server-side decorations.
+const PAD: f32 = 20.;
+const RADIUS: f32 = 14.;
+const EXCERPT_LEN: usize = 700;
+const CONTEXT_BEFORE: usize = 160;
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
-/// Makes the kit's client-side frame and root surface the launcher's glass panel,
-/// so the frame's rounded border and the content share one radius.
+/// Makes the kit's client frame and root surface the launcher's rounded glass panel.
 pub fn style_theme(cx: &mut App) {
     let theme = gpui_kit::component::Theme::global_mut(cx);
-    theme.window_radius = px(WINDOW_RADIUS);
+    theme.window_radius = px(RADIUS);
     theme.tokens.background = glass().into();
 }
 
@@ -54,39 +67,92 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-struct OpenLauncher(Option<AnyWindowHandle>);
+#[derive(Clone)]
+struct OpenLauncher(Option<(AnyWindowHandle, Entity<Launcher>)>);
 impl Global for OpenLauncher {}
+
+/// Layer surfaces get the kit's frame without its shadow margin; plain windows keep it.
+fn outer_size(expanded: bool, layer: bool) -> Size<Pixels> {
+    let h = if expanded { FULL_H } else { BAR_H };
+    let pad = if layer { 0. } else { 2. * PAD };
+    size(px(PANEL_W + pad), px(h + pad))
+}
+
+/// The open launcher, if its window still exists.
+fn current(cx: &mut App) -> Option<(AnyWindowHandle, Entity<Launcher>)> {
+    let (handle, launcher) = cx.try_global::<OpenLauncher>()?.0.clone()?;
+    handle.update(cx, |_, _, _| ()).ok()?;
+    Some((handle, launcher))
+}
 
 /// Opens the launcher, or closes it if it is open.
 pub fn toggle(core: Arc<Core>, cx: &mut App) {
-    if let Some(handle) = cx.try_global::<OpenLauncher>().and_then(|o| o.0) {
-        cx.set_global(OpenLauncher(None));
-        if handle
-            .update(cx, |_, window, _| window.remove_window())
-            .is_ok()
-        {
-            return;
+    match current(cx) {
+        Some((handle, _)) => {
+            cx.set_global(OpenLauncher(None));
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        None => {
+            open(core, cx);
         }
     }
-    let options = WindowOptions {
+}
+
+/// Opens the launcher (if needed) with `query` typed in.
+pub fn find(core: Arc<Core>, query: String, cx: &mut App) {
+    let Some((handle, launcher)) = current(cx).or_else(|| open(core, cx)) else {
+        return;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        launcher.update(cx, |l, cx| {
+            l.input.update(cx, |i, cx| i.set_value(query, window, cx));
+            l.search_text(cx);
+        })
+    });
+}
+
+fn open(core: Arc<Core>, cx: &mut App) -> Option<(AnyWindowHandle, Entity<Launcher>)> {
+    let top = cx
+        .primary_display()
+        .map_or(px(200.), |d| d.bounds().size.height * 0.2);
+    let options = |kind: WindowKind, layer: bool, cx: &App| WindowOptions {
+        kind,
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(860.), px(520.)),
+            outer_size(false, layer),
             cx,
         ))),
         titlebar: None,
-        // Not Blurred: KWin 6.8 offsets the blur region by the shadow inset of client-side frames.
         window_background: WindowBackgroundAppearance::Transparent,
-        window_decorations: Some(WindowDecorations::Client),
         app_id: Some("where-gemma".into()),
         is_resizable: false,
         ..Default::default()
     };
-    match gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Launcher::new(core, window, cx))
-    }) {
-        Ok((handle, _)) => cx.set_global(OpenLauncher(Some(handle))),
-        Err(e) => eprintln!("where-gemma: can't open launcher: {e:#}"),
+    // A layer surface can be placed (top-centered), stays above fullscreen apps and
+    // off the taskbar. Compositors without wlr-layer-shell get a plain window.
+    let layer = WindowKind::LayerShell(LayerShellOptions {
+        namespace: "where-gemma".into(),
+        layer: Layer::Overlay,
+        anchor: Anchor::TOP,
+        margin: Some((top, px(0.), px(0.), px(0.))),
+        keyboard_interactivity: KeyboardInteractivity::Exclusive,
+        ..Default::default()
+    });
+    let try_open = |kind: WindowKind, layer: bool, cx: &mut App| {
+        let core = core.clone();
+        gpui_kit::open_window(options(kind, layer, cx), cx, |window, cx| {
+            cx.new(|cx| Launcher::new(core, layer, window, cx))
+        })
+    };
+    match try_open(layer, true, cx).or_else(|_| try_open(WindowKind::Normal, false, cx)) {
+        Ok(opened) => {
+            cx.set_global(OpenLauncher(Some(opened.clone())));
+            Some(opened)
+        }
+        Err(e) => {
+            eprintln!("where-gemma: can't open launcher: {e:#}");
+            None
+        }
     }
 }
 
@@ -94,8 +160,15 @@ pub struct Launcher {
     core: Arc<Core>,
     input: Entity<InputState>,
     hits: Vec<Hit>,
+    /// The query the current `hits` answer, for highlighting.
+    query: String,
     selected: usize,
     generation: u64,
+    searching: bool,
+    /// The window height last requested, so `render` resizes only on change.
+    expanded: bool,
+    /// Opened as a layer surface (no frame shadow margin to size for).
+    layer: bool,
     /// "Similar to X" while searching by example, or the last error.
     note: Option<String>,
     scroll: ScrollHandle,
@@ -106,10 +179,9 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(core: Arc<Core>, layer: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search your files by meaning…   code: for code")
+            InputState::new(window, cx).placeholder("Search your files…   code: searches code")
         });
         input.update(cx, |input, cx| input.focus(window, cx));
         let _sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
@@ -117,7 +189,7 @@ impl Launcher {
             InputEvent::PressEnter { secondary, .. } => this.open_selected(*secondary, window, cx),
             _ => {}
         });
-        // Repaint the footer while indexing runs.
+        // Repaint the indexing status while it runs.
         let _ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -130,8 +202,12 @@ impl Launcher {
             core,
             input,
             hits: Vec::new(),
+            query: String::new(),
             selected: 0,
             generation: 0,
+            searching: false,
+            expanded: false,
+            layer,
             note: None,
             scroll: ScrollHandle::new(),
             thumbs: HashMap::new(),
@@ -142,7 +218,8 @@ impl Launcher {
 
     fn search_text(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value().trim().to_string();
-        self.run(cx, None, move |core| core.search(&query));
+        let q = query.clone();
+        self.run(cx, query, None, move |core| core.search(&q));
     }
 
     fn search_like(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -152,19 +229,25 @@ impl Launcher {
             .to_string_lossy()
             .into_owned();
         let path = path.to_path_buf();
-        self.run(cx, Some(format!("Similar to {name}")), move |core| {
-            core.search_like(&path)
-        });
+        self.run(
+            cx,
+            String::new(),
+            Some(format!("Similar to {name}")),
+            move |core| core.search_like(&path),
+        );
     }
 
     /// Debounced, latest-wins search on the background executor.
     fn run(
         &mut self,
         cx: &mut Context<Self>,
+        query: String,
         note: Option<String>,
         search: impl FnOnce(&Core) -> anyhow::Result<Vec<Hit>> + Send + 'static,
     ) {
         self.generation += 1;
+        self.searching = true;
+        cx.notify();
         let generation = self.generation;
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
@@ -183,9 +266,11 @@ impl Launcher {
                 if this.generation != generation {
                     return;
                 }
+                this.searching = false;
                 match res {
                     Ok(hits) => {
                         this.hits = hits;
+                        this.query = query;
                         this.note = note;
                     }
                     Err(e) => this.note = Some(format!("{e:#}")),
@@ -224,7 +309,14 @@ impl Launcher {
         }
     }
 
-    fn footer_status(&self) -> String {
+    /// Results, a note, or a finished search with nothing found all need the full panel.
+    fn wants_expanded(&self, cx: &App) -> bool {
+        !self.hits.is_empty()
+            || self.note.is_some()
+            || (!self.searching && !self.input.read(cx).value().trim().is_empty())
+    }
+
+    fn status(&self) -> String {
         let p = &self.core.progress;
         let (done, total) = (
             p.done.load(Ordering::Relaxed),
@@ -235,7 +327,7 @@ impl Launcher {
         } else if done < total {
             format!("Indexing {done} / {total}")
         } else {
-            format!("{} passages indexed", self.core.store.chunk_count())
+            format!("{} passages", self.core.store.chunk_count())
         }
     }
 }
@@ -246,26 +338,37 @@ fn close(window: &mut Window, cx: &mut App) {
 }
 
 impl Render for Launcher {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let expanded = self.wants_expanded(cx);
+        if expanded != self.expanded {
+            self.expanded = expanded;
+            window.resize(outer_size(expanded, self.layer));
+        }
         self.request_thumb(cx);
-        let rows: Vec<_> = self
-            .hits
-            .iter()
-            .enumerate()
-            .map(|(ix, hit)| self.row(ix, hit, cx))
-            .collect();
-        let list = v_flex()
-            .id("results")
-            .track_scroll(&self.scroll)
-            .overflow_y_scroll()
-            .w(px(380.))
-            .h_full()
-            .py_2()
-            .gap_0p5()
-            .children(rows)
-            .when(self.hits.is_empty(), |list| {
-                list.child(empty_state(self.input.read(cx).value().is_empty()))
+
+        let bar = h_flex()
+            .h(px(BAR_H))
+            .flex_none()
+            .px_5()
+            .gap_3()
+            .items_center()
+            .child(Icon::new(IconName::Search).size_5().text_color(muted()))
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&self.input).appearance(false).text_size(px(19.))),
+            )
+            .when(!expanded, |bar| {
+                bar.child(div().text_xs().text_color(muted()).child(self.status()))
             });
+        // Accent while a search runs, so the first (model-loading) query isn't silent.
+        let progress = div().h(px(1.)).w_full().bg(if self.searching {
+            accent(0.9)
+        } else if expanded {
+            hairline()
+        } else {
+            transparent_black()
+        });
 
         v_flex()
             .key_context(CONTEXT)
@@ -283,58 +386,87 @@ impl Render for Launcher {
             }))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(accent(0.08)))
             .size_full()
-            // The kit's root surface paints the glass and its frame rounds it (see `style_theme`).
-            .rounded(px(WINDOW_RADIUS))
+            .rounded(px(RADIUS))
             .text_color(text())
             .overflow_hidden()
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(hairline())
-                    .child(div().text_color(muted()).child("⌕"))
+            .child(bar)
+            .child(progress)
+            .when(expanded, |panel| {
+                panel
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
-                            .child(Input::new(&self.input).appearance(false)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(list)
-                    .child(self.preview()),
-            )
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_2()
-                    .gap_4()
-                    .border_t_1()
-                    .border_color(hairline())
-                    .text_xs()
-                    .text_color(muted())
-                    .child("↵ open")
-                    .child("ctrl ↵ reveal")
-                    .child("drop a file: find similar")
-                    .child(div().flex_1())
-                    .child(self.footer_status()),
-            )
+                            .min_h_0()
+                            .child(self.list(cx))
+                            .child(self.preview()),
+                    )
+                    .child(
+                        h_flex()
+                            .px_5()
+                            .py_2()
+                            .gap_4()
+                            .border_t_1()
+                            .border_color(hairline())
+                            .text_xs()
+                            .text_color(muted())
+                            .child("↵ open")
+                            .child("ctrl ↵ reveal")
+                            .child("drop a file to find similar")
+                            .child(div().flex_1())
+                            .child(self.status()),
+                    )
+            })
     }
 }
 
 impl Launcher {
-    fn row(&self, ix: usize, hit: &Hit, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let rows: Vec<_> = self
+            .hits
+            .iter()
+            .enumerate()
+            .map(|(ix, hit)| self.row(ix, hit, now, cx))
+            .collect();
+        v_flex()
+            .id("results")
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .w(px(330.))
+            .flex_none()
+            .h_full()
+            .py_2()
+            .gap_0p5()
+            .when(rows.is_empty(), |list| {
+                list.child(
+                    div()
+                        .px_5()
+                        .py_4()
+                        .text_sm()
+                        .text_color(muted())
+                        .child("No matches."),
+                )
+            })
+            .children(rows)
+    }
+
+    fn row(&self, ix: usize, hit: &Hit, now: i64, cx: &mut Context<Self>) -> Stateful<Div> {
         let name = hit
             .path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let dir = hit.path.parent().map(tilde).unwrap_or_default();
+        let mut detail = format!(
+            "{}  ·  {}",
+            hit.path.parent().map(tilde).unwrap_or_default(),
+            short_date(hit.mtime, now)
+        );
+        if let Some(loc) = loc_label(&hit.path, &hit.loc) {
+            detail = format!("{detail}  ·  {loc}");
+        }
         let (badge, hue) = badge(&hit.path);
         h_flex()
             .id(ix)
@@ -373,13 +505,7 @@ impl Launcher {
                             .truncate()
                             .child(name),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted())
-                            .truncate()
-                            .child(format!("{dir}  ·  {}", hit.loc)),
-                    ),
+                    .child(div().text_xs().text_color(muted()).truncate().child(detail)),
             )
     }
 
@@ -412,8 +538,9 @@ impl Launcher {
             .flex_1()
             .min_w_0()
             .h_full()
-            .p_4()
-            .gap_2()
+            .px_5()
+            .py_4()
+            .gap_1()
             .border_l_1()
             .border_color(hairline());
         let Some(hit) = self.hits.get(self.selected) else {
@@ -425,17 +552,32 @@ impl Launcher {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        let mut meta = format!("Modified {}", long_date(hit.mtime));
+        if let Ok(m) = std::fs::metadata(&hit.path) {
+            meta = format!("{meta}  ·  {}", human_size(m.len()));
+        }
+        if let Some(loc) = loc_label(&hit.path, &hit.loc) {
+            meta = format!("{meta}  ·  {loc}");
+        }
         let thumb = self
             .thumbs
             .get(&(hit.path.clone(), hit.loc.clone()))
             .cloned()
             .flatten();
+        let code = crate::extract::is_code(&hit.path);
         // For images and video frames the picture is the content; the text is only the name.
         let media_only = thumb.is_some()
             && crate::extract::modality(&hit.path) != Some(crate::embed::Modality::Text);
+        let (passage, ranges) = excerpt(&hit.text, &self.query, code);
+        let mark = HighlightStyle {
+            color: Some(hsla(212. / 360., 0.95, 0.8, 1.)),
+            background_color: Some(accent(0.22)),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
         pane.child(
             div()
-                .text_lg()
+                .text_base()
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate()
                 .child(name),
@@ -447,22 +589,13 @@ impl Launcher {
                 .truncate()
                 .child(tilde(&hit.path)),
         )
-        .child(
-            h_flex()
-                .gap_2()
-                .text_xs()
-                .child(chip(hit.loc.clone()))
-                .child(chip(format!(
-                    "match {:.0}%",
-                    (hit.score.clamp(0., 1.) * 100.)
-                ))),
-        )
+        .child(div().text_xs().text_color(muted()).child(meta))
         .when_some(thumb, |pane, path| {
             pane.child(
                 img(path)
-                    .mt_2()
+                    .mt_3()
                     .w_full()
-                    .h(px(if media_only { 300. } else { 180. }))
+                    .h(px(if media_only { 300. } else { 170. }))
                     .object_fit(ObjectFit::Contain)
                     .rounded(px(8.)),
             )
@@ -470,39 +603,128 @@ impl Launcher {
         .when(!media_only, |pane| {
             pane.child(
                 div()
-                    .mt_2()
+                    .mt_3()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(hsla(0., 0., 0., 0.25))
-                    .text_xs()
-                    .font_family("monospace")
+                    .text_sm()
+                    .line_height(relative(1.55))
                     .text_color(hsla(0., 0., 1., 0.78))
-                    .child(hit.text.trim().to_string()),
+                    .when(code, |d| d.font_family("monospace").text_xs())
+                    .child(
+                        StyledText::new(passage)
+                            .with_highlights(ranges.into_iter().map(|r| (r, mark))),
+                    ),
             )
         })
     }
 }
 
-fn chip(label: String) -> impl IntoElement {
-    div()
-        .px_2()
-        .py_0p5()
-        .rounded(px(5.))
-        .bg(hsla(0., 0., 1., 0.07))
-        .text_color(muted())
-        .child(label)
+/// The part of `text` around the first query word, with every query-word occurrence
+/// as a byte range. Whitespace is collapsed for prose; code keeps its lines.
+fn excerpt(text: &str, query: &str, keep_lines: bool) -> (String, Vec<Range<usize>>) {
+    let body = if keep_lines {
+        text.trim().to_string()
+    } else {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let words: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2)
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    // ASCII lowercasing keeps byte offsets aligned with the original.
+    let lower = body.to_ascii_lowercase();
+    let first = words
+        .iter()
+        .filter_map(|w| lower.find(w.as_str()))
+        .min()
+        .unwrap_or(0);
+    let mut start = floor_char(&body, first.saturating_sub(CONTEXT_BEFORE));
+    if start > 0 {
+        start = body[start..].find(' ').map_or(start, |i| start + i + 1);
+    }
+    let end = floor_char(&body, (start + EXCERPT_LEN).min(body.len()));
+    let out = format!(
+        "{}{}{}",
+        if start > 0 { "… " } else { "" },
+        &body[start..end],
+        if end < body.len() { " …" } else { "" }
+    );
+    let lo = out.to_ascii_lowercase();
+    let mut ranges = Vec::new();
+    for w in &words {
+        let mut i = 0;
+        while let Some(p) = lo[i..].find(w.as_str()) {
+            ranges.push(i + p..i + p + w.len());
+            i += p + w.len();
+        }
+    }
+    ranges.sort_by_key(|r| r.start);
+    ranges.dedup_by(|later, kept| later.start < kept.end);
+    (out, ranges)
 }
 
-fn empty_state(no_query: bool) -> impl IntoElement {
-    let msg = if no_query {
-        "Type what you're looking for, the way you'd describe it."
+fn floor_char(s: &str, mut i: usize) -> usize {
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Where in the file a hit is, when that helps: pages, slides, timestamps, code lines.
+fn loc_label(path: &Path, loc: &str) -> Option<String> {
+    if let Some(n) = loc.strip_prefix('L') {
+        return crate::extract::is_code(path).then(|| format!("line {n}"));
+    }
+    if let Some(n) = loc.strip_prefix('p').filter(|n| n.parse::<u32>().is_ok()) {
+        return Some(format!("page {n}"));
+    }
+    (loc != "image" && !loc.is_empty()).then(|| loc.to_string())
+}
+
+/// (year, month 1-12, day) of a unix day number (Howard Hinnant's civil_from_days).
+fn civil(days: i64) -> (i64, usize, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m as usize, d)
+}
+
+// shortcut: dates are UTC, so a file saved late in the evening can show the next day; use the local offset if that matters.
+fn short_date(mtime: i64, now: i64) -> String {
+    let (y, m, d) = civil(mtime.div_euclid(86_400));
+    let (ny, _, _) = civil(now.div_euclid(86_400));
+    if y == ny {
+        format!("{} {d}", MONTHS[m - 1])
     } else {
-        "No matches yet."
-    };
-    div().px_4().py_6().text_sm().text_color(muted()).child(msg)
+        format!("{} {y}", MONTHS[m - 1])
+    }
+}
+
+fn long_date(mtime: i64) -> String {
+    let (y, m, d) = civil(mtime.div_euclid(86_400));
+    format!("{} {d}, {y}", MONTHS[m - 1])
+}
+
+fn human_size(bytes: u64) -> String {
+    let mut v = bytes as f64;
+    for unit in ["B", "KB", "MB", "GB"] {
+        if v < 1024. || unit == "GB" {
+            return if unit == "B" {
+                format!("{bytes} B")
+            } else {
+                format!("{v:.1} {unit}")
+            };
+        }
+        v /= 1024.;
+    }
+    unreachable!()
 }
 
 /// Short type label and hue for the result badge.
@@ -531,5 +753,63 @@ fn tilde(path: &Path) -> String {
     match std::env::var("HOME") {
         Ok(home) if s.starts_with(&home) => format!("~{}", &s[home.len()..]),
         _ => s.into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: the gpui glob would shadow `#[test]`.
+    use super::{civil, excerpt, human_size, loc_label, long_date, short_date};
+    use std::path::Path;
+
+    #[test]
+    fn excerpt_centers_on_the_match_and_marks_words() {
+        let text = format!(
+            "{} The dentist invoice is due.  Pay the Dentist soon.",
+            "filler ".repeat(100)
+        );
+        let (out, ranges) = excerpt(&text, "dentist bill", false);
+        assert!(out.starts_with("… "));
+        assert!(out.contains("The dentist invoice"));
+        let marked: Vec<&str> = ranges.iter().map(|r| &out[r.clone()]).collect();
+        assert_eq!(marked, ["dentist", "Dentist"]);
+        assert!(!out.contains("  "), "prose whitespace is collapsed");
+    }
+
+    #[test]
+    fn excerpt_without_a_keyword_starts_at_the_top() {
+        let (out, ranges) = excerpt("héllo wörld\n  next", "xyz", true);
+        assert_eq!(out, "héllo wörld\n  next");
+        assert!(ranges.is_empty());
+    }
+
+    #[test]
+    fn dates_and_sizes() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(20_515), (2026, 3, 3));
+        let now = 1_795_000_000; // 2026-11-17
+        assert_eq!(short_date(1_772_500_000, now), "Mar 3");
+        assert_eq!(short_date(1_741_000_000, now), "Mar 2025");
+        assert_eq!(long_date(1_772_500_000), "Mar 3, 2026");
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(12_800), "12.5 KB");
+    }
+
+    #[test]
+    fn locations_only_when_useful() {
+        assert_eq!(loc_label(Path::new("a.md"), "L199"), None);
+        assert_eq!(
+            loc_label(Path::new("a.rs"), "L12").as_deref(),
+            Some("line 12")
+        );
+        assert_eq!(
+            loc_label(Path::new("a.pdf"), "p3").as_deref(),
+            Some("page 3")
+        );
+        assert_eq!(
+            loc_label(Path::new("a.mp4"), "01:30").as_deref(),
+            Some("01:30")
+        );
+        assert_eq!(loc_label(Path::new("a.jpg"), "image"), None);
     }
 }

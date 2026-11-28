@@ -32,6 +32,7 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
 
 ```sh
 where-gemma                  # open the launcher; run again to toggle it
+where-gemma find "tax forms" # open the launcher with a query typed in
 where-gemma index            # bring the index up to date once and exit
 where-gemma search "dentist invoice from last spring"
 where-gemma search "code: retry with exponential backoff"

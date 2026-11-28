@@ -1,6 +1,7 @@
 //! where-gemma: find files by meaning with EmbeddingGemma 2 on lily.
 //!
 //! `where-gemma`            open the launcher (or toggle it if already running)
+//! `where-gemma find Q`     open the launcher with Q typed in
 //! `where-gemma index`      bring the index up to date once, then exit
 //! `where-gemma search Q`   print results for Q (prefix `code:` for the code index)
 //! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
@@ -174,32 +175,40 @@ fn main() -> Result<()> {
                 println!("{:.3}  {}  {}", hit.score, hit.path.display(), hit.loc);
             }
         }
-        None => gui()?,
+        None => gui(None)?,
+        Some("find") => gui(Some(args[1..].join(" ")))?,
         Some(_) => {
-            eprintln!("usage: where-gemma [index | search QUERY | eval [DIR]]");
+            eprintln!("usage: where-gemma [find QUERY | index | search QUERY | eval [DIR]]");
             std::process::exit(2);
         }
     }
     Ok(())
 }
 
-fn gui() -> Result<()> {
+/// Messages to the running instance: `toggle`, or `find <query>`.
+fn gui(query: Option<String>) -> Result<()> {
     let sock = socket_path();
-    // Already running: ask that instance to toggle its launcher (bind this to a KDE shortcut).
+    // Already running: hand the request to that instance (bind `where-gemma` to a KDE shortcut).
     if let Ok(mut s) = UnixStream::connect(&sock) {
-        s.write_all(b"toggle")?;
+        let msg = query.map_or("toggle".to_string(), |q| format!("find {q}"));
+        s.write_all(msg.as_bytes())?;
         return Ok(());
     }
     let _ = std::fs::remove_file(&sock);
     let listener =
         UnixListener::bind(&sock).with_context(|| format!("binding {}", sock.display()))?;
-    let (toggles_tx, toggles) = async_channel::unbounded::<()>();
+    // `None` toggles; `Some(query)` opens with the query.
+    let (requests_tx, requests) = async_channel::unbounded::<Option<String>>();
     std::thread::spawn(move || {
         for mut conn in listener.incoming().flatten() {
-            let mut buf = [0u8; 16];
-            if conn.read(&mut buf).is_ok_and(|n| &buf[..n] == b"toggle")
-                && toggles_tx.send_blocking(()).is_err()
-            {
+            let mut msg = String::new();
+            let _ = (&mut conn).take(4096).read_to_string(&mut msg);
+            let req = match msg.strip_prefix("find ") {
+                Some(q) => Some(q.to_string()),
+                None if msg == "toggle" => None,
+                None => continue,
+            };
+            if requests_tx.send_blocking(req).is_err() {
                 break;
             }
         }
@@ -212,19 +221,27 @@ fn gui() -> Result<()> {
         core.progress.clone(),
     );
 
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
-        launcher::style_theme(cx);
-        launcher::init(cx);
-        launcher::toggle(core.clone(), cx);
-        cx.spawn(async move |cx| {
-            while toggles.recv().await.is_ok() {
-                let core = core.clone();
-                cx.update(|cx| launcher::toggle(core, cx));
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            launcher::style_theme(cx);
+            launcher::init(cx);
+            match query {
+                Some(q) => launcher::find(core.clone(), q, cx),
+                None => launcher::toggle(core.clone(), cx),
             }
-        })
-        .detach();
-    });
+            cx.spawn(async move |cx| {
+                while let Ok(req) = requests.recv().await {
+                    let core = core.clone();
+                    cx.update(|cx| match req {
+                        Some(q) => launcher::find(core, q, cx),
+                        None => launcher::toggle(core, cx),
+                    });
+                }
+            })
+            .detach();
+        });
     Ok(())
 }

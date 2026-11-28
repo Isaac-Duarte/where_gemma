@@ -49,6 +49,8 @@ pub struct Hit {
     pub loc: String,
     pub text: String,
     pub score: f32,
+    /// File modification time, unix seconds.
+    pub mtime: i64,
 }
 
 #[derive(Default)]
@@ -221,10 +223,10 @@ impl Store {
 
         let mut best: HashMap<String, Hit> = HashMap::new();
         let mut stmt = conn.prepare_cached(
-            "SELECT f.path, c.loc, c.text, c.vec, f.code FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id = ?1",
+            "SELECT f.path, c.loc, c.text, c.vec, f.code, f.mtime FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id = ?1",
         )?;
         for id in ids {
-            let Some((path, loc, text, vec, is_code)) = stmt
+            let Some((path, loc, text, vec, is_code, mtime)) = stmt
                 .query_row([id], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -232,6 +234,7 @@ impl Store {
                         r.get(2)?,
                         r.get::<_, Vec<u8>>(3)?,
                         r.get::<_, bool>(4)?,
+                        r.get::<_, i64>(5)?,
                     ))
                 })
                 .ok()
@@ -255,6 +258,7 @@ impl Store {
                         loc,
                         text,
                         score,
+                        mtime,
                     },
                 );
             }
