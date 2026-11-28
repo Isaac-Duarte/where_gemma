@@ -1,0 +1,103 @@
+//! EmbeddingGemma 2 on lily, owned by one thread. The model loads on the first
+//! request and is dropped after `IDLE` without requests, freeing GPU memory.
+
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow};
+use lily::embeddinggemma2::model::EmbeddingGemma2Model;
+use lily::metal::MetalContext;
+
+pub const DIMS: usize = 768;
+const IDLE: Duration = Duration::from_secs(180);
+/// lily packs up to 4096 tokens per GPU pass; callers keep each text well under that.
+const MAX_PACK_TOKENS: usize = 4096;
+const MAX_BATCH: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Modality {
+    Text,
+    Image,
+    Audio,
+    Video,
+}
+
+/// shortcut: text only until lily exposes `EmbeddingGemma2Model::supports(Modality)`; then ask the model.
+pub fn supports(m: Modality) -> bool {
+    m == Modality::Text
+}
+
+pub fn query_prompt(q: &str) -> String {
+    format!("task: search result | query: {q}")
+}
+
+pub fn document_prompt(title: &str, text: &str) -> String {
+    format!("title: {title} | text: {text}")
+}
+
+type Job = (Vec<String>, mpsc::Sender<Result<Vec<Vec<f32>>>>);
+
+#[derive(Clone)]
+pub struct Embedder {
+    tx: mpsc::Sender<Job>,
+}
+
+impl Embedder {
+    pub fn spawn(model_path: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("embedder".into())
+            .spawn(move || {
+                let mut loaded = None;
+                loop {
+                    match rx.recv_timeout(IDLE) {
+                        Ok((texts, reply)) => {
+                            let res = (|| {
+                                if loaded.is_none() {
+                                    loaded = Some(load(&model_path)?);
+                                }
+                                let (ctx, model, sc) = loaded.as_mut().unwrap();
+                                let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                                Ok(model.embed_texts(ctx, sc, &refs, Some(DIMS), true)?.0)
+                            })();
+                            if res.is_err() {
+                                loaded = None; // a failed GPU pass may leave scratch state bad
+                            }
+                            let _ = reply.send(res);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => loaded = None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .expect("spawn embedder thread");
+        Self { tx }
+    }
+
+    /// Blocking: embeds already-prompted texts, L2-normalized, `DIMS` wide.
+    pub fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send((texts, reply))
+            .map_err(|_| anyhow!("embedder thread is gone"))?;
+        rx.recv().map_err(|_| anyhow!("embedder thread is gone"))?
+    }
+}
+
+fn load(
+    path: &std::path::Path,
+) -> Result<(
+    MetalContext,
+    EmbeddingGemma2Model,
+    lily::embeddinggemma2::model::Scratch,
+)> {
+    let ctx = MetalContext::new()?;
+    let model = EmbeddingGemma2Model::load(&ctx, path)
+        .with_context(|| format!("loading {}", path.display()))?;
+    let sc = model.new_scratch(&ctx, MAX_PACK_TOKENS, MAX_BATCH)?;
+    Ok((ctx, model, sc))
+}
