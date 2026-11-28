@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{CursorBlink, Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
@@ -21,8 +21,6 @@ const CONTEXT: &str = "Launcher";
 /// How long a search may run before the instant matches replace what's listed and the
 /// progress line moves. A warm model answers well inside it, so neither flickers.
 const GRACE: Duration = Duration::from_millis(100);
-/// The panel's grow and shrink.
-const GROW: Duration = Duration::from_millis(150);
 
 const PANEL_W: f32 = 760.;
 const BAR_H: f32 = 64.;
@@ -205,11 +203,10 @@ pub struct Launcher {
     next: Option<Job>,
     /// The running search has outlasted `GRACE`.
     slow: bool,
-    /// Whether the panel is (or is growing to be) full height.
+    /// Whether the panel is full height.
     expanded: bool,
-    /// The panel height last requested, and the transition it is on.
+    /// The panel height last requested, so the window is only resized on change.
     height: f32,
-    grow: Grow,
     /// "Similar to X" while searching by example, or the last error.
     note: Option<String>,
     scroll: ScrollHandle,
@@ -231,20 +228,6 @@ struct Job {
     query: String,
     note: Option<String>,
     search: Search,
-}
-
-struct Grow {
-    from: f32,
-    to: f32,
-    start: Instant,
-}
-
-impl Grow {
-    /// The height after `elapsed`, easing out.
-    fn at(&self, elapsed: Duration) -> f32 {
-        let left = 1. - (elapsed.as_secs_f32() / GROW.as_secs_f32()).min(1.);
-        (self.to - (self.to - self.from) * left.powi(3)).round()
-    }
 }
 
 /// Where the selection lands in new results: on the picked file if it is still listed.
@@ -304,11 +287,6 @@ impl Launcher {
             slow: false,
             expanded: false,
             height: BAR_H,
-            grow: Grow {
-                from: BAR_H,
-                to: BAR_H,
-                start: Instant::now(),
-            },
             note: None,
             scroll: ScrollHandle::new(),
             thumbs: HashMap::new(),
@@ -513,31 +491,13 @@ impl Launcher {
                 && !self.input.read(cx).value().trim().is_empty())
     }
 
-    /// Moves the window towards the wanted height. Frames are asked for only on the way.
-    fn animate_height(&mut self, window: &mut Window, cx: &App) {
+    /// Resizes the window in one step. Animating it a frame at a time stalled part-open on a
+    /// real Plasma session (fine in a nested KWin); don't reintroduce that untested on hardware.
+    fn fit_height(&mut self, window: &mut Window) {
         let to = if self.expanded { FULL_H } else { BAR_H };
-        if to != self.grow.to {
-            self.grow = Grow {
-                from: self.height,
-                to,
-                start: Instant::now(),
-            };
-        }
-        if self.height == to {
-            return;
-        }
-        let elapsed = if cx.reduce_motion() {
-            GROW
-        } else {
-            self.grow.start.elapsed()
-        };
-        let h = self.grow.at(elapsed);
-        if h != self.height {
-            self.height = h;
-            window.resize(outer_size(h, true));
-        }
-        if h != to {
-            window.request_animation_frame();
+        if self.height != to {
+            self.height = to;
+            window.resize(outer_size(to, true));
         }
     }
 
@@ -555,7 +515,7 @@ impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let expanded = self.wants_expanded(cx);
         self.expanded = expanded;
-        self.animate_height(window, cx);
+        self.fit_height(window);
         self.request_thumb(cx);
         self.update_preview(window, cx);
 
@@ -624,7 +584,6 @@ impl Render for Launcher {
             .child(bar)
             .child(progress)
             .when(expanded, |panel| {
-                // Laid out at full height from the first frame: growing reveals it.
                 let body = v_flex()
                     .h(px(FULL_H - BAR_H))
                     .flex_none()
@@ -1042,13 +1001,9 @@ fn tilde(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the gpui glob would shadow `#[test]`.
-    use super::{
-        BAR_H, FULL_H, GROW, Grow, civil, excerpt, human_size, loc_label, long_date, reselect,
-        short_date,
-    };
+    use super::{civil, excerpt, human_size, loc_label, long_date, reselect, short_date};
     use crate::store::Hit;
     use std::path::Path;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn the_picked_file_stays_selected() {
@@ -1064,18 +1019,6 @@ mod tests {
         assert_eq!(reselect(Some(Path::new("/b")), &hits), Some(1));
         assert_eq!(reselect(Some(Path::new("/gone")), &hits), None);
         assert_eq!(reselect(None, &hits), None);
-    }
-
-    #[test]
-    fn the_panel_eases_out_to_its_height() {
-        let grow = Grow {
-            from: BAR_H,
-            to: FULL_H,
-            start: Instant::now(),
-        };
-        assert_eq!(grow.at(Duration::ZERO), BAR_H);
-        assert!(grow.at(GROW / 2) > (BAR_H + FULL_H) / 2., "fast first");
-        assert_eq!(grow.at(GROW * 2), FULL_H);
     }
 
     #[test]
