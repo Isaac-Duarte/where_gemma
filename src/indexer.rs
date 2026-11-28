@@ -24,10 +24,19 @@ type Msg = Option<notify::Result<notify::Event>>;
 /// Changed paths remembered while paused; past this, the walk on resume is cheaper.
 const MAX_DIRTY: usize = 10_000;
 
+/// Passes smaller than this (a few saved files) show no progress ring or ETA.
+const SMALL_PASS: usize = 10;
+/// How far back the rate behind the ETA mostly looks. Long, because a video can take a hundred
+/// times as long as a note.
+const RATE_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// A pass must have run this long, and handled `SMALL_PASS` files, before it gets an ETA.
+const RATE_WARMUP: Duration = Duration::from_secs(30);
+
 /// Indexer status and controls, shared by the indexer, the power watcher, the launcher and the tray.
 pub struct Control {
     done: AtomicUsize,
     total: AtomicUsize,
+    rate: Mutex<Rate>,
     /// Backing off because the model can't be used.
     waiting: AtomicBool,
     state: Mutex<State>,
@@ -48,8 +57,55 @@ pub struct Status {
     /// Files handled out of `total` in the current pass.
     pub done: usize,
     pub total: usize,
+    /// Time left in the pass; `None` until there's enough to judge by.
+    pub eta: Option<Duration>,
     /// Waiting to try the GPU again.
     pub waiting: bool,
+}
+
+impl Status {
+    /// Percent (0 to 99) through a pass worth showing progress for: running, and more than a few
+    /// files.
+    pub fn progress(&self) -> Option<u8> {
+        let running = !self.waiting && matches!(self.mode, Mode::Full | Mode::Light);
+        (running && self.total >= SMALL_PASS && self.done < self.total)
+            .then(|| (self.done * 100 / self.total) as u8)
+    }
+}
+
+/// Files per second in the current pass, exponentially weighted by time, so batches that finish
+/// together and one slow file both average out.
+struct Rate {
+    last: Instant,
+    ran: Duration,
+    files: f64,
+    secs: f64,
+}
+
+impl Rate {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: now,
+            ran: Duration::ZERO,
+            files: 0.,
+            secs: 0.,
+        }
+    }
+
+    /// One more file is done.
+    fn step(&mut self, now: Instant) {
+        let dt = now.saturating_duration_since(self.last);
+        let keep = (-dt.as_secs_f64() / RATE_WINDOW.as_secs_f64()).exp();
+        self.files = self.files * keep + 1.;
+        self.secs = self.secs * keep + dt.as_secs_f64();
+        self.ran += dt;
+        self.last = now;
+    }
+
+    fn left(&self, done: usize, total: usize) -> Option<Duration> {
+        (done >= SMALL_PASS && done < total && self.ran >= RATE_WARMUP)
+            .then(|| Duration::from_secs_f64((total - done) as f64 * self.secs / self.files))
+    }
 }
 
 impl Default for Control {
@@ -58,6 +114,7 @@ impl Default for Control {
         Self {
             done: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
+            rate: Mutex::new(Rate::new(Instant::now())),
             waiting: AtomicBool::new(false),
             state: Mutex::new(State {
                 power: Power::default(),
@@ -73,11 +130,14 @@ impl Default for Control {
 impl Control {
     pub fn status(&self) -> Status {
         let s = self.state.lock().unwrap();
+        let done = self.done.load(Ordering::Relaxed);
+        let total = self.total.load(Ordering::Relaxed);
         Status {
             mode: s.mode,
             power: s.power,
-            done: self.done.load(Ordering::Relaxed),
-            total: self.total.load(Ordering::Relaxed),
+            done,
+            total,
+            eta: self.rate.lock().unwrap().left(done, total),
             waiting: self.waiting.load(Ordering::Relaxed),
         }
     }
@@ -88,6 +148,25 @@ impl Control {
 
     pub fn set_power(&self, power: Power) -> Mode {
         self.update(|s| s.power = power)
+    }
+
+    /// Starts counting a pass of `total` files. The rate starts over, so time spent paused,
+    /// waiting or idle never counts.
+    fn begin(&self, total: usize) {
+        *self.rate.lock().unwrap() = Rate::new(Instant::now());
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    fn step(&self) {
+        self.rate.lock().unwrap().step(Instant::now());
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Ends the pass, finished or cut short: nothing more is expected of it.
+    fn end(&self) {
+        let done = self.done.load(Ordering::Relaxed);
+        self.total.store(done, Ordering::Relaxed);
     }
 
     fn mode(&self) -> Mode {
@@ -274,13 +353,11 @@ impl Indexer<'_> {
         for gone in known.keys().filter(|p| !seen.contains(*p)) {
             self.store.remove(&self.conn, gone)?;
         }
-        self.ctl.done.store(0, Ordering::Relaxed);
-        self.ctl.total.store(todo.len(), Ordering::Relaxed);
+        self.ctl.begin(todo.len());
         for path in &todo {
             if self.ctl.mode() != Mode::Full {
                 self.flush()?;
-                let done = self.ctl.done.load(Ordering::Relaxed);
-                self.ctl.total.store(done, Ordering::Relaxed);
+                self.ctl.end();
                 return Ok(false);
             }
             self.index(path)?;
@@ -323,6 +400,12 @@ impl Indexer<'_> {
             });
         }
 
+        // Count the whole pass up front, so progress and ETA are of this pass alone.
+        changed.sort();
+        changed.dedup();
+        changed.retain(|p| self.changed(p));
+        self.ctl.begin(changed.len());
+
         let mut deferred = false;
         let mut rest = changed.into_iter();
         while let Some(path) = rest.next() {
@@ -330,6 +413,7 @@ impl Indexer<'_> {
                 Mode::Full => {}
                 Mode::Light if extract::heavy(&path) => {
                     deferred = true;
+                    self.ctl.total.fetch_sub(1, Ordering::Relaxed);
                     continue;
                 }
                 Mode::Light => {}
@@ -339,12 +423,10 @@ impl Indexer<'_> {
                     break;
                 }
             }
-            if self.changed(&path) {
-                self.ctl.total.fetch_add(1, Ordering::Relaxed);
-                self.index(&path)?;
-            }
+            self.index(&path)?;
         }
         self.flush()?;
+        self.ctl.end();
         Ok(deferred)
     }
 
@@ -435,13 +517,12 @@ impl Indexer<'_> {
         if let Err(e) = res {
             if e.is::<Unavailable>() {
                 self.pending.clear();
-                let done = self.ctl.done.load(Ordering::Relaxed);
-                self.ctl.total.store(done, Ordering::Relaxed);
+                self.ctl.end();
                 return Err(e);
             }
             eprintln!("where-gemma: skip {}: {e:#}", path.display());
         }
-        self.ctl.done.fetch_add(1, Ordering::Relaxed);
+        self.ctl.step();
         Ok(())
     }
 }
@@ -579,6 +660,38 @@ mod tests {
     }
 
     #[test]
+    fn eta_waits_for_data_smooths_and_starts_over() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut r = Rate::new(start);
+        // A batch of 20 lands at once, 10 s in: too soon to say.
+        (0..20).for_each(|_| r.step(at(10)));
+        assert_eq!(r.left(20, 1000), None);
+        // A batch every 10 s: 2 files/s.
+        for t in 2..=6 {
+            (0..20).for_each(|_| r.step(at(t * 10)));
+        }
+        let left = |r: &Rate| r.left(120, 1120).unwrap().as_secs();
+        assert!((480..=500).contains(&left(&r)), "{}", left(&r));
+        // One 30 s file slows the estimate without taking it over (naively: 8 h).
+        r.step(at(90));
+        assert!((600..900).contains(&left(&r)), "{}", left(&r));
+        assert_eq!(r.left(1000, 1000), None);
+
+        // A new pass forgets the old one, and a pass cut short reads as finished.
+        let ctl = Control::default();
+        *ctl.rate.lock().unwrap() = r;
+        ctl.begin(100);
+        (0..SMALL_PASS).for_each(|_| ctl.step());
+        let s = ctl.status();
+        assert_eq!((s.progress(), s.eta), (Some(10), None));
+        ctl.end();
+        assert_eq!(ctl.status().progress(), None);
+        ctl.begin(2);
+        assert_eq!(ctl.status().progress(), None, "too small to show");
+    }
+
+    #[test]
     fn an_unavailable_model_skips_and_loses_nothing() {
         let dir = std::env::temp_dir().join(format!("wg-unavailable-{}", std::process::id()));
         let files = dir.join("files");
@@ -622,6 +735,9 @@ mod tests {
             ix.pass(&roots, &mut rescan, &mut dirty).unwrap();
             assert_eq!(store.known(&ix.conn).unwrap().len(), 2);
             assert!(!rescan && dirty.is_empty());
+            // Counts are of the last pass alone; after a walk that's the (empty) changed files.
+            let n = if walk { 0 } else { 2 };
+            assert_eq!((ctl.status().done, ctl.status().total), (n, n));
             store.remove(&ix.conn, &roots[0]).unwrap();
         }
         std::fs::remove_dir_all(&dir).unwrap();

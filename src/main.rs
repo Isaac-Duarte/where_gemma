@@ -24,6 +24,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 
@@ -91,7 +92,7 @@ impl Core {
         })
     }
 
-    /// One line for the tray and the launcher: the indexing mode, then progress.
+    /// One line for the tray and the launcher: the indexing mode, then progress and time left.
     pub fn status_line(&self) -> String {
         let s = self.control.status();
         if s.waiting && matches!(s.mode, Mode::Full | Mode::Light) {
@@ -105,7 +106,16 @@ impl Core {
             Mode::UserPaused => "Paused".into(),
         };
         if s.done < s.total {
-            format!("{mode} · indexing {} / {}", s.done, s.total)
+            let count = format!("{} / {}", thousands(s.done), thousands(s.total));
+            let mut line = match s.mode {
+                Mode::Full => format!("Indexing {count}"),
+                _ => format!("{mode} · indexing {count}"),
+            };
+            if s.progress().is_some() {
+                let left = s.eta.map_or_else(|| "estimating…".into(), time_left);
+                line = format!("{line} · {left}");
+            }
+            line
         } else {
             format!("{mode} · {} passages", self.store.chunk_count())
         }
@@ -161,6 +171,29 @@ impl Core {
             Some(path),
             RESULTS,
         )
+    }
+}
+
+/// `33796` as `33,796`.
+fn thousands(n: usize) -> String {
+    let mut s = n.to_string();
+    for i in (1..=s.len().saturating_sub(3)).rev().step_by(3) {
+        s.insert(i, ',');
+    }
+    s
+}
+
+/// Rounded coarsely, so the estimate holds still and doesn't promise more than it knows.
+fn time_left(left: Duration) -> String {
+    let min = left.as_secs_f64() / 60.;
+    if min < 1. {
+        "less than a minute left".into()
+    } else if min < 10. {
+        format!("about {min:.0} min left")
+    } else if min < 57.5 {
+        format!("about {:.0} min left", (min / 5.).round() * 5.)
+    } else {
+        format!("about {:.0} h left", (min / 60.).round().max(1.))
     }
 }
 
@@ -313,5 +346,23 @@ mod tests {
         }
         assert_eq!(Cmd::parse("bogus"), None);
         assert_eq!(Cmd::parse("quit"), None, "the socket can't quit the app");
+    }
+
+    #[test]
+    fn counts_and_time_left_read_well() {
+        let counts = [0, 999, 1000, 33_796, 1_234_567].map(thousands);
+        assert_eq!(counts, ["0", "999", "1,000", "33,796", "1,234,567"]);
+        let left =
+            [20, 200, 25 * 60 + 40, 58 * 60, 7000].map(|s| time_left(Duration::from_secs(s)));
+        assert_eq!(
+            left,
+            [
+                "less than a minute left",
+                "about 3 min left",
+                "about 25 min left",
+                "about 1 h left",
+                "about 2 h left",
+            ]
+        );
     }
 }

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{CursorBlink, Input, InputEvent, InputState};
+use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -518,8 +519,25 @@ impl Launcher {
         }
     }
 
-    fn status(&self) -> String {
-        self.note.clone().unwrap_or_else(|| self.core.status_line())
+    /// The note, or the indexing status with a ring while a pass of any size runs.
+    fn status(&self) -> Div {
+        let line = self.note.clone().unwrap_or_else(|| self.core.status_line());
+        let progress = self.core.control.status().progress();
+        h_flex()
+            .gap_2()
+            .items_center()
+            .when_some(progress.filter(|_| self.note.is_none()), |row, percent| {
+                // A new id per value: the ring jumps to it. Under one id it would animate there
+                // frame by frame.
+                row.child(
+                    ProgressCircle::new(("indexing", u64::from(percent)))
+                        .value(f32::from(percent))
+                        .color(accent(0.9))
+                        .accessibility_label("Indexing progress")
+                        .size(px(14.)),
+                )
+            })
+            .child(line)
     }
 }
 
