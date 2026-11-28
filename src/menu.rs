@@ -26,7 +26,7 @@ use crate::{Core, tray};
 
 actions!(tray_menu, [Next, Prev, Close]);
 const CONTEXT: &str = "TrayMenu";
-const WIDTH: f32 = 280.;
+const WIDTH: f32 = 320.;
 /// Between the panel and the bar or screen edge.
 const GAP: f32 = 6.;
 
