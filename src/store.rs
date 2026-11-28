@@ -254,7 +254,8 @@ impl Store {
         let keyword_hits: HashSet<i64> = fts(conn, words, false)?.into_iter().collect();
         ids.extend(&keyword_hits);
         let mut name_hits = HashSet::new();
-        let mut of_file = conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 LIMIT ?2")?;
+        let mut of_file =
+            conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 LIMIT ?2")?;
         for (file, path) in named(conn, words, code)?.into_iter().take(NAMED) {
             for id in of_file.query_map(params![file, NAMED_CHUNKS], |r| r.get(0))? {
                 ids.push(id?);
@@ -595,7 +596,10 @@ mod tests {
                 .collect()
         };
         // Name prefixes come first, then text prefixes; code stays apart.
-        assert_eq!(quick("Tax", false), ["tax_2024_checklist.md", "scan_0042.txt"]);
+        assert_eq!(
+            quick("Tax", false),
+            ["tax_2024_checklist.md", "scan_0042.txt"]
+        );
         assert_eq!(quick("tax che", false), ["tax_2024_checklist.md"]);
         assert_eq!(quick("dent", false), ["scan_0042.txt"]);
         assert_eq!(quick("tax", true), ["taxes.py"]);

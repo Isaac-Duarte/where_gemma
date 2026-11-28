@@ -18,7 +18,9 @@ use crate::store::Hit;
 
 actions!(launcher, [SelectNext, SelectPrev, Close]);
 const CONTEXT: &str = "Launcher";
-const DEBOUNCE: Duration = Duration::from_millis(120);
+/// How long a search may run before the instant matches replace what's listed and the
+/// progress line moves. A warm model answers well inside it, so neither flickers.
+const GRACE: Duration = Duration::from_millis(100);
 /// The panel's grow and shrink.
 const GROW: Duration = Duration::from_millis(150);
 
@@ -191,8 +193,18 @@ pub struct Launcher {
     /// The query the current `hits` answer, for highlighting.
     query: String,
     selected: usize,
+    /// The user moved the selection, so it follows that file through new results.
+    picked: bool,
+    /// Counts searches asked for; `answered` and `listed` are the newest one the model has
+    /// answered and the one `hits` came from.
     generation: u64,
-    searching: bool,
+    answered: u64,
+    listed: u64,
+    /// One model search runs at a time; only the latest waits behind it.
+    busy: bool,
+    next: Option<Job>,
+    /// The running search has outlasted `GRACE`.
+    slow: bool,
     /// Whether the panel is (or is growing to be) full height.
     expanded: bool,
     /// The panel height last requested, and the transition it is on.
@@ -201,10 +213,24 @@ pub struct Launcher {
     /// "Similar to X" while searching by example, or the last error.
     note: Option<String>,
     scroll: ScrollHandle,
-    /// Preview image per (path, loc): absent = not asked yet, `None` = rendering or none.
-    thumbs: HashMap<(PathBuf, String), Option<PathBuf>>,
+    /// Preview image per (path, loc): absent = not asked yet, `None` = rendering.
+    thumbs: HashMap<(PathBuf, String), Option<Option<PathBuf>>>,
+    /// What the preview pane shows: the selected hit, or the one before it while the
+    /// selected hit's image is still on the way.
+    shown: Option<(Hit, Option<PathBuf>)>,
     _subs: [Subscription; 2],
     _ticker: Task<()>,
+}
+
+/// A failed search: why, and what to list instead (`None` keeps the current results).
+type Failed = (String, Option<Vec<Hit>>);
+type Search = Box<dyn FnOnce(&Core) -> Result<Vec<Hit>, Failed> + Send>;
+
+struct Job {
+    generation: u64,
+    query: String,
+    note: Option<String>,
+    search: Search,
 }
 
 struct Grow {
@@ -219,6 +245,11 @@ impl Grow {
         let left = 1. - (elapsed.as_secs_f32() / GROW.as_secs_f32()).min(1.);
         (self.to - (self.to - self.from) * left.powi(3)).round()
     }
+}
+
+/// Where the selection lands in new results: on the picked file if it is still listed.
+fn reselect(picked: Option<&Path>, hits: &[Hit]) -> Option<usize> {
+    picked.and_then(|p| hits.iter().position(|h| h.path == p))
 }
 
 impl Launcher {
@@ -264,8 +295,13 @@ impl Launcher {
             hits: Vec::new(),
             query: String::new(),
             selected: 0,
+            picked: false,
             generation: 0,
-            searching: false,
+            answered: 0,
+            listed: 0,
+            busy: false,
+            next: None,
+            slow: false,
             expanded: false,
             height: BAR_H,
             grow: Grow {
@@ -276,6 +312,7 @@ impl Launcher {
             note: None,
             scroll: ScrollHandle::new(),
             thumbs: HashMap::new(),
+            shown: None,
             _subs: [_sub, blur],
             _ticker,
         }
@@ -283,8 +320,15 @@ impl Launcher {
 
     fn search_text(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value().trim().to_string();
+        if crate::parse_query(&query).1.is_empty() {
+            return self.clear(cx);
+        }
         let q = query.clone();
-        self.run(cx, query, None, move |core| core.search(&q));
+        let search = Box::new(move |core: &Core| {
+            core.search(&q)
+                .map_err(|e| (format!("{e:#}"), core.quick(&q).ok()))
+        });
+        self.run(cx, query, None, search);
     }
 
     fn search_like(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -294,63 +338,149 @@ impl Launcher {
             .to_string_lossy()
             .into_owned();
         let path = path.to_path_buf();
+        self.picked = false;
+        let search = Box::new(move |core: &Core| {
+            core.search_like(&path)
+                .map_err(|e| (format!("{e:#}"), None))
+        });
         self.run(
             cx,
             String::new(),
             Some(format!("Similar to {name}")),
-            move |core| core.search_like(&path),
+            search,
         );
     }
 
-    /// Debounced, latest-wins search on the background executor.
-    fn run(
-        &mut self,
-        cx: &mut Context<Self>,
-        query: String,
-        note: Option<String>,
-        search: impl FnOnce(&Core) -> anyhow::Result<Vec<Hit>> + Send + 'static,
-    ) {
+    fn clear(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
-        self.searching = true;
+        (self.answered, self.listed) = (self.generation, self.generation);
+        self.next = None;
+        self.hits.clear();
+        self.query.clear();
+        self.note = None;
+        self.picked = false;
+        self.slow = false;
         cx.notify();
+    }
+
+    fn searching(&self) -> bool {
+        self.answered < self.generation
+    }
+
+    /// Lists instant matches for a typed query, and queues the model's search.
+    fn run(&mut self, cx: &mut Context<Self>, query: String, note: Option<String>, search: Search) {
+        self.generation += 1;
         let generation = self.generation;
+        self.next = Some(Job {
+            generation,
+            query: query.clone(),
+            note,
+            search,
+        });
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(DEBOUNCE).await;
+            // With nothing to replace, or a model known to be slow, match at once. Else give
+            // the model `GRACE` first: when warm it answers, and this costs nothing.
+            let Ok(at_once) = this.update(cx, |this, _| this.hits.is_empty() || this.slow) else {
+                return;
+            };
+            if !at_once {
+                cx.background_executor().timer(GRACE).await;
+            }
             if this
-                .update(cx, |this, _| this.generation != generation)
+                .update(cx, |this, _| this.answered >= generation)
                 .unwrap_or(true)
             {
                 return;
             }
+            let q = query.clone();
+            let quick = cx
+                .background_executor()
+                .spawn(async move { core.quick(&q).unwrap_or_default() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // Only if newer than what's listed and the model hasn't got there first.
+                if generation > this.listed && generation > this.answered && !quick.is_empty() {
+                    this.apply(generation, quick, query);
+                    cx.notify();
+                }
+            });
+            if at_once {
+                cx.background_executor().timer(GRACE).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if generation > this.answered {
+                    this.slow = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        self.pump(cx);
+        cx.notify();
+    }
+
+    /// Starts the waiting model search, if none is running.
+    fn pump(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(job) = self.next.take() else {
+            return;
+        };
+        self.busy = true;
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let search = job.search;
             let res = cx
                 .background_executor()
                 .spawn(async move { search(&core) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
-                this.searching = false;
-                match res {
-                    Ok(hits) => {
-                        this.hits = hits;
-                        this.query = query;
-                        this.note = note;
+                this.busy = false;
+                // Results for an older query still beat a still older list.
+                if job.generation >= this.listed {
+                    this.answered = job.generation;
+                    this.slow &= this.searching();
+                    match res {
+                        Ok(hits) => {
+                            this.apply(job.generation, hits, job.query);
+                            this.note = job.note;
+                        }
+                        Err((why, instead)) => {
+                            if let Some(hits) = instead {
+                                this.apply(job.generation, hits, job.query);
+                            }
+                            this.note = Some(why);
+                        }
                     }
-                    Err(e) => this.note = Some(format!("{e:#}")),
+                    cx.notify();
                 }
-                this.selected = 0;
-                this.scroll.scroll_to_item(0);
-                cx.notify();
+                this.pump(cx);
             });
         })
         .detach();
     }
 
+    fn apply(&mut self, generation: u64, hits: Vec<Hit>, query: String) {
+        let was = self.hits.get(self.selected).map(|h| h.path.clone());
+        let found = reselect(was.as_deref().filter(|_| self.picked), &hits);
+        let ix = found.unwrap_or(0);
+        // Scroll only when the selection moves, so a wheel-scrolled list stays put.
+        if ix != self.selected || was.as_ref() != hits.get(ix).map(|h| &h.path) {
+            self.scroll.scroll_to_item(ix);
+        }
+        self.picked = found.is_some();
+        self.selected = ix;
+        self.hits = hits;
+        self.query = query;
+        self.listed = generation;
+    }
+
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.hits.len() {
             self.selected = ix;
+            self.picked = true;
             self.scroll.scroll_to_item(ix);
             cx.notify();
         }
@@ -374,11 +504,13 @@ impl Launcher {
         }
     }
 
-    /// Results, a note, or a finished search with nothing found all need the full panel.
+    /// Results, a note, or a finished search with nothing found all need the full panel,
+    /// which then stays while the user keeps typing.
     fn wants_expanded(&self, cx: &App) -> bool {
         !self.hits.is_empty()
             || self.note.is_some()
-            || (!self.searching && !self.input.read(cx).value().trim().is_empty())
+            || ((self.expanded || !self.searching())
+                && !self.input.read(cx).value().trim().is_empty())
     }
 
     /// Moves the window towards the wanted height. Frames are asked for only on the way.
@@ -425,6 +557,7 @@ impl Render for Launcher {
         self.expanded = expanded;
         self.animate_height(window, cx);
         self.request_thumb(cx);
+        self.update_preview(window, cx);
 
         // The frame's 1px borders and the progress line come out of the bar's height, so the
         // line stays inside the collapsed panel.
@@ -443,14 +576,31 @@ impl Render for Launcher {
             .when(!expanded, |bar| {
                 bar.child(div().text_xs().text_color(muted()).child(self.status()))
             });
-        // Accent while a search runs, so the first (model-loading) query isn't silent.
-        let progress = div().h(px(1.)).w_full().flex_none().bg(if self.searching {
-            accent(0.9)
-        } else if expanded {
-            hairline()
-        } else {
-            transparent_black()
-        });
+        // Moves while a slow search runs, so the first (model-loading) query isn't silent.
+        let progress =
+            div()
+                .relative()
+                .h(px(1.))
+                .w_full()
+                .flex_none()
+                .overflow_hidden()
+                .when(expanded, |line| line.bg(hairline()))
+                .when(self.slow && self.searching(), |line| {
+                    const W: f32 = 0.3;
+                    let sweep = Animation::new(Duration::from_millis(1100))
+                        .repeat()
+                        .with_easing(ease_in_out)
+                        .with_max_fps(60.);
+                    let segment = div()
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .w(relative(W))
+                        .bg(accent(0.9));
+                    line.child(segment.with_animation("progress", sweep, |s, t| {
+                        s.left(relative(t * (1. + W) - W))
+                    }))
+                });
 
         v_flex()
             .key_context(CONTEXT)
@@ -564,6 +714,7 @@ impl Launcher {
             .hover(|row| row.bg(hsla(0., 0., 1., 0.04)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.selected = ix;
+                this.picked = true;
                 this.open_selected(false, window, cx);
             }))
             .child(
@@ -625,11 +776,33 @@ impl Launcher {
                 .spawn(async move { crate::extract::preview_image(&path, &loc) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.thumbs.insert(key, img);
+                this.thumbs.insert(key, Some(img));
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Moves the preview to the selected hit once its image is rendered and decoded.
+    fn update_preview(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(hit) = self.hits.get(self.selected) else {
+            self.shown = None;
+            return;
+        };
+        let key = (hit.path.clone(), hit.loc.clone());
+        let thumb = self.thumbs.get(&key).cloned().flatten();
+        let ready = match &thumb {
+            Some(Some(path)) => window
+                .use_asset::<ImgResourceLoader>(&Resource::Path(path.as_path().into()), cx)
+                .is_some(),
+            Some(None) => true,
+            None => false,
+        };
+        if ready {
+            self.shown = Some((hit.clone(), thumb.flatten()));
+        } else if self.shown.is_none() {
+            self.shown = Some((hit.clone(), None));
+        }
     }
 
     fn preview(&self) -> Div {
@@ -642,9 +815,10 @@ impl Launcher {
             .gap_1()
             .border_l_1()
             .border_color(hairline());
-        let Some(hit) = self.hits.get(self.selected) else {
+        let Some((hit, thumb)) = &self.shown else {
             return pane;
         };
+        let thumb = thumb.clone();
         let name = hit
             .path
             .file_name()
@@ -658,11 +832,6 @@ impl Launcher {
         if let Some(loc) = loc_label(&hit.path, &hit.loc) {
             meta = format!("{meta}  ·  {loc}");
         }
-        let thumb = self
-            .thumbs
-            .get(&(hit.path.clone(), hit.loc.clone()))
-            .cloned()
-            .flatten();
         let code = crate::extract::is_code(&hit.path);
         // For images and video frames the picture is the content; the text is only the name.
         let media_only = thumb.is_some()
@@ -874,10 +1043,28 @@ fn tilde(path: &Path) -> String {
 mod tests {
     // Not `super::*`: the gpui glob would shadow `#[test]`.
     use super::{
-        BAR_H, FULL_H, GROW, Grow, civil, excerpt, human_size, loc_label, long_date, short_date,
+        BAR_H, FULL_H, GROW, Grow, civil, excerpt, human_size, loc_label, long_date, reselect,
+        short_date,
     };
+    use crate::store::Hit;
     use std::path::Path;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_picked_file_stays_selected() {
+        let hit = |path: &str| Hit {
+            path: path.into(),
+            loc: String::new(),
+            text: String::new(),
+            score: 0.,
+            mtime: 0,
+            similar: Vec::new(),
+        };
+        let hits = [hit("/a"), hit("/b")];
+        assert_eq!(reselect(Some(Path::new("/b")), &hits), Some(1));
+        assert_eq!(reselect(Some(Path::new("/gone")), &hits), None);
+        assert_eq!(reselect(None, &hits), None);
+    }
 
     #[test]
     fn the_panel_eases_out_to_its_height() {

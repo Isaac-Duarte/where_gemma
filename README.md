@@ -26,9 +26,11 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   under `~/.cache/where-gemma/thumbs`.
 - **Search**: the query (`task: search result | query: …`) is scored against a 256-d Matryoshka
   copy of every vector in RAM, the shortlist is reranked at the full 768-d from SQLite, and chunks
-  containing every query word (FTS5) get a small boost. Best chunk per file wins.
+  containing every query word (FTS5) get a small boost, as do files whose name has words starting
+  with every query word. Best chunk per file wins. Name and keyword-prefix matches need no model,
+  so they are listed while it is still loading, and stay if the GPU can't be used.
 - **Code** lives in its own index: start the query with `code:`.
-- **Model**: the model loads on first use, the projector on the first image or audio; both are
+- **Model**: the model loads when the launcher opens (or the indexer needs it), the projector on the first image or audio; both are
   dropped to free GPU memory 3 minutes after a search, or 30 s after the indexer is done. The
   journal logs each load and unload. If the GPU can't hold the model, indexing waits (1 min,
   doubling to 30) and resumes where it left off.
