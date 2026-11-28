@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+# Already in gpui-kit's tree (same zbus 5); its own connection for the GlobalShortcuts portal.
+ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 async-channel = "2"
 gpui-kit = "0.10"
 # In-process EmbeddingGemma 2 on Vulkan. Cargo.lock pins the commit; to build against a local
@@ -19,6 +21,8 @@ gpui-kit = "0.10"
 lily = { git = "https://github.com/Isaac-Duarte/aurora-lily", branch = "feat/embeddinggemma2" }
 futures-lite = "2.6"
 ignore = "0.4.35"
+# StatusNotifierItem tray on the shared zbus 5, driven by its own async-io thread (no tokio).
+ksni = { version = "0.3.8", default-features = false, features = ["async-io"] }
 libc = "0.2.191"
 notify = "9"
 serde = { version = "1.0.229", features = ["derive"] }
