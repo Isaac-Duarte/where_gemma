@@ -107,6 +107,16 @@ pub fn indexable(path: &Path) -> bool {
         }
 }
 
+/// Whether indexing this file means media work (page renders, frames, audio decode),
+/// which the battery policy defers to AC power. Text-only files are cheap.
+pub fn heavy(path: &Path) -> bool {
+    match modality(path) {
+        Some(Modality::Text) => ext(path) == "pdf" && embed::supports(Modality::Image),
+        Some(_) => true,
+        None => false,
+    }
+}
+
 /// The supported modalities this file would be indexed with; a change means re-index.
 pub fn wanted_mask(path: &Path) -> i64 {
     match ext(path).as_str() {
