@@ -29,7 +29,9 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   containing every query word (FTS5) get a small boost. Best chunk per file wins.
 - **Code** lives in its own index: start the query with `code:`.
 - **Model**: the model loads on first use, the projector on the first image or audio; both are
-  dropped after 3 idle minutes to free GPU memory.
+  dropped to free GPU memory 3 minutes after a search, or 30 s after the indexer is done. The
+  journal logs each load and unload. If the GPU can't hold the model, indexing waits (1 min,
+  doubling to 30) and resumes where it left off.
 
 ## Install
 

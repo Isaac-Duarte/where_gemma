@@ -115,10 +115,11 @@ pub fn run(
     ctl: &Control,
     watch: bool,
 ) -> Result<()> {
+    let embedder = embedder.background();
     let mut ix = Indexer {
         store,
         conn: store.conn()?,
-        embedder,
+        embedder: &embedder,
         ctl,
         pending: Vec::new(),
     };
@@ -164,6 +165,7 @@ pub fn run(
                 }
                 Err(e) => return Err(e),
             }
+            ix.embedder.release();
         }
         // Paused or waiting for long: the walk is cheaper than the list.
         if dirty.len() > MAX_DIRTY {

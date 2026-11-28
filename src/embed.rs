@@ -1,6 +1,7 @@
 //! EmbeddingGemma 2 on lily, owned by one thread. The text model loads on the first
 //! request, its multimodal projector (when one sits beside it) on the first media
-//! input. Both are dropped after `IDLE` without requests, freeing GPU memory.
+//! input. Both are dropped after `IDLE` without requests, or `LINGER` after the
+//! indexer is done, freeing GPU memory.
 
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, mpsc};
@@ -23,6 +24,8 @@ use lily::metal::MetalContext;
 
 pub const DIMS: usize = 768;
 const IDLE: Duration = Duration::from_secs(180);
+/// What's left after the indexer's last batch, so a burst just after doesn't reload.
+const LINGER: Duration = Duration::from_secs(30);
 /// After an `Unavailable`, the same error answers this long without loading again: the
 /// launcher searches at every typing pause.
 const COOLDOWN: Duration = Duration::from_secs(10);
@@ -130,23 +133,41 @@ fn has_media(inputs: &[MultimodalInput]) -> bool {
         .any(|p| !matches!(p, MultimodalPart::Text(_)))
 }
 
-struct Job {
-    inputs: Vec<MultimodalInput>,
-    reply: mpsc::Sender<Result<Vec<Vec<f32>>>>,
+enum Msg {
+    Embed {
+        inputs: Vec<MultimodalInput>,
+        /// A search, which keeps the model loaded for `IDLE`.
+        interactive: bool,
+        reply: mpsc::Sender<Result<Vec<Vec<f32>>>>,
+    },
+    /// The indexer is done for now.
+    Release,
 }
 
 /// The embedder thread. `run` loads into the slot what `inputs` need, then embeds;
 /// emptying the slot frees the GPU.
 fn serve<M>(
-    rx: mpsc::Receiver<Job>,
+    rx: mpsc::Receiver<Msg>,
     mut run: impl FnMut(&mut Option<M>, &[MultimodalInput]) -> Result<Vec<Vec<f32>>>,
 ) {
     let mut loaded = None;
+    let unload = |loaded: &mut Option<M>| {
+        if loaded.take().is_some() {
+            eprintln!("where-gemma: model unloaded");
+        }
+    };
+    // Until when the last search keeps the model, and when it is dropped.
+    let mut hot = Instant::now();
+    let mut drop_at = hot + IDLE;
     // The last `Unavailable`: when, whether the inputs had media, and why.
     let mut failed: Option<(Instant, bool, String)> = None;
     loop {
-        match rx.recv_timeout(IDLE) {
-            Ok(Job { inputs, reply }) => {
+        match rx.recv_timeout(drop_at.saturating_duration_since(Instant::now())) {
+            Ok(Msg::Embed {
+                inputs,
+                interactive,
+                reply,
+            }) => {
                 let media = has_media(&inputs);
                 // A failure with media (the projector) doesn't hold back text.
                 let recent = failed
@@ -158,7 +179,7 @@ fn serve<M>(
                     None => {
                         let res = run(&mut loaded, &inputs);
                         if let Err(e) = &res {
-                            loaded = None; // a failed GPU pass may leave scratch state bad
+                            unload(&mut loaded); // a failed GPU pass may leave scratch state bad
                             if let Some(u) = e.downcast_ref::<Unavailable>() {
                                 failed = Some((Instant::now(), media, u.0.clone()));
                             }
@@ -166,9 +187,18 @@ fn serve<M>(
                         res
                     }
                 };
+                drop_at = Instant::now() + IDLE;
+                if interactive {
+                    hot = drop_at;
+                }
                 let _ = reply.send(res);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => loaded = None,
+            // Only brings the drop forward, so a run of releases can't postpone it.
+            Ok(Msg::Release) => drop_at = drop_at.min(hot.max(Instant::now() + LINGER)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                unload(&mut loaded);
+                drop_at = Instant::now() + IDLE;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -176,7 +206,8 @@ fn serve<M>(
 
 #[derive(Clone)]
 pub struct Embedder {
-    tx: mpsc::Sender<Job>,
+    tx: mpsc::Sender<Msg>,
+    interactive: bool,
 }
 
 impl Embedder {
@@ -201,6 +232,7 @@ impl Embedder {
                         |e: anyhow::Error| anyhow::Error::new(Unavailable(format!("{e:#}")));
                     if loaded.is_none() {
                         *loaded = Some(load(&model_path).map_err(unavailable)?);
+                        eprintln!("where-gemma: model loaded");
                     }
                     let (ctx, model, sc) = loaded.as_mut().unwrap();
                     if let Some(path) = &mmproj
@@ -209,6 +241,7 @@ impl Embedder {
                     {
                         let mm = load_projector(ctx, path, model.cfg.hidden);
                         model.mmproj = Some(mm.map_err(unavailable)?);
+                        eprintln!("where-gemma: media projector loaded");
                     }
                     match model.embed_multimodal(ctx, sc, inputs, Some(DIMS), true) {
                         Ok((vecs, _)) => Ok(vecs),
@@ -220,7 +253,23 @@ impl Embedder {
                 })
             })
             .expect("spawn embedder thread");
-        Self { tx }
+        Self {
+            tx,
+            interactive: true,
+        }
+    }
+
+    /// The indexer's handle: its requests don't keep the model loaded past `release`.
+    pub fn background(&self) -> Self {
+        Self {
+            interactive: false,
+            ..self.clone()
+        }
+    }
+
+    /// Lets the model go soon, unless a search used it in the last `IDLE`.
+    pub fn release(&self) {
+        let _ = self.tx.send(Msg::Release);
     }
 
     /// Answers from `run` instead of a model.
@@ -230,11 +279,16 @@ impl Embedder {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            for Job { inputs, reply } in rx {
-                let _ = reply.send(run(&inputs));
+            for msg in rx {
+                if let Msg::Embed { inputs, reply, .. } = msg {
+                    let _ = reply.send(run(&inputs));
+                }
             }
         });
-        Self { tx }
+        Self {
+            tx,
+            interactive: true,
+        }
     }
 
     /// Blocking: one embedding per input. Media is decoded here, on the caller's
@@ -277,7 +331,13 @@ impl Embedder {
         }
         let (reply, rx) = mpsc::channel();
         let gone = || anyhow::Error::new(Unavailable("the embedder thread is gone".into()));
-        self.tx.send(Job { inputs, reply }).map_err(|_| gone())?;
+        self.tx
+            .send(Msg::Embed {
+                inputs,
+                interactive: self.interactive,
+                reply,
+            })
+            .map_err(|_| gone())?;
         rx.recv().map_err(|_| gone())?
     }
 }
@@ -415,7 +475,10 @@ mod tests {
                 }
             })
         });
-        let embedder = Embedder { tx };
+        let embedder = Embedder {
+            tx,
+            interactive: true,
+        };
         let media = || {
             vec![MultimodalInput {
                 parts: vec![MultimodalPart::Audio(Vec::new())],
