@@ -7,9 +7,11 @@ use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
+use image::ImageDecoder as _;
 use lily::embeddinggemma2::config::Config;
 use lily::embeddinggemma2::media::{
-    DEFAULT_IMAGE_MAX_SOFT_TOKENS, ImageLimits, compute_gemma4a_log_mel, preprocess_image_bytes,
+    DEFAULT_IMAGE_MAX_SOFT_TOKENS, ImageLimits, RgbImage, compute_gemma4a_log_mel,
+    decode_image_rgb, preprocess_image_rgb,
 };
 use lily::embeddinggemma2::mmproj::{MmProjConfig, find_mmproj_beside};
 use lily::embeddinggemma2::model::EmbeddingGemma2Model;
@@ -196,16 +198,8 @@ fn lily_part(part: Part) -> Result<MultimodalPart> {
             let cfg = mm
                 .and_then(|c| c.vision.as_ref())
                 .context("no vision encoder")?;
-            // lily decodes PNG/JPEG natively and WebP/GIF/BMP/TIFF/AVIF through ffmpeg.
-            let bytes = std::fs::read(&path)?;
-            let v = preprocess_image_bytes(
-                &bytes,
-                &ImageLimits::default(),
-                cfg,
-                DEFAULT_IMAGE_MAX_SOFT_TOKENS,
-                None,
-            )
-            .with_context(|| format!("decoding {}", path.display()))?;
+            let rgb = decode_rgb(&path).with_context(|| format!("decoding {}", path.display()))?;
+            let v = preprocess_image_rgb(&rgb, cfg, DEFAULT_IMAGE_MAX_SOFT_TOKENS, None)?;
             MultimodalPart::Image(v)
         }
         Part::Audio(samples) => {
@@ -214,6 +208,31 @@ fn lily_part(part: Part) -> Result<MultimodalPart> {
                 .context("no audio encoder")?;
             MultimodalPart::Audio(compute_gemma4a_log_mel(&samples, cfg)?)
         }
+    })
+}
+
+/// Upright 8-bit RGB. `image` decodes in process and applies EXIF orientation (lily's
+/// decoder doesn't); what it can't read (AVIF) goes to lily's ffmpeg fallback.
+fn decode_rgb(path: &Path) -> Result<RgbImage> {
+    let limits = ImageLimits::default();
+    let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    if !reader.format().is_some_and(|f| f.reading_enabled()) {
+        return decode_image_rgb(&std::fs::read(path)?, &limits);
+    }
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    anyhow::ensure!(
+        u64::from(w) * u64::from(h) <= limits.max_source_pixels,
+        "image is too large ({w}x{h})"
+    );
+    let orientation = decoder.orientation()?;
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    let img = img.into_rgb8();
+    Ok(RgbImage {
+        width: img.width() as usize,
+        height: img.height() as usize,
+        data: img.into_raw(),
     })
 }
 
@@ -242,4 +261,39 @@ fn load(
         MAX_BATCH,
     )?;
     Ok((ctx, model, sc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_decode_upright() {
+        // A 4x2 JPEG whose EXIF says "rotate 90°" reads as 2x4.
+        let mut jpg = Vec::new();
+        image::RgbImage::new(4, 2)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let mut w = exif::experimental::Writer::new();
+        let orientation = exif::Field {
+            tag: exif::Tag::Orientation,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Short(vec![6]),
+        };
+        w.push_field(&orientation);
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        w.write(&mut tiff, false).unwrap();
+        let app1 = [&b"Exif\0\0"[..], tiff.get_ref()].concat();
+        let len = (app1.len() as u16 + 2).to_be_bytes();
+        let jpg = [&jpg[..2], &[0xFF, 0xE1], &len, &app1, &jpg[2..]].concat();
+        let path = std::env::temp_dir().join(format!("wg-upright-{}.jpg", std::process::id()));
+        std::fs::write(&path, jpg).unwrap();
+        let rgb = decode_rgb(&path);
+        std::fs::remove_file(&path).unwrap();
+        let rgb = rgb.unwrap();
+        assert_eq!((rgb.width, rgb.height, rgb.data.len()), (2, 4, 24));
+    }
 }
