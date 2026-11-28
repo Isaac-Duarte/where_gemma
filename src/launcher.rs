@@ -29,7 +29,7 @@ pub fn style_theme(cx: &mut App) {
 }
 
 fn glass() -> Hsla {
-    hsla(225. / 360., 0.18, 0.08, 0.80)
+    hsla(225. / 360., 0.18, 0.08, 0.94)
 }
 fn hairline() -> Hsla {
     hsla(0., 0., 1., 0.08)
@@ -75,7 +75,8 @@ pub fn toggle(core: Arc<Core>, cx: &mut App) {
             cx,
         ))),
         titlebar: None,
-        window_background: WindowBackgroundAppearance::Blurred,
+        // Not Blurred: KWin 6.8 offsets the blur region by the shadow inset of client-side frames.
+        window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
         app_id: Some("where-gemma".into()),
         is_resizable: false,
