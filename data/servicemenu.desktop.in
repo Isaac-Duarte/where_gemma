@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Service
+MimeType=all/allfiles;
+Actions=findSimilar;
+
+[Desktop Action findSimilar]
+Name=Find similar files
+Icon=@APP_ID@
+Exec=@BIN@ similar %f

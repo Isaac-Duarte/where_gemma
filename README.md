@@ -9,9 +9,9 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
 
 ## How it works
 
-- **Indexer**: walks the folders in `~/.config/where-gemma/folders` (created with your XDG user
-  dirs on first run), then follows changes with inotify. Hidden folders, build output and
-  anything that looks like a key or credential are skipped.
+- **Indexer**: walks the `folders` in `~/.config/where-gemma/config.toml` (created with your XDG
+  user dirs on first run), then follows changes with inotify. Hidden folders, build output,
+  anything that looks like a key or credential, and your `exclude` patterns are skipped.
 - **Pieces**: text, markdown and code are cut into ~1500-char chunks (`L<line>`), PDFs per page
   (`p<n>`, via `pdftotext`), slides per slide, plus docx/xlsx/odt/odp/ods text.
 - **Modalities**: EmbeddingGemma 2 puts text, images, audio and video in one space. Media is
@@ -28,11 +28,53 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
 - **Code** lives in its own index: start the query with `code:`.
 - **Model**: loaded on first use, dropped after 3 idle minutes to free GPU memory.
 
+## Install
+
+Build (see [Build](#build)), then install into `~/.local` and start it at every login:
+
+```sh
+make install          # PREFIX=~/.local by default; DESTDIR stages elsewhere
+systemctl --user daemon-reload && systemctl --user enable --now where-gemma.service
+```
+
+`make install` puts the binary in `~/.local/bin`, the app entry
+(`io.github.Isaac_Duarte.WhereGemma.desktop`) and its icon in `~/.local/share`, a Dolphin
+service menu (right-click a file → **Find similar files**), and the systemd user unit
+`where-gemma.service`, which runs `where-gemma daemon` after the graphical session starts and
+restarts it on failure. Logs: `journalctl --user -u where-gemma`. `make uninstall` removes it all
+(disable the unit first).
+
+**Model:** link or copy a GGUF to `~/.local/share/where-gemma/embeddinggemma-2-BF16.gguf`, set
+`model` in the config, or set `WHERE_GEMMA_MODEL`. BF16 is the default: on M5 it is both fastest
+in lily (no dequantization before the cooperative-matrix units, ~14% more throughput than Q8_0)
+and lossless; Q8_0 or UD-Q4_K_XL only save memory.
+
+**Shortcut:** on first start, KDE asks you to confirm `Ctrl+Space` for "Open where-gemma" (change
+it there, or later in System Settings → Keyboard → Shortcuts). It needs the installed `.desktop`
+file; without it the shortcut is skipped and logged, and you can bind the `where-gemma` command
+yourself as before.
+
+**Tray:** shows the indexing state (Full / Light on battery / Paused on battery / Paused, and
+progress), with Search, Pause/Resume indexing, Edit settings… and Quit. Plasma tucks it into the
+hidden tray area while there is nothing to report; pin it in the tray settings to keep it visible.
+
+**Settings:** `~/.config/where-gemma/config.toml` (an old `folders` file is migrated once):
+
+```toml
+folders = ["~/Documents", "~/Downloads"]   # indexed recursively
+exclude = ["node_modules", "*.iso", "/home/me/Downloads/old"]   # gitignore-style
+model = "~/models/embeddinggemma-2-BF16.gguf"
+```
+
+Changes apply on restart: `systemctl --user restart where-gemma`.
+
 ## Use
 
 ```sh
-where-gemma                  # open the launcher; run again to toggle it
+where-gemma                  # toggle the launcher (starts the app if it isn't running)
+where-gemma daemon           # run resident (indexer, tray, shortcut) without opening the launcher
 where-gemma find "tax forms" # open the launcher with a query typed in
+where-gemma similar FILE     # open the launcher with files similar to FILE
 where-gemma index            # bring the index up to date once and exit
 where-gemma search "dentist invoice from last spring"
 where-gemma search "code: retry with exponential backoff"
@@ -44,16 +86,9 @@ Q8_0 alike). It is too easy to separate prompt variants (`title: none` vs file n
 prompt all tie), so for tuning, write a `queries.tsv` over your own files and point `eval` at it.
 
 Launcher keys: type to search, `↑/↓` select, `Enter` open, `Ctrl+Enter` reveal in Dolphin,
-`Esc` close. Drop a file onto the launcher to find similar files.
-
-**Global shortcut (KDE):** System Settings → Keyboard → Shortcuts → Add New → Command:
-`where-gemma`, bound to `Ctrl+Shift+Space`. The second invocation toggles the running instance
+`Esc` close. Like KRunner, it closes when you click elsewhere. To search by example, right-click a
+file in Dolphin → **Find similar files**. Every command but `daemon` talks to the running instance
 over `$XDG_RUNTIME_DIR/where-gemma.sock`.
-
-**Model:** link or copy a GGUF to `~/.local/share/where-gemma/embeddinggemma-2-BF16.gguf`, or
-set `WHERE_GEMMA_MODEL`. BF16 is the default: on M5 it is both fastest in lily (no dequantization
-before the cooperative-matrix units, ~14% more throughput than Q8_0) and lossless; Q8_0 or
-UD-Q4_K_XL only save memory.
 
 ## Build
 
@@ -77,9 +112,8 @@ Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `un
 
 ## Not yet
 
-Tray icon with pause/resume, the full window (grid, filters), the XDG GlobalShortcuts portal,
-opening PDFs/code at the matched page/line, and turning media on, which waits on lily's
-multimodal API. `embed::Embedder::embed_parts` is the one place to wire it: proposed
+The settings window (W4), the full window (grid, filters), opening PDFs/code at the matched
+page/line, and turning media on, which waits on lily's multimodal API. `embed::Embedder::embed_parts` is the one place to wire it: proposed
 `EmbeddingGemma2Model::supports(Modality)` and `embed(&[&[Part]], dims)` with
 `Part::{Text(&str), Image(&Path), Audio(&[f32] /* 16 kHz mono */)}`. Video needs no part of its
 own: it arrives as frames and audio windows.
