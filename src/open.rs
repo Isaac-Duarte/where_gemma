@@ -2,8 +2,9 @@
 //! and revealing it in the file manager.
 
 use std::ffi::{OsStr, OsString};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
 
@@ -239,28 +240,52 @@ fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Starts `argv` as its own systemd user unit: a child of ours would share the service's
-/// cgroup and die when it stops. Fails if the program can't be executed.
+/// Starts the program itself, then asks systemd to move it into a scope of its own without
+/// waiting: never wait on the user manager, which has taken 30 s to act on a busy session.
+// shortcut: an app started just before our service restarts, and not yet moved, dies with it.
 fn launch(argv: &[impl AsRef<OsStr>]) -> Result<()> {
-    // No `--quiet`: it also silences why a start failed.
-    run(Command::new("systemd-run")
+    let (program, args) = argv.split_first().context("nothing to run")?;
+    let program = Path::new(program.as_ref());
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .with_context(|| {
+            let name = program.file_name().unwrap_or_default().to_string_lossy();
+            format!("couldn't start {name}")
+        })?;
+    let pid = child.id().to_string();
+    let adopt = Command::new("busctl")
         .args([
             "--user",
-            "--collect",
-            // Wait for the exec, so a missing program is reported.
-            "--service-type=exec",
-            // `$` in a file name stays a `$`.
-            "--expand-environment=no",
-            // Launchers like `zed` exit at once; keep what they started.
-            "--property=ExitType=cgroup",
-            "--",
+            "--quiet",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &format!("app-wheregemma-{pid}.scope"),
+            "fail",
+            "1",
+            "PIDs",
+            "au",
+            "1",
+            &pid,
+            "0",
         ])
-        .args(argv))
-    .with_context(|| {
-        let program = argv.first().map(|a| Path::new(a.as_ref()));
-        let name = program.and_then(Path::file_name).unwrap_or_default();
-        format!("couldn't start {}", name.to_string_lossy())
-    })
+        .stdin(Stdio::null())
+        .spawn();
+    // Reap both, so neither is left a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        if let Ok(mut adopt) = adopt {
+            let _ = adopt.wait();
+        }
+    });
+    Ok(())
 }
 
 fn file_uri(path: &Path) -> String {
@@ -296,7 +321,7 @@ pub fn reveal(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Spot, command, fallback, split_exec, spot};
+    use super::{Spot, command, fallback, launch, split_exec, spot};
     use std::path::Path;
 
     fn argv(id: &str, exec: &str, spot: Spot, path: &str) -> Option<Vec<String>> {
@@ -475,5 +500,11 @@ mod tests {
         assert_eq!(fallback(sh, true, Some("kitty-open.desktop".into())), None);
         assert_eq!(fallback(sh, true, None), None);
         assert_eq!(fallback(sh, false, None).unwrap()[0], "xdg-open");
+    }
+
+    #[test]
+    fn a_missing_program_is_reported() {
+        let err = launch(&["/nonexistent/wg-viewer"]).unwrap_err();
+        assert_eq!(err.to_string(), "couldn't start wg-viewer");
     }
 }

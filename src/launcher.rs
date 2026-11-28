@@ -203,6 +203,8 @@ pub struct Launcher {
     next: Option<Job>,
     /// The running search has outlasted `GRACE`.
     slow: bool,
+    /// A result is being opened; a second Enter waits.
+    opening: bool,
     /// Whether the panel is full height.
     expanded: bool,
     /// The panel height last requested, so the window is only resized on change.
@@ -285,6 +287,7 @@ impl Launcher {
             busy: false,
             next: None,
             slow: false,
+            opening: false,
             expanded: false,
             height: BAR_H,
             note: None,
@@ -464,22 +467,36 @@ impl Launcher {
         }
     }
 
+    /// Opens off the UI thread: finding the default app and D-Bus calls can stall.
     fn open_selected(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hit) = self.hits.get(self.selected) else {
             return;
         };
-        let res = if reveal {
-            crate::open::reveal(&hit.path)
-        } else {
-            crate::open::open(&hit.path, &hit.loc)
-        };
-        match res {
-            Ok(()) => close(window, cx),
-            Err(e) => {
-                self.note = Some(format!("{e:#}"));
-                cx.notify();
-            }
+        if std::mem::replace(&mut self.opening, true) {
+            return;
         }
+        let (path, loc) = (hit.path.clone(), hit.loc.clone());
+        let task = cx.background_executor().spawn(async move {
+            if reveal {
+                crate::open::reveal(&path)
+            } else {
+                crate::open::open(&path, &loc)
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.opening = false;
+                match res {
+                    Ok(()) => close(window, cx),
+                    Err(e) => {
+                        this.note = Some(format!("{e:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Results, a note, or a finished search with nothing found all need the full panel,
