@@ -16,6 +16,9 @@ const SHORT: usize = 256;
 const SHORTLIST: usize = 300;
 /// Added to the cosine of chunks that contain every query word.
 const KEYWORD_BOOST: f32 = 0.08;
+/// Best chunks this close are copies of one document (measured: copies ~0.99,
+/// related-but-different files ~0.81-0.85, unrelated files <0.77).
+const DUPLICATE_COS: f32 = 0.95;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -51,6 +54,8 @@ pub struct Hit {
     pub score: f32,
     /// File modification time, unix seconds.
     pub mtime: i64,
+    /// Lower-ranked files whose best chunk is a near-copy of this one's.
+    pub similar: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -221,7 +226,7 @@ impl Store {
         let keyword_hits = fts(conn, words)?;
         ids.extend(&keyword_hits);
 
-        let mut best: HashMap<String, Hit> = HashMap::new();
+        let mut best: HashMap<String, (Hit, Vec<f32>)> = HashMap::new();
         let mut stmt = conn.prepare_cached(
             "SELECT f.path, c.loc, c.text, c.vec, f.code, f.mtime FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id = ?1",
         )?;
@@ -249,24 +254,34 @@ impl Store {
             } else {
                 0.0
             };
-            let score = dot(query_vec, &from_blob(&vec)) + boost;
-            if best.get(&path).is_none_or(|h| score > h.score) {
-                best.insert(
-                    path.clone(),
-                    Hit {
-                        path: path.into(),
-                        loc,
-                        text,
-                        score,
-                        mtime,
-                    },
-                );
+            let vec = from_blob(&vec);
+            let score = dot(query_vec, &vec) + boost;
+            if best.get(&path).is_none_or(|(h, _)| score > h.score) {
+                let hit = Hit {
+                    path: path.clone().into(),
+                    loc,
+                    text,
+                    score,
+                    mtime,
+                    similar: Vec::new(),
+                };
+                best.insert(path, (hit, vec));
             }
         }
-        let mut hits: Vec<Hit> = best.into_values().collect();
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-        hits.truncate(k);
-        Ok(hits)
+        let mut ranked: Vec<(Hit, Vec<f32>)> = best.into_values().collect();
+        ranked.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+        let mut hits: Vec<(Hit, Vec<f32>)> = Vec::new();
+        for (hit, vec) in ranked {
+            if let Some((kept, _)) = hits
+                .iter_mut()
+                .find(|(_, kept)| dot(kept, &vec) > DUPLICATE_COS)
+            {
+                kept.similar.push(hit.path);
+            } else if hits.len() < k {
+                hits.push((hit, vec));
+            }
+        }
+        Ok(hits.into_iter().map(|(hit, _)| hit).collect())
     }
 }
 
@@ -405,6 +420,22 @@ mod tests {
         let hits = store.search(&conn, &unit(1), "", false, None, 10).unwrap();
         assert_eq!(hits[0].path, Path::new("/d/b.md"));
         assert_eq!(hits.len(), 3, "code stays out of the document index");
+
+        // A near-copy of b.md folds into b.md's row instead of taking its own.
+        store
+            .put(
+                &mut conn,
+                Path::new("/d/b copy.md"),
+                stamp(1),
+                false,
+                &[piece("bananas")],
+                &[unit(1)],
+            )
+            .unwrap();
+        let hits = store.search(&conn, &unit(1), "", false, None, 10).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].similar.len(), 1);
+        store.remove(&conn, Path::new("/d/b copy.md")).unwrap();
 
         // Keyword boost lifts an exact match over an equal semantic score.
         let mut mid = vec![0.0; DIMS];

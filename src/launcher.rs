@@ -29,7 +29,7 @@ const FULL_H: f32 = 500.;
 const PAD: f32 = 20.;
 const RADIUS: f32 = 14.;
 const EXCERPT_LEN: usize = 700;
-const CONTEXT_BEFORE: usize = 160;
+const CONTEXT_BEFORE: usize = 60;
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
@@ -499,11 +499,25 @@ impl Launcher {
                     .min_w_0()
                     .flex_1()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(name),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(name),
+                            )
+                            .when(!hit.similar.is_empty(), |title| {
+                                title.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(muted())
+                                        .child(format!("+{} similar", hit.similar.len())),
+                                )
+                            }),
                     )
                     .child(div().text_xs().text_color(muted()).truncate().child(detail)),
             )
@@ -590,12 +604,27 @@ impl Launcher {
                 .child(tilde(&hit.path)),
         )
         .child(div().text_xs().text_color(muted()).child(meta))
+        .when(!hit.similar.is_empty(), |pane| {
+            let names: Vec<_> = hit
+                .similar
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy())
+                .collect();
+            pane.child(
+                div()
+                    .text_xs()
+                    .text_color(muted())
+                    .truncate()
+                    .child(format!("Near-copies: {}", names.join(", "))),
+            )
+        })
         .when_some(thumb, |pane, path| {
             pane.child(
                 img(path)
                     .mt_3()
                     .w_full()
-                    .h(px(if media_only { 300. } else { 170. }))
+                    .h(px(if media_only { 300. } else { 120. }))
                     .object_fit(ObjectFit::Contain)
                     .rounded(px(8.)),
             )
