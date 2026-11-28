@@ -133,7 +133,7 @@ toolbox run -c gpui-kit-build bash -lc 'GLSLC=/run/host/usr/bin/glslc cargo buil
 ```
 
 Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `unzip`,
-`xdg-open`, `xdg-mime`, `gio`, `systemd-run`, `dbus-send`.
+`xdg-open`, `xdg-mime`, `gio`, `busctl`, `dbus-send`.
 
 ## Not yet
 
