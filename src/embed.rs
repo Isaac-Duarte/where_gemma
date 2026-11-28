@@ -1,12 +1,20 @@
-//! EmbeddingGemma 2 on lily, owned by one thread. The model loads on the first
-//! request and is dropped after `IDLE` without requests, freeing GPU memory.
+//! EmbeddingGemma 2 on lily, owned by one thread. The model (and its multimodal
+//! projector, when one sits beside it) loads on the first request and is dropped
+//! after `IDLE` without requests, freeing GPU memory.
 
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
+use lily::embeddinggemma2::config::Config;
+use lily::embeddinggemma2::media::{
+    DEFAULT_IMAGE_MAX_SOFT_TOKENS, ImageLimits, compute_gemma4a_log_mel, preprocess_image_bytes,
+};
+use lily::embeddinggemma2::mmproj::{MmProjConfig, find_mmproj_beside};
 use lily::embeddinggemma2::model::EmbeddingGemma2Model;
+use lily::embeddinggemma2::multimodal::{MultimodalInput, MultimodalPart, MultimodalScratch};
+use lily::gguf::Gguf;
 use lily::metal::MetalContext;
 
 pub const DIMS: usize = 768;
@@ -35,8 +43,7 @@ pub fn supported_mask(ms: &[Modality]) -> i64 {
     ms.iter().filter(|m| supports(**m)).map(|m| m.bit()).sum()
 }
 
-/// One element of an interleaved input, mirroring the proposed lily `Part`.
-/// Media goes in without a prompt, per the model card.
+/// One element of an interleaved input. Media goes in without a prompt, per the model card.
 pub enum Part {
     Text(String),
     Image(PathBuf),
@@ -44,9 +51,30 @@ pub enum Part {
     Audio(Vec<f32>),
 }
 
-/// shortcut: text only until lily exposes `EmbeddingGemma2Model::supports(Modality)`; then ask the model.
+/// The projector beside the model and its config, read once from GGUF headers
+/// by `Embedder::spawn`, so `supports` never loads weights. Unset means text only.
+static MMPROJ: OnceLock<Option<(PathBuf, MmProjConfig)>> = OnceLock::new();
+
+fn mmproj_config() -> Option<&'static MmProjConfig> {
+    MMPROJ.get()?.as_ref().map(|(_, c)| c)
+}
+
 pub fn supports(m: Modality) -> bool {
-    m == Modality::Text
+    let mm = mmproj_config();
+    match m {
+        Modality::Text => true,
+        Modality::Image | Modality::Video => mm.is_some_and(|c| c.vision.is_some()),
+        Modality::Audio => mm.is_some_and(|c| c.audio.is_some()),
+    }
+}
+
+fn find_mmproj(model: &Path) -> Result<Option<(PathBuf, MmProjConfig)>> {
+    let hidden = Config::from_gguf(&Gguf::open(model)?)?.hidden;
+    let Some(path) = find_mmproj_beside(model, hidden)? else {
+        return Ok(None);
+    };
+    let cfg = MmProjConfig::from_gguf(&Gguf::open(&path)?, hidden)?;
+    Ok(Some((path, cfg)))
 }
 
 /// Prompts from google/embeddinggemma-2's config_sentence_transformers.json.
@@ -63,7 +91,7 @@ pub fn document_prompt(title: &str, text: &str) -> String {
     format!("title: {title} | text: {text}")
 }
 
-type Job = (Vec<String>, mpsc::Sender<Result<Vec<Vec<f32>>>>);
+type Job = (Vec<MultimodalInput>, mpsc::Sender<Result<Vec<Vec<f32>>>>);
 
 #[derive(Clone)]
 pub struct Embedder {
@@ -72,6 +100,17 @@ pub struct Embedder {
 
 impl Embedder {
     pub fn spawn(model_path: PathBuf) -> Self {
+        // The default model path is a symlink; the projector sits beside its target.
+        let model_path = model_path.canonicalize().unwrap_or(model_path);
+        let mmproj = MMPROJ
+            .get_or_init(|| {
+                find_mmproj(&model_path).unwrap_or_else(|e| {
+                    eprintln!("where-gemma: no media search: {e:#}");
+                    None
+                })
+            })
+            .as_ref()
+            .map(|(p, _)| p.clone());
         let (tx, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("embedder".into())
@@ -79,14 +118,15 @@ impl Embedder {
                 let mut loaded = None;
                 loop {
                     match rx.recv_timeout(IDLE) {
-                        Ok((texts, reply)) => {
+                        Ok((inputs, reply)) => {
                             let res = (|| {
                                 if loaded.is_none() {
-                                    loaded = Some(load(&model_path)?);
+                                    loaded = Some(load(&model_path, mmproj.as_deref())?);
                                 }
                                 let (ctx, model, sc) = loaded.as_mut().unwrap();
-                                let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-                                Ok(model.embed_texts(ctx, sc, &refs, Some(DIMS), true)?.0)
+                                Ok(model
+                                    .embed_multimodal(ctx, sc, &inputs, Some(DIMS), true)?
+                                    .0)
                             })();
                             if res.is_err() {
                                 loaded = None; // a failed GPU pass may leave scratch state bad
@@ -102,42 +142,104 @@ impl Embedder {
         Self { tx }
     }
 
-    /// Blocking: one embedding per input.
-    /// shortcut: until lily's `embed(&[Part])` lands, only single-text inputs reach the model.
+    /// Blocking: one embedding per input. Media is decoded here, on the caller's
+    /// thread, and sent in groups of about one GPU pass, so a 200-page PDF never
+    /// holds more than a pass of preprocessed pages (~8 MB each) in memory.
     pub fn embed_parts(&self, inputs: Vec<Vec<Part>>) -> Result<Vec<Vec<f32>>> {
-        let texts = inputs
-            .into_iter()
-            .map(|mut parts| match (parts.len(), parts.pop()) {
-                (1, Some(Part::Text(t))) => Ok(t),
-                _ => Err(anyhow!("lily can't embed images or audio yet")),
-            })
-            .collect::<Result<_>>()?;
-        self.embed(texts)
+        let n = inputs.len();
+        let mut out = Vec::with_capacity(n);
+        let (mut group, mut tokens) = (Vec::new(), 0);
+        for (i, parts) in inputs.into_iter().enumerate() {
+            let parts = parts
+                .into_iter()
+                .map(lily_part)
+                .collect::<Result<Vec<_>>>()?;
+            tokens += parts.iter().map(est_tokens).sum::<usize>();
+            group.push(MultimodalInput { parts });
+            if tokens >= MAX_PACK_TOKENS || group.len() == MAX_BATCH || i + 1 == n {
+                out.extend(self.run(std::mem::take(&mut group))?);
+                tokens = 0;
+            }
+        }
+        Ok(out)
     }
 
     /// Blocking: embeds already-prompted texts, L2-normalized, `DIMS` wide.
     pub fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
+        self.run(
+            texts
+                .into_iter()
+                .map(|t| MultimodalInput {
+                    parts: vec![MultimodalPart::Text(t)],
+                })
+                .collect(),
+        )
+    }
+
+    fn run(&self, inputs: Vec<MultimodalInput>) -> Result<Vec<Vec<f32>>> {
+        if inputs.is_empty() {
             return Ok(Vec::new());
         }
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send((texts, reply))
+            .send((inputs, reply))
             .map_err(|_| anyhow!("embedder thread is gone"))?;
         rx.recv().map_err(|_| anyhow!("embedder thread is gone"))?
     }
 }
 
+fn lily_part(part: Part) -> Result<MultimodalPart> {
+    let mm = mmproj_config();
+    Ok(match part {
+        Part::Text(t) => MultimodalPart::Text(t),
+        Part::Image(path) => {
+            let cfg = mm
+                .and_then(|c| c.vision.as_ref())
+                .context("no vision encoder")?;
+            // lily decodes PNG/JPEG natively and WebP/GIF/BMP/TIFF/AVIF through ffmpeg.
+            let bytes = std::fs::read(&path)?;
+            let v = preprocess_image_bytes(
+                &bytes,
+                &ImageLimits::default(),
+                cfg,
+                DEFAULT_IMAGE_MAX_SOFT_TOKENS,
+                None,
+            )
+            .with_context(|| format!("decoding {}", path.display()))?;
+            MultimodalPart::Image(v)
+        }
+        Part::Audio(samples) => {
+            let cfg = mm
+                .and_then(|c| c.audio.as_ref())
+                .context("no audio encoder")?;
+            MultimodalPart::Audio(compute_gemma4a_log_mel(&samples, cfg)?)
+        }
+    })
+}
+
+/// Rough sequence length, only to size groups; lily packs each GPU pass exactly.
+fn est_tokens(part: &MultimodalPart) -> usize {
+    2 + match part {
+        MultimodalPart::Text(t) => t.len() / 3,
+        MultimodalPart::Image(v) => v.soft_tokens,
+        MultimodalPart::Audio(chunks) => chunks.iter().map(|c| c.n_out_tokens + 2).sum(),
+        MultimodalPart::Video { .. } => 0,
+    }
+}
+
 fn load(
-    path: &std::path::Path,
-) -> Result<(
-    MetalContext,
-    EmbeddingGemma2Model,
-    lily::embeddinggemma2::model::Scratch,
-)> {
+    path: &Path,
+    mmproj: Option<&Path>,
+) -> Result<(MetalContext, EmbeddingGemma2Model, MultimodalScratch)> {
     let ctx = MetalContext::new()?;
-    let model = EmbeddingGemma2Model::load(&ctx, path)
+    let model = EmbeddingGemma2Model::load_with_mmproj(&ctx, path, mmproj)
         .with_context(|| format!("loading {}", path.display()))?;
-    let sc = model.new_scratch(&ctx, MAX_PACK_TOKENS, MAX_BATCH)?;
+    let sc = MultimodalScratch::new(
+        &ctx,
+        &model.cfg,
+        model.mmproj.as_ref(),
+        MAX_PACK_TOKENS,
+        MAX_BATCH,
+    )?;
     Ok((ctx, model, sc))
 }

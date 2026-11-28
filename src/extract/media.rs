@@ -1,5 +1,5 @@
-//! Photos, audio and video: metadata as text today (EXIF, tags), plus frames
-//! and audio windows through ffmpeg once lily embeds images and audio.
+//! Photos, audio and video: metadata as text (EXIF, tags), plus the image itself,
+//! keyframes and audio windows when the model's projector embeds images and audio.
 
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ const MAX_AUDIO_S: usize = 20 * 60;
 
 pub fn image(path: &Path) -> Vec<Piece> {
     let mut out = Vec::new();
-    if embed::supports(Modality::Image) {
+    if embed::supports(Modality::Image) && decodable(path) {
         out.push(media_piece(path, "image".into(), Part::Image(path.into())));
     }
     out.push(info(path, exif_text(path)));
@@ -39,13 +39,18 @@ pub fn audio_file(path: &Path) -> anyhow::Result<Vec<Piece>> {
 pub fn video(path: &Path) -> anyhow::Result<Vec<Piece>> {
     let mut out = Vec::new();
     if embed::supports(Modality::Image) {
-        out.extend(frames(path)?);
+        out.extend(frames(path).unwrap_or_default()); // HEVC has no decoder on stock Aurora
     }
     if embed::supports(Modality::Audio) {
         out.extend(audio(path).unwrap_or_default()); // silent videos have no audio stream
     }
     out.push(info(path, tags(path)));
     Ok(out)
+}
+
+/// HEIC is HEVC inside, which stock Aurora's ffmpeg can't decode; it keeps its metadata piece.
+pub(super) fn decodable(path: &Path) -> bool {
+    super::ext(path) != "heic"
 }
 
 /// The metadata as one text piece; just the file name when there is none.

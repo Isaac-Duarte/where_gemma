@@ -122,8 +122,8 @@ pub fn skip_file(path: &Path) -> bool {
 }
 
 /// Whether this file can be indexed now. Every known format has a text path (media
-/// through its metadata), so lily's text support is enough; `wanted_mask` re-indexes
-/// media once lily embeds images or audio.
+/// through its metadata), so text support is enough; `wanted_mask` re-indexes media
+/// when the projector beside the model appears or goes away.
 pub fn indexable(path: &Path) -> bool {
     !skip_file(path) && modality(path).is_some()
 }
@@ -141,7 +141,8 @@ pub fn wanted_mask(path: &Path) -> i64 {
     let e = e.as_str();
     embed::supported_mask(match e {
         "pdf" => &[Text, Image],
-        _ if IMAGE.contains(&e) => &[Text, Image],
+        _ if IMAGE.contains(&e) && media::decodable(path) => &[Text, Image],
+        _ if IMAGE.contains(&e) => &[Text],
         _ if AUDIO.contains(&e) => &[Text, Audio],
         _ if VIDEO.contains(&e) => &[Text, Image, Audio],
         _ => &[],
@@ -346,14 +347,15 @@ mod tests {
     }
 
     #[test]
-    fn media_is_indexable_by_metadata_but_not_heavy_until_lily_embeds_it() {
+    fn media_is_indexable_by_metadata_but_not_heavy_without_a_projector() {
         for f in ["a.jpg", "a.mp3", "a.mkv", "a.pdf", "a.docx", "Makefile"] {
             assert!(indexable(Path::new(f)), "{f}");
         }
         assert!(!indexable(Path::new("a.exe")));
-        // Today lily embeds text only: media gets the text bit, which flips when it gains Image/Audio.
+        // Tests spawn no embedder, so there is no projector: media gets only the text bit.
         let text = embed::supported_mask(&[Modality::Text]);
         assert_eq!(wanted_mask(Path::new("a.jpg")), text);
+        assert_eq!(wanted_mask(Path::new("a.heic")), text);
         assert_eq!(wanted_mask(Path::new("a.docx")), 0);
         assert!(!heavy(Path::new("a.mkv")) && !heavy(Path::new("a.pdf")));
     }
