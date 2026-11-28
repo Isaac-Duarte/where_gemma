@@ -40,6 +40,7 @@ espeak-ng -w "$c/clip3.wav" "Good morning. Here is the weather forecast for toda
 ff -f lavfi -i "sine=frequency=1000:duration=3" -af volume=0.5 "$ex/beep.wav"
 
 ff -f lavfi -i "smptehdbars=size=1280x720:rate=25:duration=20" -g 25 -pix_fmt yuv420p "$c/movie1.mp4"
-ff -f lavfi -i "mandelbrot=size=1280x720:rate=25" -t 20 -g 25 -pix_fmt yuv420p "$c/movie2.mp4"
+# Shorter than the keyframe interval used by the indexer: it must still get a frame.
+ff -f lavfi -i "mandelbrot=size=1280x720:rate=25" -t 3 -g 25 -pix_fmt yuv420p "$c/movie2.mp4"
 
 XDG_CACHE_HOME=$dir/cache "$bin" eval "$dir"

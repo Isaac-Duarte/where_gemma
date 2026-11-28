@@ -191,8 +191,8 @@ pub fn render_frame(path: &Path, secs: usize) -> anyhow::Result<PathBuf> {
     Ok(jpg)
 }
 
-/// One frame every `FRAME_EVERY_S` seconds. Only keyframes are decoded; the fps
-/// filter picks the latest one at or before each mark. `-discard` drops the other
+/// One frame every `FRAME_EVERY_S` seconds. Only keyframes are decoded; the fps filter picks
+/// the latest one at or before each mark (`round=up`; the default yields nothing under 5 s). `-discard` drops the other
 /// packets in the demuxer (mp4/mov: ~25x less CPU), `-skip_frame` in native decoders.
 /// shortcut: Matroska/WebM ignore `-discard` and Aurora's libopenh264/libvpx ignore `-skip_frame`,
 /// so those still decode every frame; seek per mark with `-ss` before `-i` if mkv libraries matter.
@@ -213,7 +213,7 @@ fn frames(path: &Path) -> anyhow::Result<Vec<Piece>> {
         .arg(path)
         .args([
             "-vf",
-            &format!("fps=1/{FRAME_EVERY_S},scale=768:-2"),
+            &format!("fps=1/{FRAME_EVERY_S}:round=up,scale=768:-2"),
             "-frames:v",
             &MAX_FRAMES.to_string(),
         ])
