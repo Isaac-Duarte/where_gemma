@@ -6,6 +6,7 @@
 //! `where-gemma search Q`   print results for Q (prefix `code:` for the code index)
 //! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
 
+mod config;
 mod embed;
 mod eval;
 mod extract;
@@ -38,13 +39,12 @@ impl Core {
     fn open(db: &Path) -> Result<Self> {
         let data = data_dir();
         std::fs::create_dir_all(db.parent().unwrap_or(&data))?;
-        let model = std::env::var_os("WHERE_GEMMA_MODEL")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data.join("embeddinggemma-2-BF16.gguf"));
+        let model = config::get().model(&data);
         anyhow::ensure!(
             model.exists(),
-            "no model at {} (set WHERE_GEMMA_MODEL or link an EmbeddingGemma 2 GGUF there)",
-            model.display()
+            "no model at {} (set `model` in {}, WHERE_GEMMA_MODEL, or link an EmbeddingGemma 2 GGUF there)",
+            model.display(),
+            config::path().display()
         );
         Ok(Self {
             store: Arc::new(Store::open(db)?),
@@ -163,7 +163,7 @@ fn main() -> Result<()> {
             indexer::run(
                 &core.store,
                 &core.embedder,
-                &indexer::roots(),
+                &config::get().roots(),
                 &core.control,
                 false,
             )?;

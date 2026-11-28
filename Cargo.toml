@@ -21,6 +21,8 @@ futures-lite = "2.6"
 ignore = "0.4.35"
 libc = "0.2.191"
 notify = "9"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
 # Must match lily's rusqlite: libsqlite3-sys can only be linked once.
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
 
