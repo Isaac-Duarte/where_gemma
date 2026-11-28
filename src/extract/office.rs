@@ -153,6 +153,8 @@ pub fn sheets(path: &Path) -> anyhow::Result<Vec<Piece>> {
 }
 
 /// .doc / .ppt through the CLI `legacy_tool` found on PATH.
+/// shortcut: antiword refuses very short documents and catppt finds no text in LibreOffice-written
+/// .ppt (it reads PowerPoint's slide text records only); add a fallback if such files turn up.
 pub fn legacy(tool: &str, path: &Path) -> anyhow::Result<Vec<Piece>> {
     let out = Command::new(tool).arg(path).output()?;
     anyhow::ensure!(out.status.success(), "{tool} failed");
