@@ -1,9 +1,11 @@
-//! `~/.config/where-gemma/config.toml`: the folders to index, extra exclusions, the model path.
-//! Read once at startup; hand edits apply on the next start.
+//! `~/.config/where-gemma/config.toml`: the folders to index, extra exclusions, the model path,
+//! the indexing effort. Read once at startup; hand edits apply on the next start.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::Duration;
 
+use anyhow::Context as _;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +16,55 @@ const HEADER: &str = "\
 #          globs (*.iso) or absolute paths (/home/me/Downloads/old).
 # model:   EmbeddingGemma 2 GGUF (default ~/.local/share/where-gemma/embeddinggemma-2-BF16.gguf);
 #          the WHERE_GEMMA_MODEL environment variable overrides it.
+# effort:  how hard indexing works the machine: \"low\", \"medium\" (default) or \"high\". Lower
+#          rests longer between batches. Searches are never slowed. Also in the tray menu.
 ";
+
+/// The longest single rest, however long the batch took.
+const MAX_REST: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl Effort {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
+
+    /// As written in the config file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Wall time per unit of model time: 1 is flat out.
+    pub fn slowdown(self) -> u32 {
+        match self {
+            Self::Low => 4,
+            Self::Medium => 2,
+            Self::High => 1,
+        }
+    }
+
+    /// How long to rest after a batch that took `busy`.
+    pub fn rest(self, busy: Duration) -> Duration {
+        (busy * (self.slowdown() - 1)).min(MAX_REST)
+    }
+
+    /// Text pieces per model call; shorter calls leave the desktop more gaps.
+    pub fn batch(self) -> usize {
+        match self {
+            Self::Low => 16,
+            _ => crate::embed::MAX_BATCH,
+        }
+    }
+}
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -23,6 +73,10 @@ pub struct Config {
     pub exclude: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Any value, so a misspelled one can't fail the whole file and put the default folders in
+    /// place of the user's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<toml::Value>,
     #[serde(skip)]
     home: PathBuf,
     #[serde(skip)]
@@ -66,6 +120,19 @@ impl Config {
             .map(PathBuf::from)
             .or_else(|| self.model.as_deref().map(|m| self.expand(m)))
             .unwrap_or_else(|| data.join("embeddinggemma-2-BF16.gguf"))
+    }
+
+    pub fn effort(&self) -> Effort {
+        let Some(v) = &self.effort else {
+            return Effort::default();
+        };
+        let named = |e: &Effort| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(e.name()));
+        Effort::ALL.into_iter().find(named).unwrap_or_else(|| {
+            eprintln!(
+                "where-gemma: effort = {v} isn't \"low\", \"medium\" or \"high\"; using medium"
+            );
+            Effort::default()
+        })
     }
 
     /// True if `path` (absolute) or one of its parents matches an `exclude` pattern.
@@ -132,6 +199,57 @@ fn save(cfg: &Config, file: &Path) -> anyhow::Result<()> {
     std::fs::write(&tmp, format!("{HEADER}\n{}", toml::to_string(cfg)?))?;
     std::fs::rename(tmp, file)?;
     Ok(())
+}
+
+/// Sets `effort` in the config file as it is on disk now, leaving every other line alone.
+pub fn save_effort(effort: Effort) -> anyhow::Result<()> {
+    // Through a symlink, so the rename doesn't replace it. A missing file stays missing: one
+    // holding only `effort` would list no folders.
+    let file = path().canonicalize().context("no config file")?;
+    let new = with_effort(&std::fs::read_to_string(&file)?, effort)?;
+    let tmp = file.with_extension("toml.tmp");
+    std::fs::write(&tmp, new)?;
+    std::fs::rename(tmp, file)?;
+    Ok(())
+}
+
+/// `text` with its `effort` line replaced, or added. An error if the result wouldn't parse.
+fn with_effort(text: &str, effort: Effort) -> anyhow::Result<String> {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+    let set = format!("effort = \"{}\"", effort.name());
+    let found = lines
+        .iter()
+        // Top-level keys come before the first [table].
+        .take_while(|l| !l.trim_start().starts_with('['))
+        .position(|l| {
+            let rest = l.trim_start().strip_prefix("effort");
+            rest.is_some_and(|r| r.trim_start().starts_with('='))
+        });
+    if let Some(i) = found {
+        let line = lines[i].trim_end();
+        let comment = line.find('#').map(|at| format!("   {}", &line[at..]));
+        let end = &lines[i][line.len()..];
+        lines[i] = format!("{set}{}{end}", comment.unwrap_or_default());
+    } else {
+        // Below the header comments and above every key, so it's top-level.
+        let at = lines
+            .iter()
+            .take_while(|l| l.trim().is_empty() || l.trim_start().starts_with('#'))
+            .count();
+        if let Some(last) = lines[..at].last_mut()
+            && !last.ends_with('\n')
+        {
+            last.push('\n');
+        }
+        lines.insert(at, format!("{set}\n"));
+    }
+    let new = lines.concat();
+    let table: toml::Table = toml::from_str(&new).context("the file isn't valid TOML")?;
+    anyhow::ensure!(
+        table.get("effort").and_then(|v| v.as_str()) == Some(effort.name()),
+        "can't place the effort line; edit it by hand"
+    );
+    Ok(new)
 }
 
 /// The XDG user dirs (`~/`-relative), or the usual English names without `user-dirs.dirs`.
@@ -209,5 +327,37 @@ mod tests {
         assert!(cfg.excluded(Path::new("/srv/docs/old/a.txt"), false));
         assert!(!cfg.excluded(Path::new("/srv/docs/new/a.txt"), false));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn effort_rests_in_proportion() {
+        let rests = |busy| Effort::ALL.map(|e| e.rest(Duration::from_secs(busy)).as_secs());
+        assert_eq!(rests(10), [30, 10, 0]);
+        assert_eq!(rests(100), [60, 60, 0], "capped");
+    }
+
+    #[test]
+    fn saving_effort_changes_only_its_line() {
+        use Effort::{High, Low};
+        let mine = "# mine\n\nfolders = [\n  \"~/Notes\", # keep\n]\n";
+        let added = with_effort(mine, Low).unwrap();
+        assert_eq!(
+            added,
+            mine.replace("\nfolders", "\neffort = \"low\"\nfolders")
+        );
+        assert_eq!(
+            with_effort(&added, High).unwrap(),
+            added.replace("\"low\"", "\"high\"")
+        );
+        // A misspelled value keeps the folders, and is replaced in place with its comment.
+        let typo = "folders = [\"/srv\"]\neffort = \"lwo\" # quiet\nmodel = \"m\"";
+        let cfg: Config = toml::from_str(typo).unwrap();
+        assert_eq!((cfg.folders.len(), cfg.effort()), (1, Effort::Medium));
+        assert_eq!(
+            with_effort(typo, Low).unwrap(),
+            typo.replace("\"lwo\" # quiet", "\"low\"   # quiet")
+        );
+        // A broken file is left alone.
+        assert!(with_effort("folders = [", Low).is_err());
     }
 }

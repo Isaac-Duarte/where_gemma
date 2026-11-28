@@ -65,7 +65,7 @@ file; without it the shortcut is skipped and logged, and you can bind the `where
 yourself as before.
 
 **Tray:** shows the indexing state (Full / Light on battery / Paused on battery / Paused, and
-progress with the time left; the launcher adds a progress ring), with Search, Pause/Resume indexing, Edit settings… and Quit. It stays Active: bars like
+progress with the time left; the launcher adds a progress ring), with Search, Effort, Pause/Resume indexing, Edit settings… and Quit. It stays Active: bars like
 Waybar hide Passive items entirely, which would leave no way to pause or quit.
 
 **Settings:** `~/.config/where-gemma/config.toml` (an old `folders` file is migrated once):
@@ -74,9 +74,15 @@ Waybar hide Passive items entirely, which would leave no way to pause or quit.
 folders = ["~/Documents", "~/Downloads"]   # indexed recursively
 exclude = ["node_modules", "*.iso", "/home/me/Downloads/old"]   # gitignore-style
 model = "~/models/embeddinggemma-2-BF16.gguf"
+effort = "medium"                          # low, medium (default) or high
 ```
 
 Changes apply on restart: `systemctl --user restart where-gemma`.
+
+**Effort** sets how hard indexing works the machine. After each model call, medium rests as long
+as the call took, and low three times as long (at most 60 s at once), also sending smaller text
+batches; high never rests. Searches and `eval` are always full speed. Change it in the tray's
+Effort menu, which applies at once and rewrites only the `effort` line.
 
 ## Use
 

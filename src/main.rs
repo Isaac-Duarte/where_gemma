@@ -226,6 +226,7 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("index") => {
             let core = Core::open(&data_dir().join("index.db"))?;
+            core.control.set_effort(config::get().effort());
             indexer::run(
                 &core.store,
                 &core.embedder,
@@ -289,6 +290,7 @@ fn gui(req: Option<Cmd>) -> Result<()> {
     });
 
     let core = Arc::new(Core::open(&data_dir().join("index.db"))?);
+    core.control.set_effort(config::get().effort());
     power::watch(core.control.clone());
     indexer::start(
         core.store.clone(),

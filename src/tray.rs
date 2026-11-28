@@ -1,4 +1,4 @@
-//! The StatusNotifierItem tray icon: status, search, pause/resume, settings, quit.
+//! The StatusNotifierItem tray icon: status, search, pause/resume, effort, settings, quit.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +7,7 @@ use async_channel::Sender;
 use futures_lite::future::block_on;
 use ksni::TrayMethods as _;
 
+use crate::config::{self, Effort};
 use crate::power::Mode;
 use crate::{APP_ID, Cmd, Core};
 
@@ -101,12 +102,38 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into(),
+            SubMenu {
+                label: "Effort".into(),
+                icon_name: "speedometer".into(),
+                submenu: vec![
+                    RadioGroup {
+                        // `Effort::ALL` is in declaration order.
+                        selected: self.core.control.effort() as usize,
+                        select: Box::new(|t: &mut Self, i| {
+                            let effort = Effort::ALL[i];
+                            t.core.control.set_effort(effort);
+                            if let Err(e) = config::save_effort(effort) {
+                                eprintln!("where-gemma: effort not saved: {e:#}");
+                            }
+                        }),
+                        options: ["Low", "Medium", "High"]
+                            .map(|label| RadioItem {
+                                label: label.into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: "Edit settings…".into(),
                 icon_name: "configure".into(),
                 // shortcut: opens config.toml in the default editor; the settings window replaces it (W4).
                 activate: Box::new(|_| {
-                    if let Err(e) = crate::open::open(&crate::config::path(), "") {
+                    if let Err(e) = crate::open::open(&config::path(), "") {
                         eprintln!("where-gemma: {e:#}");
                     }
                 }),

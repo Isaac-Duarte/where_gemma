@@ -4,7 +4,7 @@
 //! indexer is done, freeing GPU memory.
 
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -204,10 +204,14 @@ fn serve<M>(
     }
 }
 
+/// What the indexer does after each of its model calls, given how long the call took.
+type Rest = Arc<dyn Fn(Duration) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Embedder {
     tx: mpsc::Sender<Msg>,
-    interactive: bool,
+    /// `None` is a search's handle, which never waits.
+    rest: Option<Rest>,
 }
 
 impl Embedder {
@@ -253,16 +257,14 @@ impl Embedder {
                 })
             })
             .expect("spawn embedder thread");
-        Self {
-            tx,
-            interactive: true,
-        }
+        Self { tx, rest: None }
     }
 
-    /// The indexer's handle: its requests don't keep the model loaded past `release`.
-    pub fn background(&self) -> Self {
+    /// The indexer's handle: its requests don't keep the model loaded past `release`, and each
+    /// is followed by `rest`.
+    pub fn background(&self, rest: impl Fn(Duration) + Send + Sync + 'static) -> Self {
         Self {
-            interactive: false,
+            rest: Some(Arc::new(rest)),
             ..self.clone()
         }
     }
@@ -275,7 +277,7 @@ impl Embedder {
             inputs: vec![MultimodalInput {
                 parts: vec![warmup],
             }],
-            interactive: self.interactive,
+            interactive: self.rest.is_none(),
             reply: mpsc::channel().0, // nobody waits: a failure shows on the next search
         });
     }
@@ -298,10 +300,7 @@ impl Embedder {
                 }
             }
         });
-        Self {
-            tx,
-            interactive: true,
-        }
+        Self { tx, rest: None }
     }
 
     /// Blocking: one embedding per input. Media is decoded here, on the caller's
@@ -344,14 +343,21 @@ impl Embedder {
         }
         let (reply, rx) = mpsc::channel();
         let gone = || anyhow::Error::new(Unavailable("the embedder thread is gone".into()));
+        let start = Instant::now();
         self.tx
             .send(Msg::Embed {
                 inputs,
-                interactive: self.interactive,
+                interactive: self.rest.is_none(),
                 reply,
             })
             .map_err(|_| gone())?;
-        rx.recv().map_err(|_| gone())?
+        let res = rx.recv().map_err(|_| gone())?;
+        if let Some(rest) = &self.rest
+            && res.is_ok()
+        {
+            rest(start.elapsed());
+        }
+        res
     }
 }
 
@@ -488,10 +494,7 @@ mod tests {
                 }
             })
         });
-        let embedder = Embedder {
-            tx,
-            interactive: true,
-        };
+        let embedder = Embedder { tx, rest: None };
         let media = || {
             vec![MultimodalInput {
                 parts: vec![MultimodalPart::Audio(Vec::new())],
@@ -515,10 +518,7 @@ mod tests {
                 Err(Unavailable("no memory".into()).into())
             })
         });
-        let embedder = Embedder {
-            tx,
-            interactive: true,
-        };
+        let embedder = Embedder { tx, rest: None };
         embedder.prewarm();
         embedder.prewarm(); // reopening at once doesn't try again
         assert!(embedder.embed(vec!["q".into()]).is_err());

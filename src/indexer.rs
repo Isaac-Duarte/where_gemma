@@ -12,7 +12,7 @@ use anyhow::Result;
 use notify::{EventKindMask, RecursiveMode, Watcher as _};
 use rusqlite::Connection;
 
-use crate::config;
+use crate::config::{self, Effort};
 use crate::embed::{self, Embedder, Part, Unavailable};
 use crate::extract::{self, Piece};
 use crate::power::{self, Mode, Power};
@@ -31,6 +31,8 @@ const SMALL_PASS: usize = 10;
 const RATE_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// A pass must have run this long, and handled `SMALL_PASS` files, before it gets an ETA.
 const RATE_WARMUP: Duration = Duration::from_secs(30);
+/// How much history the rate keeps when the effort changes, so new timings soon outweigh it.
+const RATE_RESEED: Duration = Duration::from_secs(30);
 
 /// Indexer status and controls, shared by the indexer, the power watcher, the launcher and the tray.
 pub struct Control {
@@ -48,6 +50,7 @@ struct State {
     power: Power,
     user_paused: bool,
     mode: Mode,
+    effort: Effort,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +105,15 @@ impl Rate {
         self.last = now;
     }
 
+    /// Files now take `slower` times as long: shift the estimate at once and trust it less.
+    /// shortcut: assumes the model is the whole cost, so extraction-heavy folders overshoot until
+    /// new timings take over.
+    fn repace(&mut self, slower: f64) {
+        let keep = (RATE_RESEED.as_secs_f64() / self.secs).min(1.);
+        self.files *= keep;
+        self.secs *= keep * slower;
+    }
+
     fn left(&self, done: usize, total: usize) -> Option<Duration> {
         (done >= SMALL_PASS && done < total && self.ran >= RATE_WARMUP)
             .then(|| Duration::from_secs_f64((total - done) as f64 * self.secs / self.files))
@@ -120,6 +132,8 @@ impl Default for Control {
                 power: Power::default(),
                 user_paused: false,
                 mode: Mode::Full,
+                // Flat out until the config's is set: `eval` and the tests never rest.
+                effort: Effort::High,
             }),
             tx,
             rx: Mutex::new(rx),
@@ -148,6 +162,33 @@ impl Control {
 
     pub fn set_power(&self, power: Power) -> Mode {
         self.update(|s| s.power = power)
+    }
+
+    pub fn effort(&self) -> Effort {
+        self.state.lock().unwrap().effort
+    }
+
+    pub fn set_effort(&self, effort: Effort) {
+        let was = std::mem::replace(&mut self.state.lock().unwrap().effort, effort);
+        if was != effort {
+            let slower = f64::from(effort.slowdown()) / f64::from(was.slowdown());
+            self.rate.lock().unwrap().repace(slower);
+        }
+    }
+
+    /// Rests after a background model call that took `busy`, as the effort asks. A pause, another
+    /// mode or another effort cuts it short.
+    fn rest(&self, busy: Duration) {
+        let now = || (self.mode(), self.effort());
+        let was = now();
+        let until = Instant::now() + was.1.rest(busy);
+        while now() == was {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(250)));
+        }
     }
 
     /// Starts counting a pass of `total` files. The rate starts over, so time spent paused,
@@ -191,10 +232,11 @@ pub fn run(
     store: &Store,
     embedder: &Embedder,
     roots: &[PathBuf],
-    ctl: &Control,
+    ctl: &Arc<Control>,
     watch: bool,
 ) -> Result<()> {
-    let embedder = embedder.background();
+    let pace = ctl.clone();
+    let embedder = embedder.background(move |busy| pace.rest(busy));
     let mut ix = Indexer {
         store,
         conn: store.conn()?,
@@ -486,7 +528,7 @@ impl Indexer<'_> {
             Ok(Some(doc)) => {
                 self.pending.push(doc);
                 let inputs: usize = self.pending.iter().map(|d| d.texts.len()).sum();
-                if inputs >= embed::MAX_BATCH {
+                if inputs >= self.ctl.effort().batch() {
                     self.flush()?;
                 }
             }
@@ -499,7 +541,15 @@ impl Indexer<'_> {
     fn flush(&mut self) -> Result<()> {
         let docs = std::mem::take(&mut self.pending);
         let texts: Vec<&[String]> = docs.iter().map(|d| d.texts.as_slice()).collect();
-        let vecs = embed_batch(&texts, |t| self.embedder.embed(t));
+        let size = self.ctl.effort().batch();
+        let vecs = embed_batch(&texts, |t| {
+            // A big file goes in parts too, so no model call outlasts a batch.
+            let mut out = Vec::with_capacity(t.len());
+            for part in t.chunks(size) {
+                out.extend(self.embedder.embed(part.to_vec())?);
+            }
+            Ok(out)
+        });
         for (doc, vecs) in docs.iter().zip(vecs) {
             let code = extract::in_code_index(&doc.path);
             let res = vecs.and_then(|v| {
@@ -677,6 +727,10 @@ mod tests {
         r.step(at(90));
         assert!((600..900).contains(&left(&r)), "{}", left(&r));
         assert_eq!(r.left(1000, 1000), None);
+        // Lower effort shows in the estimate at once.
+        let before = left(&r);
+        r.repace(2.);
+        assert!(left(&r).abs_diff(2 * before) <= 1);
 
         // A new pass forgets the old one, and a pass cut short reads as finished.
         let ctl = Control::default();
@@ -689,6 +743,29 @@ mod tests {
         assert_eq!(ctl.status().progress(), None);
         ctl.begin(2);
         assert_eq!(ctl.status().progress(), None, "too small to show");
+    }
+
+    #[test]
+    fn only_the_indexer_rests_and_a_new_effort_ends_it() {
+        let rests = Arc::new(AtomicUsize::new(0));
+        let n = rests.clone();
+        let search = Embedder::fake(|inputs| Ok(vec![Vec::new(); inputs.len()]));
+        let indexer = search.background(move |_| {
+            n.fetch_add(1, Ordering::Relaxed);
+        });
+        search.embed(vec!["q".into()]).unwrap();
+        indexer.embed(vec!["d".into()]).unwrap();
+        assert_eq!(rests.load(Ordering::Relaxed), 1);
+
+        let ctl = Arc::new(Control::default());
+        ctl.set_effort(Effort::Low);
+        let other = ctl.clone();
+        let start = Instant::now();
+        let resting = std::thread::spawn(move || other.rest(Duration::from_secs(20)));
+        std::thread::sleep(Duration::from_millis(100));
+        ctl.set_effort(Effort::High);
+        resting.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
