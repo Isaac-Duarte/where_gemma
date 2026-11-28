@@ -207,6 +207,10 @@ impl Launcher {
             InputState::new(window, cx).placeholder("Search your files…   code: searches code")
         });
         input.update(cx, |input, cx| input.focus(window, cx));
+        // Not while the indexer waits out a busy GPU; a search still tries.
+        if !core.control.status().waiting {
+            core.embedder.prewarm();
+        }
         let _sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             InputEvent::Change => this.search_text(cx),
             InputEvent::PressEnter { secondary, .. } => this.open_selected(*secondary, window, cx),

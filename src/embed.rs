@@ -267,6 +267,19 @@ impl Embedder {
         }
     }
 
+    /// Loads the text model ahead of the first search, without waiting for it. It counts as
+    /// a search for the idle drop and the cooldown; a text input leaves the projector out.
+    pub fn prewarm(&self) {
+        let warmup = MultimodalPart::Text(query_prompt("warmup", false));
+        let _ = self.tx.send(Msg::Embed {
+            inputs: vec![MultimodalInput {
+                parts: vec![warmup],
+            }],
+            interactive: self.interactive,
+            reply: mpsc::channel().0, // nobody waits: a failure shows on the next search
+        });
+    }
+
     /// Lets the model go soon, unless a search used it in the last `IDLE`.
     pub fn release(&self) {
         let _ = self.tx.send(Msg::Release);
@@ -490,5 +503,25 @@ mod tests {
         assert_eq!(seen.try_iter().count(), 1);
         assert!(embedder.embed(vec!["q".into()]).is_ok());
         assert_eq!(seen.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn prewarm_loads_without_media_and_backs_off_like_a_search() {
+        let (tx, rx) = mpsc::channel();
+        let (calls, seen) = mpsc::channel();
+        std::thread::spawn(move || {
+            serve::<()>(rx, move |_, inputs| {
+                calls.send(has_media(inputs)).unwrap();
+                Err(Unavailable("no memory".into()).into())
+            })
+        });
+        let embedder = Embedder {
+            tx,
+            interactive: true,
+        };
+        embedder.prewarm();
+        embedder.prewarm(); // reopening at once doesn't try again
+        assert!(embedder.embed(vec!["q".into()]).is_err());
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [false]);
     }
 }
