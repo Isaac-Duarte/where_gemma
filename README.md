@@ -14,19 +14,22 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   anything that looks like a key or credential, and your `exclude` patterns are skipped.
 - **Pieces**: text, markdown and code are cut into ~1500-char chunks (`L<line>`), PDFs per page
   (`p<n>`, via `pdftotext`), slides per slide, plus docx/xlsx/odt/odp/ods text.
-- **Modalities**: EmbeddingGemma 2 puts text, images, audio and video in one space. Media is
-  already extracted, waiting on lily: images as-is, PDF pages rendered as images (`pdftoppm`),
-  video as a frame every 10 s plus audio, audio as 30 s windows every 25 s at 16 kHz mono
-  (`ffmpeg`). A file type is indexed once `embed::supports` says lily can embed it; until then
-  its files stay unrecorded, and each file stores the modality mask it was indexed with, so
-  PDFs and videos are re-indexed when a new modality lands. Today lily embeds text.
+- **Modalities**: EmbeddingGemma 2 puts text, images, audio and video in one space, so a text
+  query finds a photo, a chart on a PDF page, a voice memo or a moment in a video. Images go in
+  as they are (AVIF through `ffmpeg`; HEIC/HEVC can't be decoded on stock Aurora, so those keep
+  only their metadata), PDF pages as rendered images (`pdftoppm`), video as a keyframe every
+  10 s plus audio, audio as 30 s windows every 25 s at 16 kHz mono (`ffmpeg`). Media search
+  needs the projector GGUF (`mmproj-*.gguf`) beside the model; without it everything is
+  text-only. Each file stores the modality mask it was indexed with, so media files are
+  re-indexed when the projector appears. Media work waits for AC power.
 - **Previews** show the image, the rendered PDF page, or the video frame at the hit, cached
   under `~/.cache/where-gemma/thumbs`.
 - **Search**: the query (`task: search result | query: …`) is scored against a 256-d Matryoshka
   copy of every vector in RAM, the shortlist is reranked at the full 768-d from SQLite, and chunks
   containing every query word (FTS5) get a small boost. Best chunk per file wins.
 - **Code** lives in its own index: start the query with `code:`.
-- **Model**: loaded on first use, dropped after 3 idle minutes to free GPU memory.
+- **Model**: model and projector load on first use and are dropped after 3 idle minutes to
+  free GPU memory.
 
 ## Install
 
@@ -48,6 +51,8 @@ restarts it on failure. Logs: `journalctl --user -u where-gemma`. `make uninstal
 `model` in the config, or set `WHERE_GEMMA_MODEL`. BF16 is the default: on M5 it is both fastest
 in lily (no dequantization before the cooperative-matrix units, ~14% more throughput than Q8_0)
 and lossless; Q8_0 or UD-Q4_K_XL only save memory.
+For media search, keep an `mmproj` GGUF in the same directory as the model (a symlinked model is
+resolved first, so beside its target).
 
 **Shortcut:** on first start, KDE asks you to confirm `Ctrl+Space` for "Open where-gemma" (change
 it there, or later in System Settings → Keyboard → Shortcuts). It needs the installed `.desktop`
@@ -85,6 +90,9 @@ The checked-in `evals/` set (37 files, 31 reworded queries) scores recall@1 97%,
 Q8_0 alike). It is too easy to separate prompt variants (`title: none` vs file name, code vs search
 prompt all tie), so for tuning, write a `queries.tsv` over your own files and point `eval` at it.
 
+`evals/media.sh` is the media check (KDE wallpapers plus generated audio, video and PDFs; needs
+`ffmpeg`, `magick`, `espeak-ng`): 17/17 queries at rank 1, including four search-by-example ones.
+
 Launcher keys: type to search, `↑/↓` select, `Enter` open, `Ctrl+Enter` reveal in Dolphin,
 `Esc` close. Like KRunner, it closes when you click elsewhere. To search by example, right-click a
 file in Dolphin → **Find similar files**. Every command but `daemon` talks to the running instance
@@ -113,7 +121,4 @@ Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `un
 ## Not yet
 
 The settings window (W4), the full window (grid, filters), opening PDFs/code at the matched
-page/line, and turning media on, which waits on lily's multimodal API. `embed::Embedder::embed_parts` is the one place to wire it: proposed
-`EmbeddingGemma2Model::supports(Modality)` and `embed(&[&[Part]], dims)` with
-`Part::{Text(&str), Image(&Path), Audio(&[f32] /* 16 kHz mono */)}`. Video needs no part of its
-own: it arrives as frames and audio windows.
+page/line.
