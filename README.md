@@ -30,7 +30,12 @@ where-gemma                  # open the launcher; run again to toggle it
 where-gemma index            # bring the index up to date once and exit
 where-gemma search "dentist invoice from last spring"
 where-gemma search "code: retry with exponential backoff"
+where-gemma eval [DIR]       # recall@1/@5, MRR over DIR/corpus + DIR/queries.tsv (default evals/)
 ```
+
+The checked-in `evals/` set (37 files, 31 reworded queries) scores recall@1 97%, MRR 0.984 with
+Q8_0. It is too easy to separate prompt variants (`title: none` vs file name, code vs search
+prompt all tie), so for tuning, write a `queries.tsv` over your own files and point `eval` at it.
 
 Launcher keys: type to search, `↑/↓` select, `Enter` open, `Ctrl+Enter` reveal in Dolphin,
 `Esc` close. Drop a file onto the launcher to find similar files.

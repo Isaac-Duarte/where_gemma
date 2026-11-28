@@ -3,8 +3,10 @@
 //! `where-gemma`            open the launcher (or toggle it if already running)
 //! `where-gemma index`      bring the index up to date once, then exit
 //! `where-gemma search Q`   print results for Q (prefix `code:` for the code index)
+//! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
 
 mod embed;
+mod eval;
 mod extract;
 mod indexer;
 mod launcher;
@@ -31,9 +33,9 @@ pub struct Core {
 }
 
 impl Core {
-    fn open() -> Result<Self> {
+    fn open(db: &Path) -> Result<Self> {
         let data = data_dir();
-        std::fs::create_dir_all(&data)?;
+        std::fs::create_dir_all(db.parent().unwrap_or(&data))?;
         let model = std::env::var_os("WHERE_GEMMA_MODEL")
             .map(PathBuf::from)
             .unwrap_or_else(|| data.join("embeddinggemma-2-Q8_0.gguf"));
@@ -43,7 +45,7 @@ impl Core {
             model.display()
         );
         Ok(Self {
-            store: Arc::new(Store::open(&data.join("index.db"))?),
+            store: Arc::new(Store::open(db)?),
             embedder: Embedder::spawn(model),
             progress: Arc::default(),
         })
@@ -61,7 +63,7 @@ impl Core {
         let q: String = q.chars().take(2000).collect();
         let v = self
             .embedder
-            .embed(vec![embed::query_prompt(&q)])?
+            .embed(vec![embed::query_prompt(&q, code)])?
             .remove(0);
         self.store
             .search(&self.store.conn()?, &v, &q, code, None, RESULTS)
@@ -150,7 +152,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("index") => {
-            let core = Core::open()?;
+            let core = Core::open(&data_dir().join("index.db"))?;
             indexer::run(
                 &core.store,
                 &core.embedder,
@@ -160,15 +162,16 @@ fn main() -> Result<()> {
             )?;
             println!("{} passages indexed", core.store.chunk_count());
         }
+        Some("eval") => eval::run(Path::new(args.get(1).map_or("evals", String::as_str)))?,
         Some("search") => {
-            let core = Core::open()?;
+            let core = Core::open(&data_dir().join("index.db"))?;
             for hit in core.search(&args[1..].join(" "))? {
                 println!("{:.3}  {}  {}", hit.score, hit.path.display(), hit.loc);
             }
         }
         None => gui()?,
         Some(_) => {
-            eprintln!("usage: where-gemma [index | search QUERY]");
+            eprintln!("usage: where-gemma [index | search QUERY | eval [DIR]]");
             std::process::exit(2);
         }
     }
@@ -197,7 +200,7 @@ fn gui() -> Result<()> {
         }
     });
 
-    let core = Arc::new(Core::open()?);
+    let core = Arc::new(Core::open(&data_dir().join("index.db"))?);
     indexer::start(
         core.store.clone(),
         core.embedder.clone(),

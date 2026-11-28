@@ -1,0 +1,1 @@
+Router notes: moved mesh node to hallway, switched 5GHz to channel 149 to stop the connection dropping in the office.

@@ -28,8 +28,14 @@ pub fn supports(m: Modality) -> bool {
     m == Modality::Text
 }
 
-pub fn query_prompt(q: &str) -> String {
-    format!("task: search result | query: {q}")
+/// Prompts from google/embeddinggemma-2's config_sentence_transformers.json.
+pub fn query_prompt(q: &str, code: bool) -> String {
+    let task = if code {
+        "code retrieval"
+    } else {
+        "search result"
+    };
+    format!("task: {task} | query: {q}")
 }
 
 pub fn document_prompt(title: &str, text: &str) -> String {

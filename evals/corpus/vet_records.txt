@@ -1,0 +1,3 @@
+Patient: Biscuit (beagle, 4y)
+Rabies vaccine given 2024-06-10, booster due 2027-06.
+DHPP booster due next spring. Weight 11.2 kg.
