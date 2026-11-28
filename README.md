@@ -102,6 +102,19 @@ Launcher keys: type to search, `↑/↓` select, `Enter` open, `Ctrl+Enter` reve
 file in Dolphin → **Find similar files**. Every command but `daemon` talks to the running instance
 over `$XDG_RUNTIME_DIR/where-gemma.sock`.
 
+**Open at the match:** `Enter` opens the file in your default app for its type (System Settings →
+Default Applications), at the matched place when that app has a way to be told:
+
+| Match | Apps that jump to it |
+|---|---|
+| PDF page | Okular; Firefox, Brave, Chrome and Chromium (not their Flatpaks) |
+| Audio and video time | mpv, VLC |
+| Line in code, text and markdown | Zed, VS Code and VSCodium, Kate, KWrite |
+
+Any other app (Dragon, Elisa and Haruna included), and slides, sheets and chapters, open the file
+from the start. With no default app at all, an installed one from the table is used. Apps start as
+their own systemd user units, so restarting where-gemma doesn't close them.
+
 ## Build
 
 lily comes from git (`Isaac-Duarte/aurora-lily`, branch `feat/embeddinggemma2`). To build against
@@ -120,9 +133,8 @@ toolbox run -c gpui-kit-build bash -lc 'GLSLC=/run/host/usr/bin/glslc cargo buil
 ```
 
 Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `unzip`,
-`xdg-open`, `dbus-send`.
+`xdg-open`, `xdg-mime`, `gio`, `systemd-run`, `dbus-send`.
 
 ## Not yet
 
-The settings window (W4), the full window (grid, filters), opening PDFs/code at the matched
-page/line.
+The settings window (W4), the full window (grid, filters).
