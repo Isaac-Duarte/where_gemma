@@ -1,6 +1,6 @@
-//! EmbeddingGemma 2 on lily, owned by one thread. The model (and its multimodal
-//! projector, when one sits beside it) loads on the first request and is dropped
-//! after `IDLE` without requests, freeing GPU memory.
+//! EmbeddingGemma 2 on lily, owned by one thread. The text model loads on the first
+//! request, its multimodal projector (when one sits beside it) on the first media
+//! input. Both are dropped after `IDLE` without requests, freeing GPU memory.
 
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, mpsc};
@@ -15,7 +15,9 @@ use lily::embeddinggemma2::media::{
 };
 use lily::embeddinggemma2::mmproj::{MmProjConfig, find_mmproj_beside};
 use lily::embeddinggemma2::model::EmbeddingGemma2Model;
-use lily::embeddinggemma2::multimodal::{MultimodalInput, MultimodalPart, MultimodalScratch};
+use lily::embeddinggemma2::multimodal::{
+    MmProj, MultimodalInput, MultimodalPart, MultimodalScratch,
+};
 use lily::gguf::Gguf;
 use lily::metal::MetalContext;
 
@@ -93,6 +95,13 @@ pub fn document_prompt(title: &str, text: &str) -> String {
     format!("title: {title} | text: {text}")
 }
 
+fn has_media(inputs: &[MultimodalInput]) -> bool {
+    inputs
+        .iter()
+        .flat_map(|i| &i.parts)
+        .any(|p| !matches!(p, MultimodalPart::Text(_)))
+}
+
 type Job = (Vec<MultimodalInput>, mpsc::Sender<Result<Vec<Vec<f32>>>>);
 
 #[derive(Clone)]
@@ -123,9 +132,16 @@ impl Embedder {
                         Ok((inputs, reply)) => {
                             let res = (|| {
                                 if loaded.is_none() {
-                                    loaded = Some(load(&model_path, mmproj.as_deref())?);
+                                    loaded = Some(load(&model_path)?);
                                 }
                                 let (ctx, model, sc) = loaded.as_mut().unwrap();
+                                if let Some(path) = &mmproj
+                                    && model.mmproj.is_none()
+                                    && has_media(&inputs)
+                                {
+                                    model.mmproj =
+                                        Some(load_projector(ctx, path, model.cfg.hidden)?);
+                                }
                                 Ok(model
                                     .embed_multimodal(ctx, sc, &inputs, Some(DIMS), true)?
                                     .0)
@@ -249,21 +265,20 @@ fn est_tokens(part: &MultimodalPart) -> usize {
     }
 }
 
-fn load(
-    path: &Path,
-    mmproj: Option<&Path>,
-) -> Result<(MetalContext, EmbeddingGemma2Model, MultimodalScratch)> {
+/// Text only: `load_projector` adds the towers, and lily makes their scratch on first use.
+fn load(path: &Path) -> Result<(MetalContext, EmbeddingGemma2Model, MultimodalScratch)> {
     let ctx = MetalContext::new()?;
-    let model = EmbeddingGemma2Model::load_with_mmproj(&ctx, path, mmproj)
+    let model = EmbeddingGemma2Model::load(&ctx, path)
         .with_context(|| format!("loading {}", path.display()))?;
-    let sc = MultimodalScratch::new(
-        &ctx,
-        &model.cfg,
-        model.mmproj.as_ref(),
-        MAX_PACK_TOKENS,
-        MAX_BATCH,
-    )?;
+    let sc = MultimodalScratch::new(&ctx, &model.cfg, None, MAX_PACK_TOKENS, MAX_BATCH)?;
     Ok((ctx, model, sc))
+}
+
+fn load_projector(ctx: &MetalContext, path: &Path, hidden: usize) -> Result<MmProj> {
+    let mm =
+        MmProj::load(ctx, path, hidden).with_context(|| format!("loading {}", path.display()))?;
+    mm.prewarm(ctx)?;
+    Ok(mm)
 }
 
 #[cfg(test)]

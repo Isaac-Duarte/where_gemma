@@ -28,8 +28,8 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   copy of every vector in RAM, the shortlist is reranked at the full 768-d from SQLite, and chunks
   containing every query word (FTS5) get a small boost. Best chunk per file wins.
 - **Code** lives in its own index: start the query with `code:`.
-- **Model**: model and projector load on first use and are dropped after 3 idle minutes to
-  free GPU memory.
+- **Model**: the model loads on first use, the projector on the first image or audio; both are
+  dropped after 3 idle minutes to free GPU memory.
 
 ## Install
 
