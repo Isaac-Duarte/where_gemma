@@ -1,0 +1,367 @@
+//! Photos, audio and video: metadata as text today (EXIF, tags), plus frames
+//! and audio windows through ffmpeg once lily embeds images and audio.
+
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use exif::{In, Tag, Value};
+
+use super::{Piece, file_name, media_piece, mmss, thumbs_dir};
+use crate::embed::{self, Modality, Part};
+
+const FRAME_EVERY_S: usize = 10;
+const MAX_FRAMES: usize = 360;
+const AUDIO_RATE: usize = 16_000;
+const AUDIO_WINDOW_S: usize = 30;
+const AUDIO_HOP_S: usize = 25;
+// shortcut: decodes the first 20 min into RAM (~77 MB); stream windows from ffmpeg for longer recordings.
+const MAX_AUDIO_S: usize = 20 * 60;
+
+pub fn image(path: &Path) -> Vec<Piece> {
+    let mut out = Vec::new();
+    if embed::supports(Modality::Image) {
+        out.push(media_piece(path, "image".into(), Part::Image(path.into())));
+    }
+    out.push(info(path, exif_text(path)));
+    out
+}
+
+pub fn audio_file(path: &Path) -> anyhow::Result<Vec<Piece>> {
+    let mut out = Vec::new();
+    if embed::supports(Modality::Audio) {
+        out.extend(audio(path)?);
+    }
+    out.push(info(path, tags(path)));
+    Ok(out)
+}
+
+pub fn video(path: &Path) -> anyhow::Result<Vec<Piece>> {
+    let mut out = Vec::new();
+    if embed::supports(Modality::Image) {
+        out.extend(frames(path)?);
+    }
+    if embed::supports(Modality::Audio) {
+        out.extend(audio(path).unwrap_or_default()); // silent videos have no audio stream
+    }
+    out.push(info(path, tags(path)));
+    Ok(out)
+}
+
+/// The metadata as one text piece; just the file name when there is none.
+fn info(path: &Path, meta: String) -> Piece {
+    Piece {
+        loc: "info".into(),
+        text: if meta.is_empty() {
+            file_name(path)
+        } else {
+            meta
+        },
+        media: None,
+    }
+}
+
+/// Date, camera, lens and GPS from the EXIF block, without decoding the image.
+fn exif_text(path: &Path) -> String {
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut BufReader::new(file)) else {
+        return String::new();
+    };
+    let field = |tag| exif.get_field(tag, In::PRIMARY).map(|f| &f.value);
+    let ascii = |tag| match field(tag)? {
+        Value::Ascii(v) => Some(
+            String::from_utf8_lossy(v.first()?)
+                .trim_matches(['\0', ' '])
+                .to_string(),
+        )
+        .filter(|s| !s.is_empty()),
+        _ => None,
+    };
+    let degrees = |tag, ref_tag| match field(tag)? {
+        Value::Rational(v) if v.len() == 3 => Some(format!(
+            "{:.4} {}",
+            v[0].to_f64() + v[1].to_f64() / 60. + v[2].to_f64() / 3600.,
+            ascii(ref_tag)?
+        )),
+        _ => None,
+    };
+    let mut lines = Vec::new();
+    if let Some(d) = ascii(Tag::DateTimeOriginal).or_else(|| ascii(Tag::DateTime)) {
+        // "2024:05:12 14:03:00" -> "2024-05-12 14:03"
+        let d = d.replacen(':', "-", 2);
+        lines.push(format!("Photo taken {}", d.get(..16).unwrap_or(&d)));
+    }
+    let model = ascii(Tag::Model);
+    let camera = match (ascii(Tag::Make), model) {
+        // Most models already name the brand: "NIKON CORPORATION" + "NIKON D610".
+        (Some(make), Some(model)) if !model.starts_with(make.split(' ').next().unwrap_or("")) => {
+            Some(format!("{make} {model}"))
+        }
+        (make, model) => model.or(make),
+    };
+    lines.extend(camera.map(|c| format!("Camera {c}")));
+    lines.extend(ascii(Tag::LensModel).map(|l| format!("Lens {l}")));
+    if let (Some(lat), Some(lon)) = (
+        degrees(Tag::GPSLatitude, Tag::GPSLatitudeRef),
+        degrees(Tag::GPSLongitude, Tag::GPSLongitudeRef),
+    ) {
+        lines.push(format!("GPS {lat} {lon}"));
+    }
+    lines.extend(ascii(Tag::ImageDescription));
+    lines.join("\n")
+}
+
+/// Title, artist, album and similar tags, read by ffprobe from the container (no decoding).
+fn tags(path: &Path) -> String {
+    Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:format_tags:stream_tags",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .map(|o| tags_text(&o.stdout))
+        .unwrap_or_default()
+}
+
+fn tags_text(json: &[u8]) -> String {
+    let v: serde_json::Value = serde_json::from_slice(json).unwrap_or_default();
+    // Ogg and Opus keep their tags on the stream, everything else on the container.
+    let maps = std::iter::once(&v["format"]["tags"]).chain(
+        v["streams"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| &s["tags"]),
+    );
+    let mut lines = Vec::new();
+    for (key, val) in maps.filter_map(|m| m.as_object()).flatten() {
+        let label = match key.to_ascii_lowercase().as_str() {
+            "title" => "Title",
+            "artist" | "album_artist" => "Artist",
+            "album" => "Album",
+            "composer" => "Composer",
+            "genre" => "Genre",
+            "date" | "year" | "creation_time" => "Date",
+            "comment" | "description" | "synopsis" => "Comment",
+            "show" => "Show",
+            "location" | "com.apple.quicktime.location.iso6709" => "Location",
+            "com.apple.quicktime.model" | "com.android.model" => "Camera",
+            _ => continue,
+        };
+        let line = format!("{label}: {}", val.as_str().unwrap_or_default().trim());
+        if !line.ends_with(": ") && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    if let Some(secs) = v["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok())
+    {
+        lines.push(format!("Duration: {}", mmss(secs as usize)));
+    }
+    lines.join("\n")
+}
+
+/// One frame for the preview at `secs`, cached.
+pub fn render_frame(path: &Path, secs: usize) -> anyhow::Result<PathBuf> {
+    let jpg = thumbs_dir(path).join(format!("t{secs}.jpg"));
+    if !jpg.exists() {
+        std::fs::create_dir_all(jpg.parent().unwrap())?;
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-ss", &secs.to_string(), "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-vf", "scale=768:-2"])
+            .arg(&jpg)
+            .status()?
+            .success();
+        anyhow::ensure!(ok && jpg.exists(), "ffmpeg found no frame at {secs}s");
+    }
+    Ok(jpg)
+}
+
+/// One frame every `FRAME_EVERY_S` seconds. Only keyframes are decoded; the fps
+/// filter picks the latest one at or before each mark. `-discard` drops the other
+/// packets in the demuxer (mp4/mov: ~25x less CPU), `-skip_frame` in native decoders.
+/// shortcut: Matroska/WebM ignore `-discard` and Aurora's libopenh264/libvpx ignore `-skip_frame`,
+/// so those still decode every frame; seek per mark with `-ss` before `-i` if mkv libraries matter.
+fn frames(path: &Path) -> anyhow::Result<Vec<Piece>> {
+    let dir = thumbs_dir(path);
+    std::fs::create_dir_all(&dir)?;
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-discard",
+            "nokey",
+            "-skip_frame",
+            "nokey",
+            "-i",
+        ])
+        .arg(path)
+        .args([
+            "-vf",
+            &format!("fps=1/{FRAME_EVERY_S},scale=768:-2"),
+            "-frames:v",
+            &MAX_FRAMES.to_string(),
+        ])
+        .arg(dir.join("f%05d.jpg"))
+        .status()?
+        .success();
+    anyhow::ensure!(ok, "ffmpeg couldn't read frames");
+    let mut out = Vec::new();
+    for k in 1..=MAX_FRAMES {
+        let src = dir.join(format!("f{k:05}.jpg"));
+        if !src.exists() {
+            break;
+        }
+        // Rename to the timestamp so the preview finds it from the hit's `loc`.
+        let secs = (k - 1) * FRAME_EVERY_S;
+        let dst = dir.join(format!("t{secs}.jpg"));
+        std::fs::rename(&src, &dst)?;
+        out.push(media_piece(path, mmss(secs), Part::Image(dst)));
+    }
+    Ok(out)
+}
+
+/// 30 s windows every 25 s, decoded to 16 kHz mono by ffmpeg.
+fn audio(path: &Path) -> anyhow::Result<Vec<Piece>> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-t",
+            &MAX_AUDIO_S.to_string(),
+            "-vn",
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            &AUDIO_RATE.to_string(),
+            "-",
+        ])
+        .output()?;
+    anyhow::ensure!(
+        out.status.success() && !out.stdout.is_empty(),
+        "ffmpeg couldn't decode audio"
+    );
+    let samples: Vec<f32> = out
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    Ok(audio_windows(&samples)
+        .into_iter()
+        .map(|(start, w)| media_piece(path, mmss(start), Part::Audio(w.to_vec())))
+        .collect())
+}
+
+/// (start second, samples) windows; a short tail joins the window before it.
+fn audio_windows(samples: &[f32]) -> Vec<(usize, &[f32])> {
+    let (win, hop) = (AUDIO_WINDOW_S * AUDIO_RATE, AUDIO_HOP_S * AUDIO_RATE);
+    let mut out = Vec::new();
+    let mut start = 0;
+    loop {
+        let end = (start + win).min(samples.len());
+        out.push((start / AUDIO_RATE, &samples[start..end]));
+        if end == samples.len() || samples.len() - (start + hop) < hop / 2 {
+            if end < samples.len() {
+                let last = out.last_mut().unwrap();
+                last.1 = &samples[start..];
+            }
+            break;
+        }
+        start += hop;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_windows_overlap_and_absorb_the_tail() {
+        let r = AUDIO_RATE;
+        assert_eq!(
+            audio_windows(&vec![0.; 10 * r]).len(),
+            1,
+            "short clip is one window"
+        );
+        let sixty = vec![0.; 60 * r];
+        let w = audio_windows(&sixty);
+        let starts: Vec<usize> = w.iter().map(|x| x.0).collect();
+        assert_eq!(starts, [0, 25]);
+        assert_eq!(w[1].1.len(), 35 * r, "the 5 s tail joins the last window");
+        let seventy = vec![0.; 70 * r];
+        let w = audio_windows(&seventy);
+        assert_eq!(w.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 25, 50]);
+        assert_eq!(
+            w.iter().map(|x| x.1.len()).sum::<usize>(),
+            (30 + 30 + 20) * r
+        );
+    }
+
+    #[test]
+    fn ffprobe_tags_become_text() {
+        let json = br#"{"streams":[{"tags":{"ARTIST":"Nina Simone","language":"eng"}}],
+            "format":{"duration":"185.4","tags":{"title":"Feeling Good","artist":"Nina Simone","encoder":"x"}}}"#;
+        assert_eq!(
+            tags_text(json),
+            "Title: Feeling Good\nArtist: Nina Simone\nDuration: 03:05"
+        );
+        assert_eq!(tags_text(b"not json"), "");
+    }
+
+    #[test]
+    fn exif_date_camera_and_gps_become_text() {
+        use exif::{Field, Rational};
+        let ascii = |tag, s: &str| Field {
+            tag,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![s.as_bytes().to_vec()]),
+        };
+        let dms = |tag, d, m, s| Field {
+            tag,
+            ifd_num: In::PRIMARY,
+            value: Value::Rational(vec![
+                Rational::from((d, 1)),
+                Rational::from((m, 1)),
+                Rational::from((s, 1)),
+            ]),
+        };
+        let fields = [
+            ascii(Tag::Make, "Apple"),
+            ascii(Tag::Model, "iPhone 15"),
+            ascii(Tag::DateTimeOriginal, "2024:05:12 14:03:27"),
+            ascii(Tag::GPSLatitudeRef, "N"),
+            dms(Tag::GPSLatitude, 40, 42, 36),
+            ascii(Tag::GPSLongitudeRef, "W"),
+            dms(Tag::GPSLongitude, 74, 0, 0),
+        ];
+        let mut w = exif::experimental::Writer::new();
+        for f in &fields {
+            w.push_field(f);
+        }
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        w.write(&mut tiff, false).unwrap();
+        let path = std::env::temp_dir().join(format!("wg-exif-{}.tiff", std::process::id()));
+        std::fs::write(&path, tiff.into_inner()).unwrap();
+        let text = exif_text(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            text,
+            "Photo taken 2024-05-12 14:03\nCamera Apple iPhone 15\nGPS 40.7100 N 74.0000 W"
+        );
+    }
+}
