@@ -1,18 +1,23 @@
 //! where-gemma: find files by meaning with EmbeddingGemma 2 on lily.
 //!
-//! `where-gemma`            open the launcher (or toggle it if already running)
-//! `where-gemma find Q`     open the launcher with Q typed in
+//! `where-gemma`              toggle the launcher (starting the app if it isn't running)
+//! `where-gemma daemon`       run resident (indexer, tray, shortcut) without opening the launcher
+//! `where-gemma find Q`       open the launcher with Q typed in
+//! `where-gemma similar FILE` open the launcher with files similar to FILE
 //! `where-gemma index`      bring the index up to date once, then exit
 //! `where-gemma search Q`   print results for Q (prefix `code:` for the code index)
 //! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
 
+mod config;
 mod embed;
 mod eval;
 mod extract;
 mod indexer;
 mod launcher;
 mod power;
+mod shortcut;
 mod store;
+mod tray;
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -24,9 +29,43 @@ use anyhow::{Context as _, Result};
 
 use embed::Embedder;
 use indexer::Control;
+use power::Mode;
 use store::{Hit, Store};
 
 const RESULTS: usize = 40;
+/// Window app id, `.desktop` file and icon name, and the portal's app id.
+pub const APP_ID: &str = "io.github.Isaac_Duarte.WhereGemma";
+
+/// A request to the running instance, from the socket, the tray or the global shortcut.
+#[derive(Debug, PartialEq)]
+pub enum Cmd {
+    Toggle,
+    /// Open the launcher if it isn't open.
+    Show,
+    Find(String),
+    Similar(PathBuf),
+    Quit,
+}
+
+impl Cmd {
+    /// The socket wire form: `toggle`, `find <query>`, `similar <path>`.
+    fn parse(msg: &str) -> Option<Self> {
+        match msg.split_once(' ') {
+            None if msg == "toggle" => Some(Self::Toggle),
+            Some(("find", q)) => Some(Self::Find(q.to_string())),
+            Some(("similar", p)) => Some(Self::Similar(PathBuf::from(p))),
+            _ => None,
+        }
+    }
+
+    fn to_msg(&self) -> String {
+        match self {
+            Self::Find(q) => format!("find {q}"),
+            Self::Similar(p) => format!("similar {}", p.display()),
+            _ => "toggle".into(),
+        }
+    }
+}
 
 pub struct Core {
     pub store: Arc<Store>,
@@ -38,19 +77,35 @@ impl Core {
     fn open(db: &Path) -> Result<Self> {
         let data = data_dir();
         std::fs::create_dir_all(db.parent().unwrap_or(&data))?;
-        let model = std::env::var_os("WHERE_GEMMA_MODEL")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data.join("embeddinggemma-2-BF16.gguf"));
+        let model = config::get().model(&data);
         anyhow::ensure!(
             model.exists(),
-            "no model at {} (set WHERE_GEMMA_MODEL or link an EmbeddingGemma 2 GGUF there)",
-            model.display()
+            "no model at {} (set `model` in {}, WHERE_GEMMA_MODEL, or link an EmbeddingGemma 2 GGUF there)",
+            model.display(),
+            config::path().display()
         );
         Ok(Self {
             store: Arc::new(Store::open(db)?),
             embedder: Embedder::spawn(model),
             control: Arc::default(),
         })
+    }
+
+    /// One line for the tray and the launcher: the indexing mode, then progress.
+    pub fn status_line(&self) -> String {
+        let s = self.control.status();
+        let mode = match s.mode {
+            Mode::Full => "Full".to_string(),
+            Mode::Light if s.power.on_battery => "Light on battery".into(),
+            Mode::Light => "Light (power saver)".into(),
+            Mode::LowPaused => format!("Paused on battery ({:.0}%)", s.power.percent),
+            Mode::UserPaused => "Paused".into(),
+        };
+        if s.done < s.total {
+            format!("{mode} · indexing {} / {}", s.done, s.total)
+        } else {
+            format!("{mode} · {} passages", self.store.chunk_count())
+        }
     }
 
     /// `code:` searches the code index; everything else searches documents.
@@ -163,7 +218,7 @@ fn main() -> Result<()> {
             indexer::run(
                 &core.store,
                 &core.embedder,
-                &indexer::roots(),
+                &config::get().roots(),
                 &core.control,
                 false,
             )?;
@@ -176,40 +231,47 @@ fn main() -> Result<()> {
                 println!("{:.3}  {}  {}", hit.score, hit.path.display(), hit.loc);
             }
         }
-        None => gui(None)?,
-        Some("find") => gui(Some(args[1..].join(" ")))?,
+        None => gui(Some(Cmd::Toggle))?,
+        Some("daemon") => gui(None)?,
+        Some("find") => gui(Some(Cmd::Find(args[1..].join(" "))))?,
+        Some("similar") if args.len() == 2 => {
+            let path = std::path::absolute(&args[1])?;
+            anyhow::ensure!(path.is_file(), "{} isn't a file", path.display());
+            gui(Some(Cmd::Similar(path)))?
+        }
         Some(_) => {
-            eprintln!("usage: where-gemma [find QUERY | index | search QUERY | eval [DIR]]");
+            eprintln!(
+                "usage: where-gemma [daemon | find QUERY | similar FILE | index | search QUERY | eval [DIR]]"
+            );
             std::process::exit(2);
         }
     }
     Ok(())
 }
 
-/// Messages to the running instance: `toggle`, or `find <query>`.
-fn gui(query: Option<String>) -> Result<()> {
+/// Hands `req` to the running instance, or becomes it. `None` (daemon) starts resident with no
+/// window.
+fn gui(req: Option<Cmd>) -> Result<()> {
     let sock = socket_path();
-    // Already running: hand the request to that instance (bind `where-gemma` to a KDE shortcut).
     if let Ok(mut s) = UnixStream::connect(&sock) {
-        let msg = query.map_or("toggle".to_string(), |q| format!("find {q}"));
-        s.write_all(msg.as_bytes())?;
+        match req {
+            Some(cmd) => s.write_all(cmd.to_msg().as_bytes())?,
+            None => eprintln!("where-gemma: already running"),
+        }
         return Ok(());
     }
     let _ = std::fs::remove_file(&sock);
     let listener =
         UnixListener::bind(&sock).with_context(|| format!("binding {}", sock.display()))?;
-    // `None` toggles; `Some(query)` opens with the query.
-    let (requests_tx, requests) = async_channel::unbounded::<Option<String>>();
+    let (tx, requests) = async_channel::unbounded::<Cmd>();
+    let socket_tx = tx.clone();
     std::thread::spawn(move || {
         for mut conn in listener.incoming().flatten() {
             let mut msg = String::new();
             let _ = (&mut conn).take(4096).read_to_string(&mut msg);
-            let req = match msg.strip_prefix("find ") {
-                Some(q) => Some(q.to_string()),
-                None if msg == "toggle" => None,
-                None => continue,
-            };
-            if requests_tx.send_blocking(req).is_err() {
+            if let Some(cmd) = Cmd::parse(&msg)
+                && socket_tx.send_blocking(cmd).is_err()
+            {
                 break;
             }
         }
@@ -222,6 +284,8 @@ fn gui(query: Option<String>) -> Result<()> {
         core.embedder.clone(),
         core.control.clone(),
     );
+    tray::spawn(core.clone(), tx.clone());
+    shortcut::spawn(tx);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -232,20 +296,44 @@ fn gui(query: Option<String>) -> Result<()> {
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             launcher::style_theme(cx);
             launcher::init(cx);
-            match query {
-                Some(q) => launcher::find(core.clone(), q, cx),
-                None => launcher::toggle(core.clone(), cx),
+            if let Some(cmd) = req {
+                handle(core.clone(), cmd, cx);
             }
             cx.spawn(async move |cx| {
-                while let Ok(req) = requests.recv().await {
+                while let Ok(cmd) = requests.recv().await {
                     let core = core.clone();
-                    cx.update(|cx| match req {
-                        Some(q) => launcher::find(core, q, cx),
-                        None => launcher::toggle(core, cx),
-                    });
+                    cx.update(|cx| handle(core, cmd, cx));
                 }
             })
             .detach();
         });
     Ok(())
+}
+
+fn handle(core: Arc<Core>, cmd: Cmd, cx: &mut gpui_kit::App) {
+    match cmd {
+        Cmd::Toggle => launcher::toggle(core, cx),
+        Cmd::Show => launcher::show(core, cx),
+        Cmd::Find(q) => launcher::find(core, q, cx),
+        Cmd::Similar(p) => launcher::similar(core, p, cx),
+        Cmd::Quit => cx.quit(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_messages_round_trip() {
+        for cmd in [
+            Cmd::Toggle,
+            Cmd::Find("tax forms 2025".into()),
+            Cmd::Similar("/home/u/My Notes/a b.pdf".into()),
+        ] {
+            assert_eq!(Cmd::parse(&cmd.to_msg()), Some(cmd));
+        }
+        assert_eq!(Cmd::parse("bogus"), None);
+        assert_eq!(Cmd::parse("quit"), None, "the socket can't quit the app");
+    }
 }

@@ -1281,6 +1281,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3653,6 +3662,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ksni"
+version = "0.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d49a7ac89853917f01d75f6bac3e7c8e282ae621dd63fbbfc50fe331304fa580"
+dependencies = [
+ "arc-swap",
+ "async-executor",
+ "async-io",
+ "async-lock",
+ "crossbeam-queue",
+ "futures-channel",
+ "futures-lite",
+ "futures-util",
+ "pastey 0.2.3",
+ "serde",
+ "task-local",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3742,6 +3771,7 @@ dependencies = [
 [[package]]
 name = "lily"
 version = "0.1.0"
+source = "git+https://github.com/Isaac-Duarte/aurora-lily?branch=feat%2Fembeddinggemma2#db60e198ee8dabac35af5d062ccc4f7d8dd70479"
 dependencies = [
  "anyhow",
  "ash",
@@ -6787,6 +6817,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
 
 [[package]]
+name = "task-local"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2972044a9e5e448a506a7ff6f0d03b566d8ef4cd6918a58fc59835a0f8666626"
+dependencies = [
+ "pin-project-lite",
+]
+
+[[package]]
 name = "tauri-winrt-notification"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7913,6 +7952,7 @@ name = "where-gemma"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd",
  "async-channel",
  "calamine",
  "encoding_rs",
@@ -7920,13 +7960,16 @@ dependencies = [
  "gpui-kit",
  "ignore",
  "kamadak-exif",
+ "ksni",
  "libc",
  "lily",
  "mail-parser",
  "notify 9.0.0",
  "quick-xml 0.42.0",
  "rusqlite",
+ "serde",
  "serde_json",
+ "toml 1.2.3+spec-1.1.0",
  "zbus 5.19.0",
  "zip",
 ]

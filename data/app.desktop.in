@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=where-gemma
+GenericName=File Search
+Comment=Find files by describing them
+Exec=@BIN@
+Icon=@APP_ID@
+Categories=Utility;
+Keywords=search;find;files;semantic;
+StartupNotify=false

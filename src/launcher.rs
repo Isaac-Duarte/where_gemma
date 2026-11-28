@@ -14,7 +14,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::Core;
-use crate::power::Mode;
 use crate::store::Hit;
 
 actions!(launcher, [SelectNext, SelectPrev, Close]);
@@ -98,6 +97,23 @@ pub fn toggle(core: Arc<Core>, cx: &mut App) {
     }
 }
 
+/// Opens the launcher if it isn't open.
+pub fn show(core: Arc<Core>, cx: &mut App) {
+    if current(cx).is_none() {
+        open(core, cx);
+    }
+}
+
+/// Opens the launcher (if needed) showing files similar to `path`.
+pub fn similar(core: Arc<Core>, path: PathBuf, cx: &mut App) {
+    let Some((handle, launcher)) = current(cx).or_else(|| open(core, cx)) else {
+        return;
+    };
+    let _ = handle.update(cx, |_, _, cx| {
+        launcher.update(cx, |l, cx| l.search_like(&path, cx))
+    });
+}
+
 /// Opens the launcher (if needed) with `query` typed in.
 pub fn find(core: Arc<Core>, query: String, cx: &mut App) {
     let Some((handle, launcher)) = current(cx).or_else(|| open(core, cx)) else {
@@ -112,9 +128,14 @@ pub fn find(core: Arc<Core>, query: String, cx: &mut App) {
 }
 
 fn open(core: Arc<Core>, cx: &mut App) -> Option<(AnyWindowHandle, Entity<Launcher>)> {
+    // KWin puts an output-less layer surface on the active output, which is only known after
+    // mapping, and gpui can't move a mapped surface's margin: size for the shortest display.
     let top = cx
-        .primary_display()
-        .map_or(px(200.), |d| d.bounds().size.height * 0.2);
+        .displays()
+        .iter()
+        .map(|d| d.bounds().size.height * 0.2)
+        .min()
+        .unwrap_or(px(200.));
     let options = |kind: WindowKind, layer: bool, cx: &App| WindowOptions {
         kind,
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -124,7 +145,7 @@ fn open(core: Arc<Core>, cx: &mut App) -> Option<(AnyWindowHandle, Entity<Launch
         ))),
         titlebar: None,
         window_background: WindowBackgroundAppearance::Transparent,
-        app_id: Some("where-gemma".into()),
+        app_id: Some(crate::APP_ID.into()),
         is_resizable: false,
         ..Default::default()
     };
@@ -135,7 +156,9 @@ fn open(core: Arc<Core>, cx: &mut App) -> Option<(AnyWindowHandle, Entity<Launch
         layer: Layer::Overlay,
         anchor: Anchor::TOP,
         margin: Some((top, px(0.), px(0.), px(0.))),
-        keyboard_interactivity: KeyboardInteractivity::Exclusive,
+        // Exclusive would hold the keyboard on wlroots; OnDemand lets a click elsewhere take focus,
+        // which closes the launcher, as KRunner does.
+        keyboard_interactivity: KeyboardInteractivity::OnDemand,
         ..Default::default()
     });
     let try_open = |kind: WindowKind, layer: bool, cx: &mut App| {
@@ -174,7 +197,7 @@ pub struct Launcher {
     scroll: ScrollHandle,
     /// Preview image per (path, loc): absent = not asked yet, `None` = rendering or none.
     thumbs: HashMap<(PathBuf, String), Option<PathBuf>>,
-    _sub: Subscription,
+    _subs: [Subscription; 2],
     _ticker: Task<()>,
 }
 
@@ -188,6 +211,11 @@ impl Launcher {
             InputEvent::Change => this.search_text(cx),
             InputEvent::PressEnter { secondary, .. } => this.open_selected(*secondary, window, cx),
             _ => {}
+        });
+        let blur = cx.observe_window_activation(window, |_, window, cx| {
+            if !window.is_window_active() {
+                close(window, cx);
+            }
         });
         // Repaint the indexing status while it runs.
         let _ticker = cx.spawn(async move |this, cx| {
@@ -211,7 +239,7 @@ impl Launcher {
             note: None,
             scroll: ScrollHandle::new(),
             thumbs: HashMap::new(),
-            _sub,
+            _subs: [_sub, blur],
             _ticker,
         }
     }
@@ -317,18 +345,7 @@ impl Launcher {
     }
 
     fn status(&self) -> String {
-        let s = self.core.control.status();
-        if let Some(note) = &self.note {
-            return note.clone();
-        }
-        match s.mode {
-            Mode::UserPaused => "Indexing paused".into(),
-            Mode::LowPaused => format!("Paused on battery ({:.0}%)", s.power.percent),
-            Mode::Light if s.power.on_battery => "Light indexing (on battery)".into(),
-            Mode::Light => "Light indexing (power saver)".into(),
-            Mode::Full if s.done < s.total => format!("Indexing {} / {}", s.done, s.total),
-            Mode::Full => format!("{} passages", self.core.store.chunk_count()),
-        }
+        self.note.clone().unwrap_or_else(|| self.core.status_line())
     }
 }
 
@@ -411,7 +428,6 @@ impl Render for Launcher {
                             .text_color(muted())
                             .child("↵ open")
                             .child("ctrl ↵ reveal")
-                            .child("drop a file to find similar")
                             .child(div().flex_1())
                             .child(self.status()),
                     )

@@ -11,6 +11,7 @@ use anyhow::Result;
 use notify::{EventKindMask, RecursiveMode, Watcher as _};
 use rusqlite::Connection;
 
+use crate::config;
 use crate::embed::{self, Embedder, Part};
 use crate::extract::{self, Piece};
 use crate::power::{self, Mode, Power};
@@ -232,6 +233,7 @@ impl Indexer<'_> {
                 .ancestors()
                 .filter_map(|a| a.file_name()?.to_str())
                 .any(extract::skip_dir)
+                || config::get().excluded(&path, path.is_dir())
             {
                 continue;
             }
@@ -402,14 +404,16 @@ fn stat(path: &Path) -> Option<Stamp> {
     })
 }
 
-/// Indexable files under `dir`, `depth` levels deep, honoring .gitignore and our skip rules.
+/// Indexable files under `dir`, `depth` levels deep, honoring .gitignore, our skip rules and the
+/// config's `exclude`.
 /// Symlinks aren't followed.
 fn walk(dir: &Path, depth: Option<usize>, f: &mut dyn FnMut(&Path)) {
     let walker = ignore::WalkBuilder::new(dir)
         .max_depth(depth)
         .filter_entry(|e| {
-            !(e.file_type().is_some_and(|t| t.is_dir())
-                && extract::skip_dir(&e.file_name().to_string_lossy()))
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+            !(is_dir && extract::skip_dir(&e.file_name().to_string_lossy()))
+                && !config::get().excluded(e.path(), is_dir)
         })
         .build();
     for entry in walker.flatten() {
@@ -417,66 +421,6 @@ fn walk(dir: &Path, depth: Option<usize>, f: &mut dyn FnMut(&Path)) {
             f(entry.path());
         }
     }
-}
-
-/// XDG user dirs plus any extra lines in `~/.config/where-gemma/folders`.
-pub fn roots() -> Vec<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or(home.join(".config"));
-    let file = config.join("where-gemma/folders");
-    if !file.exists() {
-        let dirs = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
-        let mut defaults: Vec<String> = [
-            "DOCUMENTS",
-            "DOWNLOAD",
-            "DESKTOP",
-            "PICTURES",
-            "MUSIC",
-            "VIDEOS",
-        ]
-        .iter()
-        .filter_map(|k| {
-            let line = dirs
-                .lines()
-                .find(|l| l.starts_with(&format!("XDG_{k}_DIR=")))?;
-            let v = line.split_once('=')?.1.trim_matches('"');
-            Some(v.replace("$HOME", &home.to_string_lossy()))
-        })
-        .filter(|d| Path::new(d) != home)
-        .collect();
-        if defaults.is_empty() {
-            defaults = [
-                "Documents",
-                "Downloads",
-                "Desktop",
-                "Pictures",
-                "Music",
-                "Videos",
-            ]
-            .iter()
-            .map(|d| home.join(d).to_string_lossy().into_owned())
-            .collect();
-        }
-        let _ = std::fs::create_dir_all(file.parent().unwrap());
-        let body = format!(
-            "# One folder per line. Code (code: prefix) is indexed from these too.\n{}\n",
-            defaults.join("\n")
-        );
-        let _ = std::fs::write(&file, body);
-    }
-    std::fs::read_to_string(&file)
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| {
-            l.strip_prefix("~/")
-                .map_or_else(|| PathBuf::from(l), |rest| home.join(rest))
-        })
-        .filter(|p| p.is_dir())
-        .collect()
 }
 
 pub fn start(store: Arc<Store>, embedder: Embedder, ctl: Arc<Control>) {
@@ -490,7 +434,7 @@ pub fn start(store: Arc<Store>, embedder: Embedder, ctl: Arc<Control>) {
                 let idle = libc::sched_param { sched_priority: 0 };
                 libc::sched_setscheduler(0, libc::SCHED_IDLE, &idle);
             }
-            if let Err(e) = run(&store, &embedder, &roots(), &ctl, true) {
+            if let Err(e) = run(&store, &embedder, &config::get().roots(), &ctl, true) {
                 eprintln!("where-gemma: indexer stopped: {e:#}");
             }
         })

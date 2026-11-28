@@ -1,0 +1,15 @@
+[Unit]
+Description=where-gemma semantic file search
+PartOf=graphical-session.target
+After=graphical-session.target
+# Three failed starts in two minutes (e.g. no model file) and systemd stops retrying.
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+ExecStart=@BIN@ daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
