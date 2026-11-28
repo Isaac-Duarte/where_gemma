@@ -95,7 +95,10 @@ fn exif_text(path: &Path) -> String {
     }
     let model = ascii(Tag::Model);
     let camera = match (ascii(Tag::Make), model) {
-        (Some(make), Some(model)) if !model.starts_with(&make) => Some(format!("{make} {model}")),
+        // Most models already name the brand: "NIKON CORPORATION" + "NIKON D610".
+        (Some(make), Some(model)) if !model.starts_with(make.split(' ').next().unwrap_or("")) => {
+            Some(format!("{make} {model}"))
+        }
         (make, model) => model.or(make),
     };
     lines.extend(camera.map(|c| format!("Camera {c}")));
@@ -149,7 +152,7 @@ fn tags_text(json: &[u8]) -> String {
             "comment" | "description" | "synopsis" => "Comment",
             "show" => "Show",
             "location" | "com.apple.quicktime.location.iso6709" => "Location",
-            "com.apple.quicktime.model" => "Camera",
+            "com.apple.quicktime.model" | "com.android.model" => "Camera",
             _ => continue,
         };
         let line = format!("{label}: {}", val.as_str().unwrap_or_default().trim());
@@ -184,12 +187,24 @@ pub fn render_frame(path: &Path, secs: usize) -> anyhow::Result<PathBuf> {
 }
 
 /// One frame every `FRAME_EVERY_S` seconds. Only keyframes are decoded; the fps
-/// filter picks the latest one at or before each mark.
+/// filter picks the latest one at or before each mark. `-discard` drops the other
+/// packets in the demuxer (mp4/mov: ~25x less CPU), `-skip_frame` in native decoders.
+/// shortcut: Matroska/WebM ignore `-discard` and Aurora's libopenh264/libvpx ignore `-skip_frame`,
+/// so those still decode every frame; seek per mark with `-ss` before `-i` if mkv libraries matter.
 fn frames(path: &Path) -> anyhow::Result<Vec<Piece>> {
     let dir = thumbs_dir(path);
     std::fs::create_dir_all(&dir)?;
     let ok = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-skip_frame", "nokey", "-i"])
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-discard",
+            "nokey",
+            "-skip_frame",
+            "nokey",
+            "-i",
+        ])
         .arg(path)
         .args([
             "-vf",
