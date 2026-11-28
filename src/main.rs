@@ -94,6 +94,9 @@ impl Core {
     /// One line for the tray and the launcher: the indexing mode, then progress.
     pub fn status_line(&self) -> String {
         let s = self.control.status();
+        if s.waiting && matches!(s.mode, Mode::Full | Mode::Light) {
+            return "Waiting for GPU memory".into();
+        }
         let mode = match s.mode {
             Mode::Full => "Full".to_string(),
             Mode::Light if s.power.on_battery => "Light on battery".into(),

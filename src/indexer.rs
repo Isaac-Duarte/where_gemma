@@ -3,16 +3,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
 use notify::{EventKindMask, RecursiveMode, Watcher as _};
 use rusqlite::Connection;
 
 use crate::config;
-use crate::embed::{self, Embedder, Part};
+use crate::embed::{self, Embedder, Part, Unavailable};
 use crate::extract::{self, Piece};
 use crate::power::{self, Mode, Power};
 use crate::store::{Stamp, Store};
@@ -27,6 +28,8 @@ const MAX_DIRTY: usize = 10_000;
 pub struct Control {
     done: AtomicUsize,
     total: AtomicUsize,
+    /// Backing off because the model can't be used.
+    waiting: AtomicBool,
     state: Mutex<State>,
     tx: mpsc::Sender<Msg>,
     rx: Mutex<mpsc::Receiver<Msg>>,
@@ -45,6 +48,8 @@ pub struct Status {
     /// Files handled out of `total` in the current pass.
     pub done: usize,
     pub total: usize,
+    /// Waiting to try the GPU again.
+    pub waiting: bool,
 }
 
 impl Default for Control {
@@ -53,6 +58,7 @@ impl Default for Control {
         Self {
             done: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
+            waiting: AtomicBool::new(false),
             state: Mutex::new(State {
                 power: Power::default(),
                 user_paused: false,
@@ -72,6 +78,7 @@ impl Control {
             power: s.power,
             done: self.done.load(Ordering::Relaxed),
             total: self.total.load(Ordering::Relaxed),
+            waiting: self.waiting.load(Ordering::Relaxed),
         }
     }
 
@@ -139,22 +146,47 @@ pub fn run(
     // Deferred work needs no queue: the walk compares stamps, so it finds whatever was skipped.
     let mut rescan = true;
     let mut dirty = HashSet::new();
+    // While the model can't be used: when to try again, and the wait that led there.
+    let (mut retry, mut delay) = (None::<Instant>, Duration::ZERO);
     loop {
-        let mode = ctl.mode();
-        if mode == Mode::Full && rescan {
-            rescan = !ix.reconcile(roots)?;
+        if retry.is_none_or(|at| Instant::now() >= at) {
+            ctl.waiting.store(false, Ordering::Relaxed);
+            match ix.pass(roots, &mut rescan, &mut dirty) {
+                Ok(()) => (retry, delay) = (None, Duration::ZERO),
+                Err(e) if e.is::<Unavailable>() => {
+                    delay = backoff(delay);
+                    eprintln!(
+                        "where-gemma: {e:#}; retrying in {} min",
+                        delay.as_secs() / 60
+                    );
+                    retry = Some(Instant::now() + delay);
+                    ctl.waiting.store(true, Ordering::Relaxed);
+                }
+                Err(e) => return Err(e),
+            }
         }
-        if matches!(mode, Mode::Full | Mode::Light) {
-            rescan |= ix.apply(&mut dirty)?;
-        } else if dirty.len() > MAX_DIRTY {
+        // Paused or waiting for long: the walk is cheaper than the list.
+        if dirty.len() > MAX_DIRTY {
             dirty.clear();
             rescan = true;
         }
 
-        let Ok(first) = rx.recv() else { break };
+        let first = match retry {
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let first = match first {
+            Ok(m) => m,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         // Debounce: gather a burst, then handle each path once. Light waits longer so a run of
         // saves costs one GPU wake.
-        let quiet = if ctl.mode() == Mode::Light { 30_000 } else { 1500 };
+        let quiet = if ctl.mode() == Mode::Light {
+            30_000
+        } else {
+            1500
+        };
         let mut add = |m: Msg| match m {
             Some(Ok(ev)) => {
                 rescan |= ev.need_rescan();
@@ -174,6 +206,13 @@ pub fn run(
     Ok(())
 }
 
+/// 1 min after the first failure, doubling to 30 min.
+/// shortcut: a file that alone exhausts GPU memory holds back those after it; skip it after a
+/// few tries if one shows up.
+fn backoff(last: Duration) -> Duration {
+    (last * 2).clamp(Duration::from_secs(60), Duration::from_secs(30 * 60))
+}
+
 /// A text-only file waiting for the next shared embed call.
 struct Doc {
     path: PathBuf,
@@ -191,6 +230,31 @@ struct Indexer<'a> {
 }
 
 impl Indexer<'_> {
+    /// One round of work, as far as the mode allows. On error nothing is lost: `rescan` stays
+    /// set and `dirty` keeps its paths.
+    fn pass(
+        &mut self,
+        roots: &[PathBuf],
+        rescan: &mut bool,
+        dirty: &mut HashSet<PathBuf>,
+    ) -> Result<()> {
+        let mode = self.ctl.mode();
+        if mode == Mode::Full && *rescan {
+            *rescan = !self.reconcile(roots)?;
+        }
+        if matches!(mode, Mode::Full | Mode::Light) {
+            let todo = dirty.clone();
+            match self.apply(dirty) {
+                Ok(deferred) => *rescan |= deferred,
+                Err(e) => {
+                    dirty.extend(todo);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Walks the roots and indexes what changed since it was stored. False if the mode left
     /// Full before the end.
     fn reconcile(&mut self, roots: &[PathBuf]) -> Result<bool> {
@@ -212,14 +276,14 @@ impl Indexer<'_> {
         self.ctl.total.store(todo.len(), Ordering::Relaxed);
         for path in &todo {
             if self.ctl.mode() != Mode::Full {
-                self.flush();
+                self.flush()?;
                 let done = self.ctl.done.load(Ordering::Relaxed);
                 self.ctl.total.store(done, Ordering::Relaxed);
                 return Ok(false);
             }
-            self.index(path);
+            self.index(path)?;
         }
-        self.flush();
+        self.flush()?;
         Ok(true)
     }
 
@@ -275,10 +339,10 @@ impl Indexer<'_> {
             }
             if self.changed(&path) {
                 self.ctl.total.fetch_add(1, Ordering::Relaxed);
-                self.index(&path);
+                self.index(&path)?;
             }
         }
-        self.flush();
+        self.flush()?;
         Ok(deferred)
     }
 
@@ -300,8 +364,9 @@ impl Indexer<'_> {
         stored != stat(path)
     }
 
-    /// Text-only files join the pending batch; media is embedded now. Errors are per file.
-    fn index(&mut self, path: &Path) {
+    /// Text-only files join the pending batch; media is embedded now. Errors are per file;
+    /// only `Unavailable` is returned.
+    fn index(&mut self, path: &Path) -> Result<()> {
         let res = (|| -> Result<Option<Doc>> {
             let Some(stamp) = stat(path) else {
                 return Ok(None);
@@ -338,15 +403,16 @@ impl Indexer<'_> {
                 self.pending.push(doc);
                 let inputs: usize = self.pending.iter().map(|d| d.texts.len()).sum();
                 if inputs >= embed::MAX_BATCH {
-                    self.flush();
+                    self.flush()?;
                 }
             }
-            res => self.finish(path, res.map(drop)),
+            res => self.finish(path, res.map(drop))?,
         }
+        Ok(())
     }
 
     /// Embeds the pending files in one call, so the GPU wakes once per batch, not per file.
-    fn flush(&mut self) {
+    fn flush(&mut self) -> Result<()> {
         let docs = std::mem::take(&mut self.pending);
         let texts: Vec<&[String]> = docs.iter().map(|d| d.texts.as_slice()).collect();
         let vecs = embed_batch(&texts, |t| self.embedder.embed(t));
@@ -356,20 +422,30 @@ impl Indexer<'_> {
                 self.store
                     .put(&mut self.conn, &doc.path, doc.stamp, code, &doc.pieces, &v)
             });
-            self.finish(&doc.path, res);
+            self.finish(&doc.path, res)?;
         }
+        Ok(())
     }
 
-    fn finish(&self, path: &Path, res: Result<()>) {
+    /// Counts the file as handled, unless the model was `Unavailable`: then it is neither
+    /// skipped nor done, and the error goes up.
+    fn finish(&mut self, path: &Path, res: Result<()>) -> Result<()> {
         if let Err(e) = res {
+            if e.is::<Unavailable>() {
+                self.pending.clear();
+                let done = self.ctl.done.load(Ordering::Relaxed);
+                self.ctl.total.store(done, Ordering::Relaxed);
+                return Err(e);
+            }
             eprintln!("where-gemma: skip {}: {e:#}", path.display());
         }
         self.ctl.done.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
 /// One embed call for every doc's texts. If it fails, retries doc by doc, so a bad file only
-/// skips itself.
+/// skips itself. Stops at the first `Unavailable`, so the result can be shorter than `docs`.
 fn embed_batch(
     docs: &[&[String]],
     embed: impl Fn(Vec<String>) -> Result<Vec<Vec<f32>>>,
@@ -377,16 +453,27 @@ fn embed_batch(
     if docs.len() > 1 {
         let all = docs.concat();
         let n = all.len();
-        if let Ok(mut vecs) = embed(all)
-            && vecs.len() == n
-        {
-            return docs
-                .iter()
-                .map(|d| Ok(vecs.drain(..d.len()).collect()))
-                .collect();
+        match embed(all) {
+            Ok(mut vecs) if vecs.len() == n => {
+                return docs
+                    .iter()
+                    .map(|d| Ok(vecs.drain(..d.len()).collect()))
+                    .collect();
+            }
+            Err(e) if e.is::<Unavailable>() => return vec![Err(e)],
+            _ => {}
         }
     }
-    docs.iter().map(|d| embed(d.to_vec())).collect()
+    let mut out = Vec::with_capacity(docs.len());
+    for d in docs {
+        let res = embed(d.to_vec());
+        let stop = res.as_ref().is_err_and(|e| e.is::<Unavailable>());
+        out.push(res);
+        if stop {
+            break;
+        }
+    }
+    out
 }
 
 fn stat(path: &Path) -> Option<Stamp> {
@@ -468,5 +555,73 @@ mod tests {
         let out = embed_batch(&[&a, &bad, &c], fake);
         assert_eq!(calls.get(), 4);
         assert!(out[0].is_ok() && out[1].is_err() && out[2].is_ok());
+    }
+
+    #[test]
+    fn unavailable_is_not_retried_per_doc() {
+        let calls = Cell::new(0);
+        let down = |_: Vec<String>| {
+            calls.set(calls.get() + 1);
+            Err(Unavailable("no memory".into()).into())
+        };
+        let a = vec!["a".to_string()];
+        let out = embed_batch(&[&a, &a, &a], down);
+        assert_eq!((calls.get(), out.len()), (1, 1));
+
+        let waits: Vec<u64> =
+            std::iter::successors(Some(backoff(Duration::ZERO)), |d| Some(backoff(*d)))
+                .map(|d| d.as_secs() / 60)
+                .take(7)
+                .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    #[test]
+    fn an_unavailable_model_skips_and_loses_nothing() {
+        let dir = std::env::temp_dir().join(format!("wg-unavailable-{}", std::process::id()));
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let paths = [files.join("a.txt"), files.join("b.txt")];
+        for p in &paths {
+            std::fs::write(p, "some words").unwrap();
+        }
+        let down = Arc::new(AtomicBool::new(true));
+        let gpu = down.clone();
+        let embedder = Embedder::fake(move |inputs| {
+            if gpu.load(Ordering::Relaxed) {
+                Err(Unavailable("no memory".into()).into())
+            } else {
+                Ok(vec![vec![0.; embed::DIMS]; inputs.len()])
+            }
+        });
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let ctl = Control::default();
+        let mut ix = Indexer {
+            store: &store,
+            conn: store.conn().unwrap(),
+            embedder: &embedder,
+            ctl: &ctl,
+            pending: Vec::new(),
+        };
+        let roots = [files];
+        // The walk, then changed paths.
+        for (mut rescan, mut dirty) in [(true, HashSet::new()), (false, HashSet::from(paths))] {
+            down.store(true, Ordering::Relaxed);
+            let before = dirty.len();
+            let walk = rescan;
+            let err = ix.pass(&roots, &mut rescan, &mut dirty).unwrap_err();
+            assert!(err.is::<Unavailable>());
+            assert_eq!((rescan, dirty.len()), (walk, before));
+            let s = ctl.status();
+            assert_eq!(s.done, s.total);
+            assert!(store.known(&ix.conn).unwrap().is_empty());
+
+            down.store(false, Ordering::Relaxed);
+            ix.pass(&roots, &mut rescan, &mut dirty).unwrap();
+            assert_eq!(store.known(&ix.conn).unwrap().len(), 2);
+            assert!(!rescan && dirty.is_empty());
+            store.remove(&ix.conn, &roots[0]).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -4,9 +4,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use image::ImageDecoder as _;
 use lily::embeddinggemma2::config::Config;
 use lily::embeddinggemma2::media::{
@@ -23,6 +23,9 @@ use lily::metal::MetalContext;
 
 pub const DIMS: usize = 768;
 const IDLE: Duration = Duration::from_secs(180);
+/// After an `Unavailable`, the same error answers this long without loading again: the
+/// launcher searches at every typing pause.
+const COOLDOWN: Duration = Duration::from_secs(10);
 /// lily packs up to 4096 tokens per GPU pass; callers keep each text well under that.
 const MAX_PACK_TOKENS: usize = 4096;
 pub const MAX_BATCH: usize = 64;
@@ -95,6 +98,31 @@ pub fn document_prompt(title: &str, text: &str) -> String {
     format!("title: {title} | text: {text}")
 }
 
+/// The model or the GPU can't be used right now, so the input isn't at fault.
+#[derive(Debug)]
+pub struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "can't use the GPU (out of memory?): {}", self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// lily reports a failed pass only as text: its own allocation messages and Vulkan's.
+fn device_error(msg: &str) -> bool {
+    [
+        "failed to allocate",
+        "failed to map",
+        "memory allocation has failed",
+        "Mapping of a memory object has failed",
+        "device has been lost",
+    ]
+    .iter()
+    .any(|s| msg.contains(s))
+}
+
 fn has_media(inputs: &[MultimodalInput]) -> bool {
     inputs
         .iter()
@@ -102,7 +130,49 @@ fn has_media(inputs: &[MultimodalInput]) -> bool {
         .any(|p| !matches!(p, MultimodalPart::Text(_)))
 }
 
-type Job = (Vec<MultimodalInput>, mpsc::Sender<Result<Vec<Vec<f32>>>>);
+struct Job {
+    inputs: Vec<MultimodalInput>,
+    reply: mpsc::Sender<Result<Vec<Vec<f32>>>>,
+}
+
+/// The embedder thread. `run` loads into the slot what `inputs` need, then embeds;
+/// emptying the slot frees the GPU.
+fn serve<M>(
+    rx: mpsc::Receiver<Job>,
+    mut run: impl FnMut(&mut Option<M>, &[MultimodalInput]) -> Result<Vec<Vec<f32>>>,
+) {
+    let mut loaded = None;
+    // The last `Unavailable`: when, whether the inputs had media, and why.
+    let mut failed: Option<(Instant, bool, String)> = None;
+    loop {
+        match rx.recv_timeout(IDLE) {
+            Ok(Job { inputs, reply }) => {
+                let media = has_media(&inputs);
+                // A failure with media (the projector) doesn't hold back text.
+                let recent = failed
+                    .as_ref()
+                    .filter(|(at, on_media, _)| at.elapsed() < COOLDOWN && (media || !on_media))
+                    .map(|(.., why)| why.clone());
+                let res = match recent {
+                    Some(why) => Err(Unavailable(why).into()),
+                    None => {
+                        let res = run(&mut loaded, &inputs);
+                        if let Err(e) = &res {
+                            loaded = None; // a failed GPU pass may leave scratch state bad
+                            if let Some(u) = e.downcast_ref::<Unavailable>() {
+                                failed = Some((Instant::now(), media, u.0.clone()));
+                            }
+                        }
+                        res
+                    }
+                };
+                let _ = reply.send(res);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => loaded = None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Embedder {
@@ -122,41 +192,48 @@ impl Embedder {
             })
             .as_ref()
             .map(|(p, _)| p.clone());
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("embedder".into())
             .spawn(move || {
-                let mut loaded = None;
-                loop {
-                    match rx.recv_timeout(IDLE) {
-                        Ok((inputs, reply)) => {
-                            let res = (|| {
-                                if loaded.is_none() {
-                                    loaded = Some(load(&model_path)?);
-                                }
-                                let (ctx, model, sc) = loaded.as_mut().unwrap();
-                                if let Some(path) = &mmproj
-                                    && model.mmproj.is_none()
-                                    && has_media(&inputs)
-                                {
-                                    model.mmproj =
-                                        Some(load_projector(ctx, path, model.cfg.hidden)?);
-                                }
-                                Ok(model
-                                    .embed_multimodal(ctx, sc, &inputs, Some(DIMS), true)?
-                                    .0)
-                            })();
-                            if res.is_err() {
-                                loaded = None; // a failed GPU pass may leave scratch state bad
-                            }
-                            let _ = reply.send(res);
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => loaded = None,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                serve(rx, move |loaded, inputs| {
+                    let unavailable =
+                        |e: anyhow::Error| anyhow::Error::new(Unavailable(format!("{e:#}")));
+                    if loaded.is_none() {
+                        *loaded = Some(load(&model_path).map_err(unavailable)?);
                     }
-                }
+                    let (ctx, model, sc) = loaded.as_mut().unwrap();
+                    if let Some(path) = &mmproj
+                        && model.mmproj.is_none()
+                        && has_media(inputs)
+                    {
+                        let mm = load_projector(ctx, path, model.cfg.hidden);
+                        model.mmproj = Some(mm.map_err(unavailable)?);
+                    }
+                    match model.embed_multimodal(ctx, sc, inputs, Some(DIMS), true) {
+                        Ok((vecs, _)) => Ok(vecs),
+                        Err(e) if ctx.fault().is_some() || device_error(&format!("{e:#}")) => {
+                            Err(unavailable(e))
+                        }
+                        Err(e) => Err(e),
+                    }
+                })
             })
             .expect("spawn embedder thread");
+        Self { tx }
+    }
+
+    /// Answers from `run` instead of a model.
+    #[cfg(test)]
+    pub fn fake(
+        mut run: impl FnMut(&[MultimodalInput]) -> Result<Vec<Vec<f32>>> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for Job { inputs, reply } in rx {
+                let _ = reply.send(run(&inputs));
+            }
+        });
         Self { tx }
     }
 
@@ -199,10 +276,9 @@ impl Embedder {
             return Ok(Vec::new());
         }
         let (reply, rx) = mpsc::channel();
-        self.tx
-            .send((inputs, reply))
-            .map_err(|_| anyhow!("embedder thread is gone"))?;
-        rx.recv().map_err(|_| anyhow!("embedder thread is gone"))?
+        let gone = || anyhow::Error::new(Unavailable("the embedder thread is gone".into()));
+        self.tx.send(Job { inputs, reply }).map_err(|_| gone())?;
+        rx.recv().map_err(|_| gone())?
     }
 }
 
@@ -313,5 +389,43 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let rgb = rgb.unwrap();
         assert_eq!((rgb.width, rgb.height, rgb.data.len()), (2, 4, 24));
+    }
+
+    #[test]
+    fn only_device_failures_read_as_unavailable() {
+        assert!(device_error("failed to allocate 1048576-byte buffer: x"));
+        assert!(device_error("A device memory allocation has failed"));
+        assert!(!device_error(
+            "embedding sequence 0 length 9 exceeds context_length 8"
+        ));
+    }
+
+    #[test]
+    fn a_failed_load_is_not_repeated_by_the_next_search() {
+        let (tx, rx) = mpsc::channel();
+        let (calls, seen) = mpsc::channel();
+        // No room for the projector; text works.
+        std::thread::spawn(move || {
+            serve::<()>(rx, move |_, inputs| {
+                calls.send(()).unwrap();
+                if has_media(inputs) {
+                    Err(Unavailable("no memory".into()).into())
+                } else {
+                    Ok(vec![Vec::new(); inputs.len()])
+                }
+            })
+        });
+        let embedder = Embedder { tx };
+        let media = || {
+            vec![MultimodalInput {
+                parts: vec![MultimodalPart::Audio(Vec::new())],
+            }]
+        };
+        for _ in 0..3 {
+            assert!(embedder.run(media()).unwrap_err().is::<Unavailable>());
+        }
+        assert_eq!(seen.try_iter().count(), 1);
+        assert!(embedder.embed(vec!["q".into()]).is_ok());
+        assert_eq!(seen.try_iter().count(), 1);
     }
 }
