@@ -42,7 +42,7 @@ to lily's multimodal inputs; PDFs, photos, audio and video re-index via `wanted_
 Back off when the model or GPU is unavailable, load the projector only for media, release the
 model 30 s after indexing. Not yet run against the model.
 
-## W8 Instant, smooth querying
+## W8 Instant, smooth querying — merged
 Prewarm on open, keyword/name matches before semantic ones, stable results and preview while
 typing, animated panel growth and progress line.
 
