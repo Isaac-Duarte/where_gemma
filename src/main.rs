@@ -227,6 +227,8 @@ fn gui(query: Option<String>) -> Result<()> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // Stay resident when the launcher closes; Linux defaults to quitting on the last window.
+            cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             launcher::style_theme(cx);
             launcher::init(cx);
