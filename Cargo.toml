@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+# Already in zbus's tree; the tray thread's timer.
+async-io = "2"
 # Already in gpui-kit's tree (same zbus 5); its own connection for the GlobalShortcuts portal.
 ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 async-channel = "2"
@@ -26,8 +28,6 @@ kamadak-exif = "0.6"
 lily = { git = "https://github.com/Isaac-Duarte/aurora-lily", branch = "feat/embeddinggemma2" }
 futures-lite = "2.6"
 ignore = "0.4.35"
-# StatusNotifierItem tray on the shared zbus 5, driven by its own async-io thread (no tokio).
-ksni = { version = "0.3.8", default-features = false, features = ["async-io"] }
 libc = "0.2.191"
 mail-parser = "1.0.2"
 notify = "9"
@@ -39,7 +39,7 @@ rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
 serde_json = "1"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-# Already in gpui's tree; system bus for UPower.
+# Already in gpui's tree; system bus for UPower, session bus for the tray icon.
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 
 [profile.release]

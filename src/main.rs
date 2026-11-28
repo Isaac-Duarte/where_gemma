@@ -14,6 +14,7 @@ mod eval;
 mod extract;
 mod indexer;
 mod launcher;
+mod menu;
 mod open;
 mod power;
 mod shortcut;
@@ -45,6 +46,8 @@ pub enum Cmd {
     Show,
     Find(String),
     Similar(PathBuf),
+    /// Toggle the tray menu at the tray host's click position.
+    Menu(i32, i32),
     Quit,
 }
 
@@ -309,6 +312,7 @@ fn gui(req: Option<Cmd>) -> Result<()> {
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             launcher::style_theme(cx);
             launcher::init(cx);
+            menu::init(cx);
             if let Some(cmd) = req {
                 handle(core.clone(), cmd, cx);
             }
@@ -324,11 +328,15 @@ fn gui(req: Option<Cmd>) -> Result<()> {
 }
 
 fn handle(core: Arc<Core>, cmd: Cmd, cx: &mut gpui_kit::App) {
+    if !matches!(cmd, Cmd::Menu(..)) {
+        menu::close(cx);
+    }
     match cmd {
         Cmd::Toggle => launcher::toggle(core, cx),
         Cmd::Show => launcher::show(core, cx),
         Cmd::Find(q) => launcher::find(core, q, cx),
         Cmd::Similar(p) => launcher::similar(core, p, cx),
+        Cmd::Menu(x, y) => menu::toggle(core, (x, y), cx),
         Cmd::Quit => cx.quit(),
     }
 }

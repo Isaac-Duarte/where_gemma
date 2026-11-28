@@ -64,8 +64,11 @@ it there, or later in System Settings → Keyboard → Shortcuts). It needs the 
 file; without it the shortcut is skipped and logged, and you can bind the `where-gemma` command
 yourself as before.
 
-**Tray:** shows the indexing state (Full / Light on battery / Paused on battery / Paused, and
-progress with the time left; the launcher adds a progress ring), with Search, Effort, Pause/Resume indexing, Edit settings… and Quit. It stays Active: bars like
+**Tray:** the tooltip shows the indexing state (Full / Light on battery / Paused on battery /
+Paused, and progress with the time left). A left-click opens the launcher; a right-click opens the
+app's own menu under the icon: that state (with a progress ring), Search, Pause/Resume indexing,
+Effort (Low / Medium / High), Edit settings… and Quit. `↑/↓` or `Tab` move, `Enter` picks; `Esc`,
+a click elsewhere off the bar or a second right-click closes it. The icon stays Active: bars like
 Waybar hide Passive items entirely, which would leave no way to pause or quit.
 
 **Settings:** `~/.config/where-gemma/config.toml` (an old `folders` file is migrated once):

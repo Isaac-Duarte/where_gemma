@@ -29,7 +29,7 @@ const FULL_H: f32 = 500.;
 /// gpui-kit's client frame margin for its shadow (`window_border::SHADOW_SIZE`); layer
 /// surfaces get the frame too, since they have no server-side decorations.
 const PAD: f32 = 20.;
-const RADIUS: f32 = 14.;
+pub const RADIUS: f32 = 14.;
 const EXCERPT_LEN: usize = 700;
 const CONTEXT_BEFORE: usize = 60;
 const MONTHS: [&str; 12] = [
@@ -46,20 +46,59 @@ pub fn style_theme(cx: &mut App) {
     gpui_kit::component::Theme::sync_base(cx);
 }
 
-fn glass() -> Hsla {
+pub fn glass() -> Hsla {
     hsla(225. / 360., 0.18, 0.08, 0.94)
 }
-fn hairline() -> Hsla {
+pub fn hairline() -> Hsla {
     hsla(0., 0., 1., 0.08)
 }
-fn muted() -> Hsla {
+pub fn muted() -> Hsla {
     hsla(0., 0., 1., 0.52)
 }
-fn text() -> Hsla {
+pub fn text() -> Hsla {
     hsla(0., 0., 1., 0.92)
 }
-fn accent(alpha: f32) -> Hsla {
+pub fn accent(alpha: f32) -> Hsla {
     hsla(212. / 360., 0.92, 0.62, alpha)
+}
+
+/// Repaints the view when the indexing status changes, until the task is dropped.
+pub fn watch_status<V: 'static>(core: Arc<Core>, cx: &mut Context<V>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        let mut last = String::new();
+        loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let changed = this.update(cx, |_, cx| {
+                let line = core.status_line();
+                if line != last {
+                    last = line;
+                    cx.notify();
+                }
+            });
+            if changed.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// A status line, with a ring while a pass of any size runs.
+pub fn status_row(line: String, progress: Option<u8>) -> Div {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .when_some(progress, |row, percent| {
+            // A new id per value: the ring jumps to it. Under one id it would animate there
+            // frame by frame.
+            row.child(
+                ProgressCircle::new(("indexing", u64::from(percent)))
+                    .value(f32::from(percent))
+                    .color(accent(0.9))
+                    .accessibility_label("Indexing progress")
+                    .size(px(14.)),
+            )
+        })
+        .child(div().min_w_0().child(line))
 }
 
 pub fn init(cx: &mut App) {
@@ -258,23 +297,7 @@ impl Launcher {
                 close(window, cx);
             }
         });
-        // Repaint the indexing status when it changes.
-        let _ticker = cx.spawn(async move |this, cx| {
-            let mut last = String::new();
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let changed = this.update(cx, |this, cx| {
-                    let line = this.core.status_line();
-                    if line != last {
-                        last = line;
-                        cx.notify();
-                    }
-                });
-                if changed.is_err() {
-                    break;
-                }
-            }
-        });
+        let _ticker = watch_status(core.clone(), cx);
         Self {
             core,
             input,
@@ -519,25 +542,13 @@ impl Launcher {
         }
     }
 
-    /// The note, or the indexing status with a ring while a pass of any size runs.
+    /// The note, or the indexing status.
     fn status(&self) -> Div {
-        let line = self.note.clone().unwrap_or_else(|| self.core.status_line());
         let progress = self.core.control.status().progress();
-        h_flex()
-            .gap_2()
-            .items_center()
-            .when_some(progress.filter(|_| self.note.is_none()), |row, percent| {
-                // A new id per value: the ring jumps to it. Under one id it would animate there
-                // frame by frame.
-                row.child(
-                    ProgressCircle::new(("indexing", u64::from(percent)))
-                        .value(f32::from(percent))
-                        .color(accent(0.9))
-                        .accessibility_label("Indexing progress")
-                        .size(px(14.)),
-                )
-            })
-            .child(line)
+        status_row(
+            self.note.clone().unwrap_or_else(|| self.core.status_line()),
+            progress.filter(|_| self.note.is_none()),
+        )
     }
 }
 
