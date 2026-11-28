@@ -13,7 +13,7 @@ pub const DIMS: usize = 768;
 const IDLE: Duration = Duration::from_secs(180);
 /// lily packs up to 4096 tokens per GPU pass; callers keep each text well under that.
 const MAX_PACK_TOKENS: usize = 4096;
-const MAX_BATCH: usize = 64;
+pub const MAX_BATCH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Modality {

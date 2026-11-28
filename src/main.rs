@@ -11,6 +11,7 @@ mod eval;
 mod extract;
 mod indexer;
 mod launcher;
+mod power;
 mod store;
 
 use std::io::{Read as _, Write as _};
@@ -22,7 +23,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 
 use embed::Embedder;
-use indexer::Progress;
+use indexer::Control;
 use store::{Hit, Store};
 
 const RESULTS: usize = 40;
@@ -30,7 +31,7 @@ const RESULTS: usize = 40;
 pub struct Core {
     pub store: Arc<Store>,
     pub embedder: Embedder,
-    pub progress: Arc<Progress>,
+    pub control: Arc<Control>,
 }
 
 impl Core {
@@ -48,7 +49,7 @@ impl Core {
         Ok(Self {
             store: Arc::new(Store::open(db)?),
             embedder: Embedder::spawn(model),
-            progress: Arc::default(),
+            control: Arc::default(),
         })
     }
 
@@ -163,7 +164,7 @@ fn main() -> Result<()> {
                 &core.store,
                 &core.embedder,
                 &indexer::roots(),
-                &core.progress,
+                &core.control,
                 false,
             )?;
             println!("{} passages indexed", core.store.chunk_count());
@@ -215,10 +216,11 @@ fn gui(query: Option<String>) -> Result<()> {
     });
 
     let core = Arc::new(Core::open(&data_dir().join("index.db"))?);
+    power::watch(core.control.clone());
     indexer::start(
         core.store.clone(),
         core.embedder.clone(),
-        core.progress.clone(),
+        core.control.clone(),
     );
 
     gpui_kit::application()

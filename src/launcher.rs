@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -15,6 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::Core;
+use crate::power::Mode;
 use crate::store::Hit;
 
 actions!(launcher, [SelectNext, SelectPrev, Close]);
@@ -317,17 +317,17 @@ impl Launcher {
     }
 
     fn status(&self) -> String {
-        let p = &self.core.progress;
-        let (done, total) = (
-            p.done.load(Ordering::Relaxed),
-            p.total.load(Ordering::Relaxed),
-        );
+        let s = self.core.control.status();
         if let Some(note) = &self.note {
-            note.clone()
-        } else if done < total {
-            format!("Indexing {done} / {total}")
-        } else {
-            format!("{} passages", self.core.store.chunk_count())
+            return note.clone();
+        }
+        match s.mode {
+            Mode::UserPaused => "Indexing paused".into(),
+            Mode::LowPaused => format!("Paused on battery ({:.0}%)", s.power.percent),
+            Mode::Light if s.power.on_battery => "Light indexing (on battery)".into(),
+            Mode::Light => "Light indexing (power saver)".into(),
+            Mode::Full if s.done < s.total => format!("Indexing {} / {}", s.done, s.total),
+            Mode::Full => format!("{} passages", self.core.store.chunk_count()),
         }
     }
 }

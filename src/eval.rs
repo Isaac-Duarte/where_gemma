@@ -16,7 +16,7 @@ pub fn run(dir: &Path) -> Result<()> {
         &core.store,
         &core.embedder,
         &[corpus],
-        &core.progress,
+        &core.control,
         false,
     )?;
 
