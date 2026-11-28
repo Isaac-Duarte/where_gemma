@@ -46,10 +46,13 @@ fn message_text(msg: &Message) -> String {
         })
         .unwrap_or_default();
     let date = msg.date().map(|d| d.to_rfc3339()).unwrap_or_default();
-    let mut text = format!(
-        "Subject: {}\nFrom: {from}\nDate: {date}\n\n",
-        msg.subject().unwrap_or_default()
-    );
+    let subject = msg.subject().unwrap_or_default();
+    let mut text: String = [("Subject", subject), ("From", &from), ("Date", &date)]
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| format!("{k}: {v}\n"))
+        .collect();
+    text.push('\n');
     for body in msg.text_bodies() {
         text.push_str(&body);
         text.push('\n');

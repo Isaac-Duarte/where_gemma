@@ -189,7 +189,15 @@ pub fn xml_text(xml: &str) -> String {
     r.config_mut().check_end_names = false;
     loop {
         match r.read_event() {
-            Ok(Event::Text(t)) => out.push_str(&t.xml10_content()),
+            Ok(Event::Text(t)) => {
+                let t = t.xml10_content();
+                // Indentation between tags is noise; a lone " " run between words is not.
+                if !t.trim().is_empty() {
+                    out.push_str(&t);
+                } else if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+            }
             Ok(Event::CData(t)) => out.push_str(&t.xml10_content()),
             Ok(Event::GeneralRef(e)) => {
                 entity(&e, &mut out);
@@ -245,6 +253,8 @@ mod tests {
             xml_text(xml),
             "a &lt; b’s!\nnext\nx\ny\none   two\tthree\nfour\n"
         );
+        let pretty = "<a:p>\n    <a:r><a:t>big</a:t></a:r><a:r><a:t xml:space=\"preserve\"> </a:t></a:r>\n    <a:r><a:t>deal</a:t></a:r>\n</a:p>";
+        assert_eq!(xml_text(pretty), "big deal \n");
     }
 
     #[test]
