@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::{CursorBlink, Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
@@ -19,6 +19,8 @@ use crate::store::Hit;
 actions!(launcher, [SelectNext, SelectPrev, Close]);
 const CONTEXT: &str = "Launcher";
 const DEBOUNCE: Duration = Duration::from_millis(120);
+/// The panel's grow and shrink.
+const GROW: Duration = Duration::from_millis(150);
 
 const PANEL_W: f32 = 760.;
 const BAR_H: f32 = 64.;
@@ -73,10 +75,10 @@ pub fn init(cx: &mut App) {
 struct OpenLauncher(Option<(AnyWindowHandle, Entity<Launcher>)>);
 impl Global for OpenLauncher {}
 
-/// Layer surfaces get the kit's frame without its shadow margin; plain windows keep it.
-fn outer_size(expanded: bool, layer: bool) -> Size<Pixels> {
-    let h = if expanded { FULL_H } else { BAR_H };
-    let pad = if layer { 0. } else { 2. * PAD };
+/// The window size for a panel `h` tall. `pad` adds the frame's margin, which every resize
+/// counts; only a layer surface's first size leaves it to the compositor's configure.
+fn outer_size(h: f32, pad: bool) -> Size<Pixels> {
+    let pad = if pad { 2. * PAD } else { 0. };
     size(px(PANEL_W + pad), px(h + pad))
 }
 
@@ -143,7 +145,7 @@ fn open(core: Arc<Core>, cx: &mut App) -> Option<(AnyWindowHandle, Entity<Launch
         kind,
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            outer_size(false, layer),
+            outer_size(BAR_H, !layer),
             cx,
         ))),
         titlebar: None,
@@ -167,7 +169,7 @@ fn open(core: Arc<Core>, cx: &mut App) -> Option<(AnyWindowHandle, Entity<Launch
     let try_open = |kind: WindowKind, layer: bool, cx: &mut App| {
         let core = core.clone();
         gpui_kit::open_window(options(kind, layer, cx), cx, |window, cx| {
-            cx.new(|cx| Launcher::new(core, layer, window, cx))
+            cx.new(|cx| Launcher::new(core, window, cx))
         })
     };
     match try_open(layer, true, cx).or_else(|_| try_open(WindowKind::Normal, false, cx)) {
@@ -191,10 +193,11 @@ pub struct Launcher {
     selected: usize,
     generation: u64,
     searching: bool,
-    /// The window height last requested, so `render` resizes only on change.
+    /// Whether the panel is (or is growing to be) full height.
     expanded: bool,
-    /// Opened as a layer surface (no frame shadow margin to size for).
-    layer: bool,
+    /// The panel height last requested, and the transition it is on.
+    height: f32,
+    grow: Grow,
     /// "Similar to X" while searching by example, or the last error.
     note: Option<String>,
     scroll: ScrollHandle,
@@ -204,8 +207,22 @@ pub struct Launcher {
     _ticker: Task<()>,
 }
 
+struct Grow {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+impl Grow {
+    /// The height after `elapsed`, easing out.
+    fn at(&self, elapsed: Duration) -> f32 {
+        let left = 1. - (elapsed.as_secs_f32() / GROW.as_secs_f32()).min(1.);
+        (self.to - (self.to - self.from) * left.powi(3)).round()
+    }
+}
+
 impl Launcher {
-    fn new(core: Arc<Core>, layer: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search your files…   code: searches code")
         });
@@ -250,7 +267,12 @@ impl Launcher {
             generation: 0,
             searching: false,
             expanded: false,
-            layer,
+            height: BAR_H,
+            grow: Grow {
+                from: BAR_H,
+                to: BAR_H,
+                start: Instant::now(),
+            },
             note: None,
             scroll: ScrollHandle::new(),
             thumbs: HashMap::new(),
@@ -359,6 +381,34 @@ impl Launcher {
             || (!self.searching && !self.input.read(cx).value().trim().is_empty())
     }
 
+    /// Moves the window towards the wanted height. Frames are asked for only on the way.
+    fn animate_height(&mut self, window: &mut Window, cx: &App) {
+        let to = if self.expanded { FULL_H } else { BAR_H };
+        if to != self.grow.to {
+            self.grow = Grow {
+                from: self.height,
+                to,
+                start: Instant::now(),
+            };
+        }
+        if self.height == to {
+            return;
+        }
+        let elapsed = if cx.reduce_motion() {
+            GROW
+        } else {
+            self.grow.start.elapsed()
+        };
+        let h = self.grow.at(elapsed);
+        if h != self.height {
+            self.height = h;
+            window.resize(outer_size(h, true));
+        }
+        if h != to {
+            window.request_animation_frame();
+        }
+    }
+
     fn status(&self) -> String {
         self.note.clone().unwrap_or_else(|| self.core.status_line())
     }
@@ -372,14 +422,14 @@ fn close(window: &mut Window, cx: &mut App) {
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let expanded = self.wants_expanded(cx);
-        if expanded != self.expanded {
-            self.expanded = expanded;
-            window.resize(outer_size(expanded, self.layer));
-        }
+        self.expanded = expanded;
+        self.animate_height(window, cx);
         self.request_thumb(cx);
 
+        // The frame's 1px borders and the progress line come out of the bar's height, so the
+        // line stays inside the collapsed panel.
         let bar = h_flex()
-            .h(px(BAR_H))
+            .h(px(BAR_H - 3.))
             .flex_none()
             .px_5()
             .gap_3()
@@ -394,7 +444,7 @@ impl Render for Launcher {
                 bar.child(div().text_xs().text_color(muted()).child(self.status()))
             });
         // Accent while a search runs, so the first (model-loading) query isn't silent.
-        let progress = div().h(px(1.)).w_full().bg(if self.searching {
+        let progress = div().h(px(1.)).w_full().flex_none().bg(if self.searching {
             accent(0.9)
         } else if expanded {
             hairline()
@@ -424,7 +474,10 @@ impl Render for Launcher {
             .child(bar)
             .child(progress)
             .when(expanded, |panel| {
-                panel
+                // Laid out at full height from the first frame: growing reveals it.
+                let body = v_flex()
+                    .h(px(FULL_H - BAR_H))
+                    .flex_none()
                     .child(
                         h_flex()
                             .flex_1()
@@ -445,7 +498,8 @@ impl Render for Launcher {
                             .child("ctrl ↵ reveal")
                             .child(div().flex_1())
                             .child(self.status()),
-                    )
+                    );
+                panel.child(body)
             })
     }
 }
@@ -819,8 +873,23 @@ fn tilde(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the gpui glob would shadow `#[test]`.
-    use super::{civil, excerpt, human_size, loc_label, long_date, short_date};
+    use super::{
+        BAR_H, FULL_H, GROW, Grow, civil, excerpt, human_size, loc_label, long_date, short_date,
+    };
     use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_panel_eases_out_to_its_height() {
+        let grow = Grow {
+            from: BAR_H,
+            to: FULL_H,
+            start: Instant::now(),
+        };
+        assert_eq!(grow.at(Duration::ZERO), BAR_H);
+        assert!(grow.at(GROW / 2) > (BAR_H + FULL_H) / 2., "fast first");
+        assert_eq!(grow.at(GROW * 2), FULL_H);
+    }
 
     #[test]
     fn excerpt_centers_on_the_match_and_marks_words() {
