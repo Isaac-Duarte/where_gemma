@@ -3771,6 +3771,7 @@ dependencies = [
 [[package]]
 name = "lily"
 version = "0.1.0"
+source = "git+https://github.com/Isaac-Duarte/aurora-lily?branch=feat%2Fembeddinggemma2#2458498862daae031cba169265351d89ed0e1a92"
 dependencies = [
  "anyhow",
  "ash",
