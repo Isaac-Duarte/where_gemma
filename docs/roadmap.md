@@ -8,7 +8,7 @@ tray + settings window in v1. Research: `docs/research/crates.md`,
 Every workstream: load the `ponytail` skill, keep `cargo clippy` clean, keep `cargo test` and
 `where-gemma eval` green, small focused commits.
 
-## W1 Formats and extraction (`src/extract*`)
+## W1 Formats and extraction (`src/extract*`) — merged
 - Split `src/extract.rs` into `src/extract/` by format family.
 - `zip` + `quick-xml` for OOXML/ODF/EPUB (fixes entity and word-gluing bugs), `calamine` for
   spreadsheets, `mail-parser` for .eml/.mbox, hand-rolled HTML and .ipynb, `rtf-parser` (no default
@@ -17,7 +17,7 @@ Every workstream: load the `ponytail` skill, keep `cargo clippy` clean, keep `ca
 - `pdftoppm` once per file, not per page; ffmpeg keyframes only for video.
 - Owns `extract::heavy()` (the battery policy's "deferred" test).
 
-## W2 Indexer and power (`src/indexer.rs`, `src/power.rs`)
+## W2 Indexer and power (`src/indexer.rs`, `src/power.rs`) — merged
 - UPower subscription (zbus) and the 4-state battery policy (Full, Light, LowPaused, UserPaused);
   Light skips `extract::heavy` files, a rescan flag catches up on AC.
 - Indexer thread at nice 19 + `SCHED_IDLE`; pause without polling; `notify` 9, drop Access
@@ -33,6 +33,10 @@ Every workstream: load the `ponytail` skill, keep `cargo clippy` clean, keep `ca
 
 ## W4 Settings window (after W3)
 Folders, exclusions, shortcut, model path, battery policy; writes `config.toml`.
+
+## W6 Media embedding (lily multimodal landed)
+Load the mmproj beside the model, make `embed::supports` real, map `Part::Image`/`Part::Audio`
+to lily's multimodal inputs; PDFs, photos, audio and video re-index via `wanted_mask`.
 
 ## W5 Quality (any time)
 `[lints]` table, CI on `ubuntu-24.04-arm` (lily from git), README refresh.
