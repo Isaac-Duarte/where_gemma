@@ -29,7 +29,8 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   containing every query word (FTS5) get a small boost, as do files whose name has words starting
   with every query word. Best chunk per file wins. Name and keyword-prefix matches need no model,
   so they are listed while it is still loading, and stay if the GPU can't be used.
-- **Code** lives in its own index: start the query with `code:`.
+- **Code** lives in its own index: source files and everything inside a git repository (READMEs,
+  configs and images too). Start the query with `code:`.
 - **Model**: the model loads when the launcher opens (or the indexer needs it), the projector on the first image or audio; both are
   dropped to free GPU memory 3 minutes after a search, or 30 s after the indexer is done. The
   journal logs each load and unload. If the GPU can't hold the model, indexing waits (1 min,

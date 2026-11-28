@@ -9,7 +9,7 @@ use anyhow::Result;
 use rusqlite::{Connection, Statement, params};
 
 use crate::embed::DIMS;
-use crate::extract::Piece;
+use crate::extract::{self, Piece};
 
 /// Matryoshka prefix kept in RAM for the shortlist.
 const SHORT: usize = 256;
@@ -89,6 +89,7 @@ impl Store {
             "ALTER TABLE files ADD COLUMN mods INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        reclassify(&conn)?;
         let mut mem = Mem::default();
         let mut stmt = conn
             .prepare("SELECT c.id, f.code, c.vec FROM chunks c JOIN files f ON f.id = c.file_id")?;
@@ -352,6 +353,30 @@ fn chunk(stmt: &mut Statement, id: i64) -> Option<Chunk> {
         })
     })
     .ok()
+}
+
+/// Moves rows between the document and `code:` indexes when the rule for a path changed
+/// (a repository's files used to count as documents). Vectors are kept.
+fn reclassify(conn: &Connection) -> Result<()> {
+    let mut moved: Vec<(i64, bool)> = Vec::new();
+    let mut stmt = conn.prepare("SELECT id, path, code FROM files")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let code = extract::in_code_index(Path::new(&row.get::<_, String>(1)?));
+        if code != row.get::<_, bool>(2)? {
+            moved.push((row.get(0)?, code));
+        }
+    }
+    drop(rows);
+    let tx = conn.unchecked_transaction()?;
+    for (id, code) in moved {
+        tx.execute(
+            "UPDATE files SET code = ?1 WHERE id = ?2",
+            params![code, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Chunk ids containing every word of the query (FTS5, implicit AND). With `prefix`, a word

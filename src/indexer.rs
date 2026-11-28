@@ -395,7 +395,7 @@ impl Indexer<'_> {
                 })
                 .collect();
             let vecs = self.embedder.embed_parts(inputs)?;
-            let code = extract::is_code(path);
+            let code = extract::in_code_index(path);
             self.store
                 .put(&mut self.conn, path, stamp, code, &pieces, &vecs)?;
             Ok(None)
@@ -419,7 +419,7 @@ impl Indexer<'_> {
         let texts: Vec<&[String]> = docs.iter().map(|d| d.texts.as_slice()).collect();
         let vecs = embed_batch(&texts, |t| self.embedder.embed(t));
         for (doc, vecs) in docs.iter().zip(vecs) {
-            let code = extract::is_code(&doc.path);
+            let code = extract::in_code_index(&doc.path);
             let res = vecs.and_then(|v| {
                 self.store
                     .put(&mut self.conn, &doc.path, doc.stamp, code, &doc.pieces, &v)

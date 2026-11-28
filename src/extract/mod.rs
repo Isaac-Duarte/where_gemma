@@ -65,6 +65,21 @@ pub fn is_code(path: &Path) -> bool {
             .is_some_and(|n| CODE_NAMES.contains(&n))
 }
 
+/// Source files, and everything inside a git repository, go in the `code:` index.
+pub fn in_code_index(path: &Path) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    is_code(path) || in_repo(path, home.as_deref())
+}
+
+/// Stops at `home`: a dotfiles repository there must not swallow every file.
+// shortcut: `git init` around already-indexed files takes effect at the next app start.
+fn in_repo(path: &Path, home: Option<&Path>) -> bool {
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| Some(*dir) != home)
+        .any(|dir| dir.join(".git").exists())
+}
+
 /// Indexed as is, so an `L<n>` loc is a line of the file itself.
 pub fn is_plain_text(path: &Path) -> bool {
     is_code(path) || TEXT.contains(&ext(path).as_str())
@@ -366,5 +381,19 @@ mod tests {
         assert_eq!(wanted_mask(Path::new("a.heic")), text);
         assert_eq!(wanted_mask(Path::new("a.docx")), 0);
         assert!(!heavy(Path::new("a.mkv")) && !heavy(Path::new("a.pdf")));
+    }
+
+    #[test]
+    fn files_inside_a_repository_are_code_but_a_home_repository_is_ignored() {
+        let home = std::env::temp_dir().join(format!("wg-repo-{}", std::process::id()));
+        let repo = home.join("code/app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        assert!(super::in_repo(&repo.join("docs/README.md"), Some(&home)));
+        assert!(!super::in_repo(
+            &home.join("Documents/tax.pdf"),
+            Some(&home)
+        ));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

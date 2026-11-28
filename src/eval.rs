@@ -13,7 +13,14 @@ pub fn run(dir: &Path) -> Result<()> {
     let queries = std::fs::read_to_string(dir.join("queries.tsv")).context("DIR/queries.tsv")?;
     let scratch = std::env::temp_dir().join(format!("where-gemma-eval-{}", std::process::id()));
     let core = Core::open(&scratch.join("index.db"))?;
-    indexer::run(&core.store, &core.embedder, &[corpus], &core.control, false)?;
+    // Index a copy: inside a git repository everything would land in the `code:` index.
+    let copy = scratch.join("corpus");
+    std::fs::create_dir_all(&copy)?;
+    for entry in std::fs::read_dir(&corpus)? {
+        let entry = entry?;
+        std::fs::copy(entry.path(), copy.join(entry.file_name()))?;
+    }
+    indexer::run(&core.store, &core.embedder, &[copy], &core.control, false)?;
 
     let (mut n, mut top1, mut top5, mut rr, mut margin) = (0usize, 0usize, 0usize, 0f32, 0f32);
     for line in queries.lines().filter(|l| !l.trim().is_empty()) {

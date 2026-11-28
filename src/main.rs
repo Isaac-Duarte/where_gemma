@@ -152,12 +152,12 @@ impl Core {
             ))],
         };
         let v = self.embedder.embed_parts(vec![input])?.remove(0);
-        // Media isn't code: an image or clip searches the document index.
+        // Search the index the example itself would be in.
         self.store.search(
             &self.store.conn()?,
             &v,
             "",
-            extract::is_code(path),
+            extract::in_code_index(path),
             Some(path),
             RESULTS,
         )
