@@ -1,6 +1,7 @@
 //! The launcher: a dark glass panel with a query field, ranked results and a preview.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -87,6 +88,8 @@ pub struct Launcher {
     /// "Similar to X" while searching by example, or the last error.
     note: Option<String>,
     scroll: ScrollHandle,
+    /// Preview image per (path, loc): absent = not asked yet, `None` = rendering or none.
+    thumbs: HashMap<(PathBuf, String), Option<PathBuf>>,
     _sub: Subscription,
     _ticker: Task<()>,
 }
@@ -120,6 +123,7 @@ impl Launcher {
             generation: 0,
             note: None,
             scroll: ScrollHandle::new(),
+            thumbs: HashMap::new(),
             _sub,
             _ticker,
         }
@@ -232,6 +236,7 @@ fn close(window: &mut Window, cx: &mut App) {
 
 impl Render for Launcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.request_thumb(cx);
         let rows: Vec<_> = self
             .hits
             .iter()
@@ -369,6 +374,30 @@ impl Launcher {
             )
     }
 
+    /// Finds or renders the selected hit's preview image off the UI thread.
+    fn request_thumb(&mut self, cx: &mut Context<Self>) {
+        let Some(hit) = self.hits.get(self.selected) else {
+            return;
+        };
+        let key = (hit.path.clone(), hit.loc.clone());
+        if self.thumbs.contains_key(&key) {
+            return;
+        }
+        self.thumbs.insert(key.clone(), None);
+        cx.spawn(async move |this, cx| {
+            let (path, loc) = key.clone();
+            let img = cx
+                .background_executor()
+                .spawn(async move { crate::extract::preview_image(&path, &loc) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.thumbs.insert(key, img);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn preview(&self) -> Div {
         let pane = v_flex()
             .flex_1()
@@ -387,6 +416,14 @@ impl Launcher {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        let thumb = self
+            .thumbs
+            .get(&(hit.path.clone(), hit.loc.clone()))
+            .cloned()
+            .flatten();
+        // For images and video frames the picture is the content; the text is only the name.
+        let media_only = thumb.is_some()
+            && crate::extract::modality(&hit.path) != Some(crate::embed::Modality::Text);
         pane.child(
             div()
                 .text_lg()
@@ -411,20 +448,32 @@ impl Launcher {
                     (hit.score.clamp(0., 1.) * 100.)
                 ))),
         )
-        .child(
-            div()
-                .mt_2()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .p_3()
-                .rounded(px(8.))
-                .bg(hsla(0., 0., 0., 0.25))
-                .text_xs()
-                .font_family("monospace")
-                .text_color(hsla(0., 0., 1., 0.78))
-                .child(hit.text.trim().to_string()),
-        )
+        .when_some(thumb, |pane, path| {
+            pane.child(
+                img(path)
+                    .mt_2()
+                    .w_full()
+                    .h(px(if media_only { 300. } else { 180. }))
+                    .object_fit(ObjectFit::Contain)
+                    .rounded(px(8.)),
+            )
+        })
+        .when(!media_only, |pane| {
+            pane.child(
+                div()
+                    .mt_2()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(hsla(0., 0., 0., 0.25))
+                    .text_xs()
+                    .font_family("monospace")
+                    .text_color(hsla(0., 0., 1., 0.78))
+                    .child(hit.text.trim().to_string()),
+            )
+        })
     }
 }
 

@@ -10,9 +10,9 @@ use anyhow::Result;
 use notify::{RecursiveMode, Watcher as _};
 use rusqlite::Connection;
 
-use crate::embed::{self, Embedder};
+use crate::embed::{self, Embedder, Part};
 use crate::extract;
-use crate::store::Store;
+use crate::store::{Stamp, Store};
 
 #[derive(Default)]
 pub struct Progress {
@@ -110,11 +110,17 @@ fn index_if_changed(store: &Store, conn: &mut Connection, embedder: &Embedder, p
     if !extract::indexable(path) {
         return;
     }
-    let indexed: Option<(i64, i64)> = conn
+    let indexed = conn
         .query_row(
-            "SELECT mtime, size FROM files WHERE path = ?1",
+            "SELECT mtime, size, mods FROM files WHERE path = ?1",
             [path.to_string_lossy()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                Ok(Stamp {
+                    mtime: r.get(0)?,
+                    size: r.get(1)?,
+                    mods: r.get(2)?,
+                })
+            },
         )
         .ok();
     if indexed != stat(path) {
@@ -125,32 +131,27 @@ fn index_if_changed(store: &Store, conn: &mut Connection, embedder: &Embedder, p
 /// Errors are per file and non-fatal: log and move on.
 fn index_file(store: &Store, conn: &mut Connection, embedder: &Embedder, path: &Path) {
     let res = (|| -> Result<()> {
-        let Some((mtime, size)) = stat(path) else {
+        let Some(stamp) = stat(path) else {
             return Ok(());
         };
-        let pieces = extract::pieces(path)?;
+        let mut pieces = extract::pieces(path)?;
         let title = path.file_name().unwrap_or_default().to_string_lossy();
-        let texts = pieces
-            .iter()
-            .map(|p| embed::document_prompt(&title, &p.text))
+        let inputs = pieces
+            .iter_mut()
+            .map(|p| match p.media.take() {
+                Some(part) => vec![part],
+                None => vec![Part::Text(embed::document_prompt(&title, &p.text))],
+            })
             .collect();
-        let vecs = embedder.embed(texts)?;
-        store.put(
-            conn,
-            path,
-            mtime,
-            size,
-            extract::is_code(path),
-            &pieces,
-            &vecs,
-        )
+        let vecs = embedder.embed_parts(inputs)?;
+        store.put(conn, path, stamp, extract::is_code(path), &pieces, &vecs)
     })();
     if let Err(e) = res {
         eprintln!("where-gemma: skip {}: {e:#}", path.display());
     }
 }
 
-fn stat(path: &Path) -> Option<(i64, i64)> {
+fn stat(path: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(path).ok()?;
     let mtime = m
         .modified()
@@ -158,7 +159,11 @@ fn stat(path: &Path) -> Option<(i64, i64)> {
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_secs() as i64;
-    Some((mtime, m.len() as i64))
+    Some(Stamp {
+        mtime,
+        size: m.len() as i64,
+        mods: extract::wanted_mask(path),
+    })
 }
 
 /// Every indexable file under `dir`, skipping hidden and build directories. Symlinks aren't followed.

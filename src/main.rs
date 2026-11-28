@@ -81,10 +81,15 @@ impl Core {
             .next()
             .context("nothing to read in that file")?;
         let title = path.file_name().unwrap_or_default().to_string_lossy();
-        let v = self
-            .embedder
-            .embed(vec![embed::document_prompt(&title, &piece.text)])?
-            .remove(0);
+        let input = match piece.media {
+            Some(part) => vec![part],
+            None => vec![embed::Part::Text(embed::document_prompt(
+                &title,
+                &piece.text,
+            ))],
+        };
+        let v = self.embedder.embed_parts(vec![input])?.remove(0);
+        // Media isn't code: an image or clip searches the document index.
         self.store.search(
             &self.store.conn()?,
             &v,

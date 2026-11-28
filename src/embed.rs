@@ -23,6 +23,27 @@ pub enum Modality {
     Video,
 }
 
+impl Modality {
+    fn bit(self) -> i64 {
+        1 << self as i64
+    }
+}
+
+/// Bitmask of the given modalities lily supports now. Stored per file, so a file
+/// indexed before a modality landed (a PDF's page images) is re-indexed after.
+pub fn supported_mask(ms: &[Modality]) -> i64 {
+    ms.iter().filter(|m| supports(**m)).map(|m| m.bit()).sum()
+}
+
+/// One element of an interleaved input, mirroring the proposed lily `Part`.
+/// Media goes in without a prompt, per the model card.
+pub enum Part {
+    Text(String),
+    Image(PathBuf),
+    /// 16 kHz mono.
+    Audio(Vec<f32>),
+}
+
 /// shortcut: text only until lily exposes `EmbeddingGemma2Model::supports(Modality)`; then ask the model.
 pub fn supports(m: Modality) -> bool {
     m == Modality::Text
@@ -79,6 +100,19 @@ impl Embedder {
             })
             .expect("spawn embedder thread");
         Self { tx }
+    }
+
+    /// Blocking: one embedding per input.
+    /// shortcut: until lily's `embed(&[Part])` lands, only single-text inputs reach the model.
+    pub fn embed_parts(&self, inputs: Vec<Vec<Part>>) -> Result<Vec<Vec<f32>>> {
+        let texts = inputs
+            .into_iter()
+            .map(|mut parts| match (parts.len(), parts.pop()) {
+                (1, Some(Part::Text(t))) => Ok(t),
+                _ => Err(anyhow!("lily can't embed images or audio yet")),
+            })
+            .collect::<Result<_>>()?;
+        self.embed(texts)
     }
 
     /// Blocking: embeds already-prompted texts, L2-normalized, `DIMS` wide.

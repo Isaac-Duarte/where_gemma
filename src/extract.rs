@@ -1,19 +1,30 @@
 //! Which files to index and how to cut them into embeddable pieces.
 
-use std::path::Path;
+use std::hash::{Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::embed::{self, Modality};
+use crate::embed::{self, Modality, Part};
 
-/// A searchable slice of a file. `loc` says where it is: `L12`, `p3`, `slide 4`.
+/// A searchable slice of a file. `loc` says where it is: `L12`, `p3`, `slide 4`, `01:30`.
+/// `text` feeds keyword search and the preview; `media`, when set, is what gets embedded.
 pub struct Piece {
     pub loc: String,
     pub text: String,
+    pub media: Option<Part>,
 }
 
 const CHUNK_CHARS: usize = 1500; // ~400 tokens, far under lily's 4096-token pack
 const MAX_PIECES: usize = 2000;
 const MAX_TEXT_BYTES: u64 = 8 << 20;
+const MAX_PAGE_IMAGES: usize = 200;
+const FRAME_EVERY_S: usize = 10;
+const MAX_FRAMES: usize = 360;
+const AUDIO_RATE: usize = 16_000;
+const AUDIO_WINDOW_S: usize = 30;
+const AUDIO_HOP_S: usize = 25;
+// shortcut: decodes the first 20 min into RAM (~77 MB); stream windows from ffmpeg for longer recordings.
+const MAX_AUDIO_S: usize = 20 * 60;
 
 const CODE: &[&str] = &[
     "rs", "py", "js", "mjs", "ts", "tsx", "jsx", "go", "c", "h", "cc", "cpp", "hpp", "java", "kt",
@@ -85,12 +96,50 @@ pub fn skip_file(path: &Path) -> bool {
 /// Whether this file can be indexed with what lily supports right now. Files
 /// that can't are left unrecorded, so a later scan picks them up once lily can.
 pub fn indexable(path: &Path) -> bool {
-    !skip_file(path) && modality(path).is_some_and(embed::supports)
+    !skip_file(path)
+        && match modality(path) {
+            // Video is indexed as frames (images) and audio windows.
+            Some(Modality::Video) => {
+                embed::supports(Modality::Image) || embed::supports(Modality::Audio)
+            }
+            Some(m) => embed::supports(m),
+            None => false,
+        }
+}
+
+/// The supported modalities this file would be indexed with; a change means re-index.
+pub fn wanted_mask(path: &Path) -> i64 {
+    match ext(path).as_str() {
+        "pdf" => embed::supported_mask(&[Modality::Text, Modality::Image]),
+        e if VIDEO.contains(&e) => embed::supported_mask(&[Modality::Image, Modality::Audio]),
+        _ => 0,
+    }
 }
 
 pub fn pieces(path: &Path) -> anyhow::Result<Vec<Piece>> {
-    let mut out = match ext(path).as_str() {
-        "pdf" => pdf(path)?,
+    let e = ext(path);
+    let mut out = match e.as_str() {
+        "pdf" => {
+            let mut v = pdf(path)?;
+            if embed::supports(Modality::Image) {
+                v.extend(pdf_pages(path)?);
+            }
+            v
+        }
+        e if IMAGE.contains(&e) => {
+            vec![media_piece(path, "image".into(), Part::Image(path.into()))]
+        }
+        e if AUDIO.contains(&e) => audio(path)?,
+        e if VIDEO.contains(&e) => {
+            let mut v = Vec::new();
+            if embed::supports(Modality::Image) {
+                v.extend(frames(path)?);
+            }
+            if embed::supports(Modality::Audio) {
+                v.extend(audio(path).unwrap_or_default()); // silent videos have no audio stream
+            }
+            v
+        }
         "pptx" => pptx(path)?,
         "docx" => chunk(&xml_text(&unzip(path, "word/document.xml")?), "L"),
         "xlsx" => chunk(&xml_text(&unzip(path, "xl/sharedStrings.xml")?), "L"),
@@ -139,6 +188,7 @@ fn push(out: &mut Vec<Piece>, cur: &mut String, prefix: &str, line: usize) {
         out.push(Piece {
             loc,
             text: std::mem::take(cur),
+            media: None,
         });
     }
     cur.clear();
@@ -177,6 +227,209 @@ fn pdf(path: &Path) -> anyhow::Result<Vec<Piece>> {
         }
     }
     Ok(pieces)
+}
+
+fn media_piece(path: &Path, loc: String, part: Part) -> Piece {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    Piece {
+        loc,
+        text: name,
+        media: Some(part),
+    }
+}
+
+fn mmss(secs: usize) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+fn parse_mmss(loc: &str) -> Option<usize> {
+    let (m, s) = loc.split_once(':')?;
+    Some(m.parse::<usize>().ok()? * 60 + s.parse::<usize>().ok()?)
+}
+
+/// Per-file cache for page renders and video frames, keyed by path and mtime.
+pub fn thumbs_dir(path: &Path) -> PathBuf {
+    let mut h = std::hash::DefaultHasher::new();
+    path.hash(&mut h);
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .hash(&mut h);
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+        });
+    cache.join(format!("where-gemma/thumbs/{:016x}", h.finish()))
+}
+
+/// The image the preview shows for a hit, if it has one: the image itself, a
+/// rendered PDF page, or a video frame. Renders into the cache when missing.
+pub fn preview_image(path: &Path, loc: &str) -> Option<PathBuf> {
+    let e = ext(path);
+    if IMAGE.contains(&e.as_str()) {
+        return Some(path.into());
+    }
+    if e == "pdf" {
+        let page = loc.strip_prefix('p')?.parse().ok()?;
+        return render_page(path, page).ok();
+    }
+    if VIDEO.contains(&e.as_str()) {
+        return render_frame(path, parse_mmss(loc)?).ok();
+    }
+    None
+}
+
+fn render_page(path: &Path, page: usize) -> anyhow::Result<PathBuf> {
+    let out = thumbs_dir(path).join(format!("p{page}"));
+    let png = out.with_extension("png");
+    if !png.exists() {
+        std::fs::create_dir_all(out.parent().unwrap())?;
+        let n = page.to_string();
+        let ok = Command::new("pdftoppm")
+            .args([
+                "-q",
+                "-png",
+                "-singlefile",
+                "-scale-to",
+                "1024",
+                "-f",
+                &n,
+                "-l",
+                &n,
+            ])
+            .arg(path)
+            .arg(&out)
+            .status()?
+            .success();
+        anyhow::ensure!(ok, "pdftoppm failed on page {page}");
+    }
+    Ok(png)
+}
+
+fn render_frame(path: &Path, secs: usize) -> anyhow::Result<PathBuf> {
+    let jpg = thumbs_dir(path).join(format!("t{secs}.jpg"));
+    if !jpg.exists() {
+        std::fs::create_dir_all(jpg.parent().unwrap())?;
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-ss", &secs.to_string(), "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-vf", "scale=768:-2"])
+            .arg(&jpg)
+            .status()?
+            .success();
+        anyhow::ensure!(ok && jpg.exists(), "ffmpeg found no frame at {secs}s");
+    }
+    Ok(jpg)
+}
+
+/// Every page as an image, so charts, scans and diagrams are searchable too.
+fn pdf_pages(path: &Path) -> anyhow::Result<Vec<Piece>> {
+    let info = Command::new("pdfinfo").arg(path).output()?;
+    let pages: usize = String::from_utf8_lossy(&info.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("Pages:")?.trim().parse().ok())
+        .unwrap_or(0);
+    (1..=pages.min(MAX_PAGE_IMAGES))
+        .map(|p| {
+            Ok(media_piece(
+                path,
+                format!("p{p}"),
+                Part::Image(render_page(path, p)?),
+            ))
+        })
+        .collect()
+}
+
+/// One frame every `FRAME_EVERY_S` seconds.
+fn frames(path: &Path) -> anyhow::Result<Vec<Piece>> {
+    let dir = thumbs_dir(path);
+    std::fs::create_dir_all(&dir)?;
+    let ok = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(path)
+        .args([
+            "-vf",
+            &format!("fps=1/{FRAME_EVERY_S},scale=768:-2"),
+            "-frames:v",
+            &MAX_FRAMES.to_string(),
+        ])
+        .arg(dir.join("f%05d.jpg"))
+        .status()?
+        .success();
+    anyhow::ensure!(ok, "ffmpeg couldn't read frames");
+    let mut out = Vec::new();
+    for k in 1..=MAX_FRAMES {
+        let src = dir.join(format!("f{k:05}.jpg"));
+        if !src.exists() {
+            break;
+        }
+        // Rename to the timestamp so the preview finds it from the hit's `loc`.
+        let secs = (k - 1) * FRAME_EVERY_S;
+        let dst = dir.join(format!("t{secs}.jpg"));
+        std::fs::rename(&src, &dst)?;
+        out.push(media_piece(path, mmss(secs), Part::Image(dst)));
+    }
+    Ok(out)
+}
+
+/// 30 s windows every 25 s, decoded to 16 kHz mono by ffmpeg.
+fn audio(path: &Path) -> anyhow::Result<Vec<Piece>> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-t",
+            &MAX_AUDIO_S.to_string(),
+            "-vn",
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            &AUDIO_RATE.to_string(),
+            "-",
+        ])
+        .output()?;
+    anyhow::ensure!(
+        out.status.success() && !out.stdout.is_empty(),
+        "ffmpeg couldn't decode audio"
+    );
+    let samples: Vec<f32> = out
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    Ok(audio_windows(&samples)
+        .into_iter()
+        .map(|(start, w)| media_piece(path, mmss(start), Part::Audio(w.to_vec())))
+        .collect())
+}
+
+/// (start second, samples) windows; a short tail joins the window before it.
+fn audio_windows(samples: &[f32]) -> Vec<(usize, &[f32])> {
+    let (win, hop) = (AUDIO_WINDOW_S * AUDIO_RATE, AUDIO_HOP_S * AUDIO_RATE);
+    let mut out = Vec::new();
+    let mut start = 0;
+    loop {
+        let end = (start + win).min(samples.len());
+        out.push((start / AUDIO_RATE, &samples[start..end]));
+        if end == samples.len() || samples.len() - (start + hop) < hop / 2 {
+            if end < samples.len() {
+                let last = out.last_mut().unwrap();
+                last.1 = &samples[start..];
+            }
+            break;
+        }
+        start += hop;
+    }
+    out
 }
 
 fn pptx(path: &Path) -> anyhow::Result<Vec<Piece>> {
@@ -270,6 +523,35 @@ mod tests {
     fn xml_paragraphs_become_lines() {
         let xml = "<w:p><w:r><w:t>Hello &amp; welcome</w:t></w:r></w:p><w:p><w:t>Bye</w:t></w:p>";
         assert_eq!(xml_text(xml), "Hello & welcome\nBye\n");
+    }
+
+    #[test]
+    fn audio_windows_overlap_and_absorb_the_tail() {
+        let r = AUDIO_RATE;
+        assert_eq!(
+            audio_windows(&vec![0.; 10 * r]).len(),
+            1,
+            "short clip is one window"
+        );
+        let sixty = vec![0.; 60 * r];
+        let w = audio_windows(&sixty);
+        let starts: Vec<usize> = w.iter().map(|x| x.0).collect();
+        assert_eq!(starts, [0, 25]);
+        assert_eq!(w[1].1.len(), 35 * r, "the 5 s tail joins the last window");
+        let seventy = vec![0.; 70 * r];
+        let w = audio_windows(&seventy);
+        assert_eq!(w.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 25, 50]);
+        assert_eq!(
+            w.iter().map(|x| x.1.len()).sum::<usize>(),
+            (30 + 30 + 20) * r
+        );
+    }
+
+    #[test]
+    fn timestamps_round_trip() {
+        assert_eq!(mmss(754), "12:34");
+        assert_eq!(parse_mmss("12:34"), Some(754));
+        assert_eq!(parse_mmss("p3"), None);
     }
 
     #[test]

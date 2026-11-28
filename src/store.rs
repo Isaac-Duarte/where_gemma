@@ -21,7 +21,8 @@ const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS files(
   id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL,
-  mtime INTEGER NOT NULL, size INTEGER NOT NULL, code INTEGER NOT NULL);
+  mtime INTEGER NOT NULL, size INTEGER NOT NULL, code INTEGER NOT NULL,
+  mods INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS chunks(
   id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
   loc TEXT NOT NULL, text TEXT NOT NULL, vec BLOB NOT NULL);
@@ -32,6 +33,15 @@ CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
 CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
   INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text); END;
 ";
+
+/// What a file looked like when indexed: a different stamp means re-index.
+/// `mods` is the modality mask it was indexed with (see `extract::wanted_mask`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub mtime: i64,
+    pub size: i64,
+    pub mods: i64,
+}
 
 #[derive(Clone, Debug)]
 pub struct Hit {
@@ -61,6 +71,11 @@ impl Store {
         };
         let conn = store.conn()?;
         conn.execute_batch(SCHEMA)?;
+        // Databases from before `mods` existed; the error on newer ones is expected.
+        let _ = conn.execute(
+            "ALTER TABLE files ADD COLUMN mods INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         let mut mem = Mem::default();
         let mut stmt = conn
             .prepare("SELECT c.id, f.code, c.vec FROM chunks c JOIN files f ON f.id = c.file_id")?;
@@ -89,25 +104,27 @@ impl Store {
     }
 
     /// (mtime, size) of every indexed file.
-    pub fn known(&self, conn: &Connection) -> Result<HashMap<PathBuf, (i64, i64)>> {
-        let mut stmt = conn.prepare("SELECT path, mtime, size FROM files")?;
+    pub fn known(&self, conn: &Connection) -> Result<HashMap<PathBuf, Stamp>> {
+        let mut stmt = conn.prepare("SELECT path, mtime, size, mods FROM files")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 PathBuf::from(r.get::<_, String>(0)?),
-                (r.get(1)?, r.get(2)?),
+                Stamp {
+                    mtime: r.get(1)?,
+                    size: r.get(2)?,
+                    mods: r.get(3)?,
+                },
             ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Replaces a file's chunks. `vecs` are full `DIMS` vectors, one per piece.
-    #[allow(clippy::too_many_arguments)]
     pub fn put(
         &self,
         conn: &mut Connection,
         path: &Path,
-        mtime: i64,
-        size: i64,
+        stamp: Stamp,
         code: bool,
         pieces: &[Piece],
         vecs: &[Vec<f32>],
@@ -115,8 +132,14 @@ impl Store {
         let removed = self.remove_rows(conn, path)?;
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO files(path, mtime, size, code) VALUES (?1, ?2, ?3, ?4)",
-            params![path.to_string_lossy(), mtime, size, code],
+            "INSERT INTO files(path, mtime, size, code, mods) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                path.to_string_lossy(),
+                stamp.mtime,
+                stamp.size,
+                code,
+                stamp.mods
+            ],
         )?;
         let file_id = tx.last_insert_rowid();
         let mut added = Vec::with_capacity(pieces.len());
@@ -326,14 +349,19 @@ mod tests {
         let piece = |t: &str| Piece {
             loc: "L1".into(),
             text: t.into(),
+            media: None,
+        };
+        let stamp = |mtime| Stamp {
+            mtime,
+            size: 1,
+            mods: 0,
         };
 
         store
             .put(
                 &mut conn,
                 Path::new("/d/a.md"),
-                1,
-                1,
+                stamp(1),
                 false,
                 &[piece("apples")],
                 &[unit(0)],
@@ -343,8 +371,7 @@ mod tests {
             .put(
                 &mut conn,
                 Path::new("/d/b.md"),
-                1,
-                1,
+                stamp(1),
                 false,
                 &[piece("bananas")],
                 &[unit(1)],
@@ -354,8 +381,7 @@ mod tests {
             .put(
                 &mut conn,
                 Path::new("/d/c.rs"),
-                1,
-                1,
+                stamp(1),
                 true,
                 &[piece("fn x")],
                 &[unit(0)],
@@ -365,8 +391,7 @@ mod tests {
             .put(
                 &mut conn,
                 Path::new("/dx/keep.md"),
-                1,
-                1,
+                stamp(1),
                 false,
                 &[piece("keep")],
                 &[unit(3)],
@@ -391,8 +416,7 @@ mod tests {
             .put(
                 &mut conn,
                 Path::new("/d/a.md"),
-                2,
-                1,
+                stamp(2),
                 false,
                 &[piece("pears")],
                 &[unit(2)],

@@ -14,9 +14,14 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   anything that looks like a key or credential are skipped.
 - **Pieces**: text, markdown and code are cut into ~1500-char chunks (`L<line>`), PDFs per page
   (`p<n>`, via `pdftotext`), slides per slide, plus docx/xlsx/odt/odp/ods text.
-- **Modalities**: EmbeddingGemma 2 puts text, images, audio and video in one space. A file type
-  is indexed once `embed::supports` says lily can embed it; until then its files stay
-  unrecorded and the next scan picks them up. Today lily embeds text.
+- **Modalities**: EmbeddingGemma 2 puts text, images, audio and video in one space. Media is
+  already extracted, waiting on lily: images as-is, PDF pages rendered as images (`pdftoppm`),
+  video as a frame every 10 s plus audio, audio as 30 s windows every 25 s at 16 kHz mono
+  (`ffmpeg`). A file type is indexed once `embed::supports` says lily can embed it; until then
+  its files stay unrecorded, and each file stores the modality mask it was indexed with, so
+  PDFs and videos are re-indexed when a new modality lands. Today lily embeds text.
+- **Previews** show the image, the rendered PDF page, or the video frame at the hit, cached
+  under `~/.cache/where-gemma/thumbs`.
 - **Search**: the query (`task: search result | query: …`) is scored against a 256-d Matryoshka
   copy of every vector in RAM, the shortlist is reranked at the full 768-d from SQLite, and chunks
   containing every query word (FTS5) get a small boost. Best chunk per file wins.
@@ -56,11 +61,14 @@ and xkbcommon headers, and lily needs `glslc`. On Aurora, build in a toolbox:
 toolbox run -c gpui-kit-build bash -lc 'GLSLC=/run/host/usr/bin/glslc cargo build --release'
 ```
 
-Runtime tools: `pdftotext` (poppler-utils), `unzip`, `xdg-open`, `dbus-send`.
+Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `unzip`,
+`xdg-open`, `dbus-send`.
 
 ## Not yet
 
 Tray icon with pause/resume, the full window (grid, filters), the XDG GlobalShortcuts portal,
-opening PDFs/code at the matched page/line, and the image/audio/video paths, which wait on
-lily's multimodal API (proposed: `EmbeddingGemma2Model::supports(Modality)` and
-`embed(&[(&[Part], Prompt)], dims)`).
+opening PDFs/code at the matched page/line, and turning media on, which waits on lily's
+multimodal API. `embed::Embedder::embed_parts` is the one place to wire it: proposed
+`EmbeddingGemma2Model::supports(Modality)` and `embed(&[&[Part]], dims)` with
+`Part::{Text(&str), Image(&Path), Audio(&[f32] /* 16 kHz mono */)}`. Video needs no part of its
+own: it arrives as frames and audio windows.
