@@ -46,7 +46,7 @@ model 30 s after indexing. Not yet run against the model.
 Prewarm on open, keyword/name matches before semantic ones, stable results and preview while
 typing, animated panel growth and progress line.
 
-## W9 Open at the match (after W8)
+## W9 Open at the match — merged
 PDF page, code line, audio/video timestamp.
 
 ## W5 Quality (any time)

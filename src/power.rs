@@ -165,7 +165,17 @@ mod tests {
         assert_eq!(next(Full, bat(77.0), false), Light);
         assert_eq!(next(Light, bat(79.0), false), Light);
         assert_eq!(next(Light, bat(80.0), false), Full);
-        assert_eq!(next(Full, Power { saver: true, ..bat(90.0) }, false), Light);
+        assert_eq!(
+            next(
+                Full,
+                Power {
+                    saver: true,
+                    ..bat(90.0)
+                },
+                false
+            ),
+            Light
+        );
 
         // Below 20% pauses; leaving needs 25% or AC.
         assert_eq!(next(Light, bat(19.0), false), LowPaused);

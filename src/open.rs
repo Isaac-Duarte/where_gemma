@@ -41,10 +41,35 @@ pub fn open(path: &Path, loc: &str) -> Result<()> {
     let path = std::path::absolute(path)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     anyhow::ensure!(path.exists(), "{name} is gone");
-    let argv = spot(&path, loc)
-        .and_then(|spot| at_match(&path, spot))
-        .unwrap_or_else(|| vec!["xdg-open".into(), path.clone().into()]);
-    launch(&argv)
+    match spot(&path, loc).and_then(|spot| at_match(&path, spot)) {
+        Some(argv) => launch(&argv),
+        None => match fallback(&path, extract::is_code(&path), default_app("text/plain")) {
+            Some(argv) => launch(&argv),
+            None => reveal(&path),
+        },
+    }
+}
+
+/// How to open a hit we can't jump into. Code never goes to its type's handler, which may
+/// run it (`.sh` can default to `kitty +open`): it goes to the text editor, or is only revealed.
+fn fallback(path: &Path, code: bool, editor: Option<String>) -> Option<Vec<OsString>> {
+    if !code {
+        return Some(vec!["xdg-open".into(), path.into()]);
+    }
+    let editor = editor.filter(|id| !id.starts_with("kitty"))?;
+    let id = editor.strip_suffix(".desktop")?;
+    Some(vec!["gtk-launch".into(), id.into(), path.into()])
+}
+
+/// The default app's desktop id. `gio mime`, not `xdg-mime query default`: it follows parent
+/// types (text/rust has no default of its own, so text/plain's applies), as KDE does.
+fn default_app(mime: &str) -> Option<String> {
+    let said = stdout(Command::new("gio").args(["mime", mime]).env("LC_ALL", "C"))?;
+    said.lines()
+        .next()
+        .and_then(|l| l.rsplit_once(": "))
+        .map(|(_, id)| id.trim().to_string())
+        .filter(|id| id.ends_with(".desktop"))
 }
 
 /// The command for the default app to open `path` at `spot`; `None` leaves it to `xdg-open`.
@@ -54,21 +79,9 @@ fn at_match(path: &Path, spot: Spot) -> Option<Vec<OsString>> {
             .args(["query", "filetype"])
             .arg(path),
     )?;
-    // `gio mime`, not `xdg-mime query default`: it follows parent types (text/rust has no
-    // default of its own, so text/plain's applies), as KDE does.
-    let said = stdout(
-        Command::new("gio")
-            .args(["mime", mime.trim()])
-            .env("LC_ALL", "C"),
-    )?;
-    let default = said
-        .lines()
-        .next()
-        .and_then(|l| l.rsplit_once(": "))
-        .map(|(_, id)| id.trim())
-        .filter(|id| id.ends_with(".desktop"));
+    let default = default_app(mime.trim());
     if let Some(id) = default {
-        return command(id, &exec_line(id)?, spot, path);
+        return command(&id, &exec_line(&id)?, spot, path);
     }
     // No default at all: the first app we know that's installed.
     let (vars, known): (&[&str], &[&str]) = match spot {
@@ -283,7 +296,7 @@ pub fn reveal(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Spot, command, split_exec, spot};
+    use super::{Spot, command, fallback, split_exec, spot};
     use std::path::Path;
 
     fn argv(id: &str, exec: &str, spot: Spot, path: &str) -> Option<Vec<String>> {
@@ -452,5 +465,15 @@ mod tests {
             split_exec(r#""/opt/My App/run"  --name="a \"b\"" %U"#),
             ["/opt/My App/run", r#"--name=a "b""#, "%U"]
         );
+    }
+
+    #[test]
+    fn code_is_never_handed_to_its_type_handler() {
+        let sh = std::path::Path::new("/d/install.sh");
+        let argv = fallback(sh, true, Some("dev.zed.Zed.desktop".into())).unwrap();
+        assert_eq!(argv, ["gtk-launch", "dev.zed.Zed", "/d/install.sh"]);
+        assert_eq!(fallback(sh, true, Some("kitty-open.desktop".into())), None);
+        assert_eq!(fallback(sh, true, None), None);
+        assert_eq!(fallback(sh, false, None).unwrap()[0], "xdg-open");
     }
 }

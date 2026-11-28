@@ -138,3 +138,6 @@ Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `un
 ## Not yet
 
 The settings window (W4), the full window (grid, filters).
+
+Code files are never run by `Enter`: they open in an editor (your text editor when the type's
+default app can't jump to a line), or are only shown in the file manager.

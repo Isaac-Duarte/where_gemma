@@ -13,13 +13,7 @@ pub fn run(dir: &Path) -> Result<()> {
     let queries = std::fs::read_to_string(dir.join("queries.tsv")).context("DIR/queries.tsv")?;
     let scratch = std::env::temp_dir().join(format!("where-gemma-eval-{}", std::process::id()));
     let core = Core::open(&scratch.join("index.db"))?;
-    indexer::run(
-        &core.store,
-        &core.embedder,
-        &[corpus],
-        &core.control,
-        false,
-    )?;
+    indexer::run(&core.store, &core.embedder, &[corpus], &core.control, false)?;
 
     let (mut n, mut top1, mut top5, mut rr, mut margin) = (0usize, 0usize, 0usize, 0f32, 0f32);
     for line in queries.lines().filter(|l| !l.trim().is_empty()) {
