@@ -491,9 +491,9 @@ impl Launcher {
             return;
         };
         let res = if reveal {
-            crate::reveal(&hit.path)
+            crate::open::reveal(&hit.path)
         } else {
-            crate::open(&hit.path)
+            crate::open::open(&hit.path, &hit.loc)
         };
         match res {
             Ok(()) => close(window, cx),

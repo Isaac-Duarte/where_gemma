@@ -65,6 +65,11 @@ pub fn is_code(path: &Path) -> bool {
             .is_some_and(|n| CODE_NAMES.contains(&n))
 }
 
+/// Indexed as is, so an `L<n>` loc is a line of the file itself.
+pub fn is_plain_text(path: &Path) -> bool {
+    is_code(path) || TEXT.contains(&ext(path).as_str())
+}
+
 pub fn modality(path: &Path) -> Option<Modality> {
     let e = ext(path);
     let e = e.as_str();
@@ -92,9 +97,9 @@ fn legacy_tool(e: &str) -> Option<&'static str> {
     }
 }
 
-fn on_path(tool: &str) -> bool {
+pub fn on_path(tool: impl AsRef<Path>) -> bool {
     std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(&tool).is_file()))
 }
 
 /// Directories never walked: hidden, build output, dependency caches.
@@ -264,9 +269,12 @@ fn mmss(secs: usize) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
-fn parse_mmss(loc: &str) -> Option<usize> {
+pub fn parse_mmss(loc: &str) -> Option<usize> {
     let (m, s) = loc.split_once(':')?;
-    Some(m.parse::<usize>().ok()? * 60 + s.parse::<usize>().ok()?)
+    m.parse::<usize>()
+        .ok()?
+        .checked_mul(60)?
+        .checked_add(s.parse().ok()?)
 }
 
 /// Per-file cache for page renders and video frames, keyed by path and mtime.

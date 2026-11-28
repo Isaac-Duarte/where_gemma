@@ -106,7 +106,7 @@ impl ksni::Tray for Tray {
                 icon_name: "configure".into(),
                 // shortcut: opens config.toml in the default editor; the settings window replaces it (W4).
                 activate: Box::new(|_| {
-                    if let Err(e) = crate::open(&crate::config::path()) {
+                    if let Err(e) = crate::open::open(&crate::config::path(), "") {
                         eprintln!("where-gemma: {e:#}");
                     }
                 }),

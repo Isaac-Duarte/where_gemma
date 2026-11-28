@@ -1,0 +1,456 @@
+//! Opening a hit at its match (the default app's jump flag when we know it, else `xdg-open`)
+//! and revealing it in the file manager.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context as _, Result};
+
+use crate::embed::Modality;
+use crate::extract;
+
+/// Where a hit is in its file, as numbers parsed from the untrusted `loc`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Spot {
+    Page(u32),
+    Secs(usize),
+    Line(usize),
+}
+
+fn spot(path: &Path, loc: &str) -> Option<Spot> {
+    if extract::is_plain_text(path) {
+        loc.strip_prefix('L')?.parse().ok().map(Spot::Line)
+    } else if matches!(
+        extract::modality(path),
+        Some(Modality::Audio | Modality::Video)
+    ) {
+        extract::parse_mmss(loc).map(Spot::Secs)
+    } else if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        loc.strip_prefix('p')?.parse().ok().map(Spot::Page)
+    } else {
+        None
+    }
+}
+
+pub fn open(path: &Path, loc: &str) -> Result<()> {
+    // Absolute, so a path is never mistaken for a flag.
+    let path = std::path::absolute(path)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    anyhow::ensure!(path.exists(), "{name} is gone");
+    let argv = spot(&path, loc)
+        .and_then(|spot| at_match(&path, spot))
+        .unwrap_or_else(|| vec!["xdg-open".into(), path.clone().into()]);
+    launch(&argv)
+}
+
+/// The command for the default app to open `path` at `spot`; `None` leaves it to `xdg-open`.
+fn at_match(path: &Path, spot: Spot) -> Option<Vec<OsString>> {
+    let mime = stdout(
+        Command::new("xdg-mime")
+            .args(["query", "filetype"])
+            .arg(path),
+    )?;
+    // `gio mime`, not `xdg-mime query default`: it follows parent types (text/rust has no
+    // default of its own, so text/plain's applies), as KDE does.
+    let said = stdout(
+        Command::new("gio")
+            .args(["mime", mime.trim()])
+            .env("LC_ALL", "C"),
+    )?;
+    let default = said
+        .lines()
+        .next()
+        .and_then(|l| l.rsplit_once(": "))
+        .map(|(_, id)| id.trim())
+        .filter(|id| id.ends_with(".desktop"));
+    if let Some(id) = default {
+        return command(id, &exec_line(id)?, spot, path);
+    }
+    // No default at all: the first app we know that's installed.
+    let (vars, known): (&[&str], &[&str]) = match spot {
+        Spot::Page(_) => (&[], &["okular"]),
+        Spot::Secs(_) => (&[], &["mpv", "vlc"]),
+        Spot::Line(_) => (&["VISUAL", "EDITOR"], &["zed", "code", "kate", "kwrite"]),
+    };
+    vars.iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .chain(known.iter().map(|k| k.to_string()))
+        // Terminal editors aren't in `command`'s table, so only GUI ones get through.
+        .filter_map(|app| command("", &format!("{app} %f"), spot, path))
+        .find(|argv| extract::on_path(&argv[0]))
+}
+
+/// The argv that opens `path` at `spot` with the app of this desktop id and `Exec=` line, or
+/// `None` if we don't know how to tell that app.
+fn command(id: &str, exec: &str, spot: Spot, path: &Path) -> Option<Vec<OsString>> {
+    let args = split_exec(exec);
+    let basename = |s: &str| s.rsplit('/').next().unwrap_or(s).to_ascii_lowercase();
+    let flatpak = basename(args.first()?) == "flatpak";
+    let program = if flatpak {
+        args.iter().find_map(|a| a.strip_prefix("--command="))?
+    } else {
+        &args[0]
+    };
+    // The program, or for wrapper scripts the desktop id's last part (`org.kde.okular`).
+    let id = id.strip_suffix(".desktop").unwrap_or(id);
+    let names = [basename(program), basename(id.rsplit('.').next()?)];
+
+    let file = || path.as_os_str().to_owned();
+    let at_line = |n: usize| {
+        let mut s = file();
+        s.push(format!(":{n}"));
+        s
+    };
+    let (flags, target) = names.iter().find_map(|name| {
+        let (flags, target): (Vec<String>, OsString) = match (name.as_str(), spot) {
+            ("okular", Spot::Page(n)) => (vec!["-p".into(), n.to_string()], file()),
+            // A fragment can't go through Flatpak's file forwarding.
+            (
+                "firefox"
+                | "brave"
+                | "brave-browser"
+                | "brave-origin"
+                | "brave-origin-stable"
+                | "chromium"
+                | "chromium-browser"
+                | "chrome"
+                | "google-chrome"
+                | "google-chrome-stable",
+                Spot::Page(n),
+            ) if !flatpak => (vec![], format!("{}#page={n}", file_uri(path)).into()),
+            ("mpv", Spot::Secs(s)) => (vec![format!("--start={s}")], file()),
+            ("vlc", Spot::Secs(s)) => (vec![format!("--start-time={s}")], file()),
+            ("zed" | "zeditor" | "zed-editor", Spot::Line(n)) => (vec![], at_line(n)),
+            ("code" | "code-oss" | "codium" | "vscodium", Spot::Line(n)) => {
+                (vec!["-g".into()], at_line(n))
+            }
+            ("kate" | "kwrite", Spot::Line(n)) => (vec!["-l".into(), n.to_string()], file()),
+            _ => return None,
+        };
+        Some((flags, target))
+    })?;
+
+    let field = args
+        .iter()
+        .position(|a| matches!(a.as_str(), "%f" | "%F" | "%u" | "%U"))?;
+    // Flags go before the file, and before `--` or Flatpak's `@@` markers around it.
+    let at = args[..field]
+        .iter()
+        .position(|a| matches!(a.as_str(), "--" | "@@" | "@@u"))
+        .unwrap_or(field);
+    let mut out: Vec<OsString> = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i == at {
+            out.extend(flags.iter().map(OsString::from));
+        }
+        match arg.as_str() {
+            _ if i == field => out.push(target.clone()),
+            // `@@u` forwards only URIs and we pass a path; `path:12` can't be forwarded at
+            // all, so it relies on the editor's filesystem access.
+            "@@" | "@@u" if flatpak => {
+                if target == path.as_os_str() {
+                    out.push("@@".into());
+                }
+            }
+            "%%" => out.push("%".into()),
+            a if a.len() == 2 && a.starts_with('%') => {}
+            a => out.push(a.into()),
+        }
+    }
+    Some(out)
+}
+
+/// Splits a desktop entry `Exec=` value, honouring its double quotes and backslashes.
+fn split_exec(exec: &str) -> Vec<String> {
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    let (mut quoted, mut started) = (false, false);
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() && !quoted {
+            if std::mem::take(&mut started) {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        started = true;
+        match c {
+            '"' => quoted = !quoted,
+            '\\' => cur.extend(chars.next()),
+            c => cur.push(c),
+        }
+    }
+    if started {
+        out.push(cur);
+    }
+    out
+}
+
+fn exec_line(id: &str) -> Option<String> {
+    let home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
+        });
+    let dirs = std::env::var_os("XDG_DATA_DIRS").unwrap_or("/usr/local/share:/usr/share".into());
+    let entry = std::iter::once(home)
+        .chain(std::env::split_paths(&dirs))
+        .find_map(|d| std::fs::read_to_string(d.join("applications").join(id)).ok())?;
+    entry
+        .lines()
+        .skip_while(|l| l.trim() != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .find_map(|l| l.strip_prefix("Exec="))
+        .map(str::to_string)
+}
+
+fn stdout(cmd: &mut Command) -> Option<String> {
+    let out = cmd.output().ok().filter(|o| o.status.success())?;
+    String::from_utf8(out.stdout).ok()
+}
+
+/// Runs a short-lived helper, turning a non-zero exit into its first line of stderr.
+fn run(cmd: &mut Command) -> Result<()> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let out = cmd.output().with_context(|| name.clone())?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    anyhow::ensure!(
+        out.status.success(),
+        "{name}: {}",
+        err.lines().next().unwrap_or("failed")
+    );
+    Ok(())
+}
+
+/// Starts `argv` as its own systemd user unit: a child of ours would share the service's
+/// cgroup and die when it stops. Fails if the program can't be executed.
+fn launch(argv: &[impl AsRef<OsStr>]) -> Result<()> {
+    // No `--quiet`: it also silences why a start failed.
+    run(Command::new("systemd-run")
+        .args([
+            "--user",
+            "--collect",
+            // Wait for the exec, so a missing program is reported.
+            "--service-type=exec",
+            // `$` in a file name stays a `$`.
+            "--expand-environment=no",
+            // Launchers like `zed` exit at once; keep what they started.
+            "--property=ExitType=cgroup",
+            "--",
+        ])
+        .args(argv))
+    .with_context(|| {
+        let program = argv.first().map(|a| Path::new(a.as_ref()));
+        let name = program.and_then(Path::file_name).unwrap_or_default();
+        format!("couldn't start {}", name.to_string_lossy())
+    })
+}
+
+fn file_uri(path: &Path) -> String {
+    let encoded: String = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|&b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("file://{encoded}")
+}
+
+/// Shows the file selected in Dolphin (or any FileManager1 implementation).
+pub fn reveal(path: &Path) -> Result<()> {
+    // D-Bus activation starts the file manager outside our cgroup.
+    run(Command::new("dbus-send").args([
+        "--session",
+        "--print-reply",
+        "--reply-timeout=5000",
+        "--dest=org.freedesktop.FileManager1",
+        "--type=method_call",
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1.ShowItems",
+        &format!("array:string:{}", file_uri(path)),
+        "string:",
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Spot, command, split_exec, spot};
+    use std::path::Path;
+
+    fn argv(id: &str, exec: &str, spot: Spot, path: &str) -> Option<Vec<String>> {
+        let argv = command(id, exec, spot, Path::new(path))?;
+        Some(argv.into_iter().map(|a| a.into_string().unwrap()).collect())
+    }
+
+    #[test]
+    fn spots_are_numbers_for_the_right_file_types() {
+        let at = |p: &str, loc: &str| spot(Path::new(p), loc);
+        assert_eq!(at("/a.PDF", "p3"), Some(Spot::Page(3)));
+        assert_eq!(at("/a.mp4", "01:30"), Some(Spot::Secs(90)));
+        assert_eq!(at("/a.mp3", "75:00"), Some(Spot::Secs(4500)));
+        assert_eq!(at("/a.rs", "L12"), Some(Spot::Line(12)));
+        assert_eq!(at("/a.md", "L12"), Some(Spot::Line(12)));
+        // Lines of extracted text aren't lines of the file, and a sheet may be named "p3".
+        assert_eq!(at("/a.html", "L12"), None);
+        assert_eq!(at("/a.xlsx", "p3"), None);
+        assert_eq!(at("/a.pdf", "p3; rm -rf ~"), None);
+        assert_eq!(at("/a.rs", "L-c"), None);
+        assert_eq!(at("/a.mp4", "info"), None);
+        assert_eq!(at("/a.mp4", "999999999999999999:00"), None);
+    }
+
+    #[test]
+    fn jump_flags_follow_the_default_apps_exec_line() {
+        let page = Spot::Page(3);
+        assert_eq!(
+            argv(
+                "org.kde.okular.desktop",
+                "okular %U",
+                page,
+                "/d/my \"a\" $x.pdf"
+            )
+            .unwrap(),
+            ["okular", "-p", "3", "/d/my \"a\" $x.pdf"]
+        );
+        assert_eq!(
+            argv(
+                "org.kde.okular.desktop",
+                "/usr/bin/flatpak run --branch=stable --command=okular --file-forwarding org.kde.okular @@u %U @@",
+                page,
+                "/d/a b.pdf"
+            )
+            .unwrap(),
+            [
+                "/usr/bin/flatpak",
+                "run",
+                "--branch=stable",
+                "--command=okular",
+                "--file-forwarding",
+                "org.kde.okular",
+                "-p",
+                "3",
+                "@@",
+                "/d/a b.pdf",
+                "@@"
+            ]
+        );
+        // A wrapper script is known by its desktop id.
+        assert_eq!(
+            argv(
+                "brave-origin.desktop",
+                "/x/wrap.sh --flag %U",
+                page,
+                "/d/a #1.pdf"
+            )
+            .unwrap(),
+            ["/x/wrap.sh", "--flag", "file:///d/a%20%231.pdf#page=3"]
+        );
+        assert_eq!(
+            argv(
+                "mpv.desktop",
+                "mpv --player-operation-mode=pseudo-gui -- %U",
+                Spot::Secs(90),
+                "/v.mkv"
+            )
+            .unwrap(),
+            [
+                "mpv",
+                "--player-operation-mode=pseudo-gui",
+                "--start=90",
+                "--",
+                "/v.mkv"
+            ]
+        );
+        assert_eq!(
+            argv(
+                "vlc.desktop",
+                "/usr/bin/vlc --started-from-file %U",
+                Spot::Secs(90),
+                "/v.mkv"
+            )
+            .unwrap(),
+            [
+                "/usr/bin/vlc",
+                "--started-from-file",
+                "--start-time=90",
+                "/v.mkv"
+            ]
+        );
+        let line = Spot::Line(12);
+        assert_eq!(
+            argv("dev.zed.Zed.desktop", "/h/zed %U", line, "/c/a.rs").unwrap(),
+            ["/h/zed", "/c/a.rs:12"]
+        );
+        assert_eq!(
+            argv("org.kde.kwrite.desktop", "kwrite %U", line, "/c/a.rs").unwrap(),
+            ["kwrite", "-l", "12", "/c/a.rs"]
+        );
+        assert_eq!(
+            argv(
+                "com.visualstudio.code.desktop",
+                "flatpak run --command=code --file-forwarding com.visualstudio.code @@u %F @@",
+                line,
+                "/c/a.rs"
+            )
+            .unwrap(),
+            [
+                "flatpak",
+                "run",
+                "--command=code",
+                "--file-forwarding",
+                "com.visualstudio.code",
+                "-g",
+                "/c/a.rs:12"
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_apps_are_left_to_xdg_open() {
+        let line = Spot::Line(12);
+        assert_eq!(
+            argv("md.obsidian.Obsidian.desktop", "obsidian %U", line, "/a.md"),
+            None
+        );
+        assert_eq!(argv("", "nano %f", line, "/a.rs"), None);
+        assert_eq!(
+            argv(
+                "org.kde.dragonplayer.desktop",
+                "dragon %u",
+                Spot::Secs(9),
+                "/a.mp4"
+            ),
+            None
+        );
+        // Right app, wrong kind of spot.
+        assert_eq!(argv("mpv.desktop", "mpv %U", line, "/a.rs"), None);
+        // No place for the file.
+        assert_eq!(argv("kwrite.desktop", "kwrite", line, "/a.rs"), None);
+        assert_eq!(
+            argv(
+                "org.mozilla.firefox.desktop",
+                "flatpak run --command=firefox org.mozilla.firefox @@u %u @@",
+                Spot::Page(2),
+                "/a.pdf"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn exec_lines_split_like_the_spec() {
+        assert_eq!(
+            split_exec(r#""/opt/My App/run"  --name="a \"b\"" %U"#),
+            ["/opt/My App/run", r#"--name=a "b""#, "%U"]
+        );
+    }
+}

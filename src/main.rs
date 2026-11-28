@@ -14,6 +14,7 @@ mod eval;
 mod extract;
 mod indexer;
 mod launcher;
+mod open;
 mod power;
 mod shortcut;
 mod store;
@@ -22,7 +23,6 @@ mod tray;
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -186,42 +186,6 @@ fn socket_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("where-gemma.sock")
-}
-
-pub fn open(path: &Path) -> Result<()> {
-    // shortcut: xdg-open ignores the page/line; pass `loc` to okular/editors when we add per-app openers.
-    Command::new("xdg-open")
-        .arg(path)
-        .spawn()
-        .context("xdg-open")?;
-    Ok(())
-}
-
-/// Shows the file selected in Dolphin (or any FileManager1 implementation).
-pub fn reveal(path: &Path) -> Result<()> {
-    let uri: String = path
-        .to_string_lossy()
-        .bytes()
-        .map(|b| match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect();
-    Command::new("dbus-send")
-        .args([
-            "--session",
-            "--dest=org.freedesktop.FileManager1",
-            "--type=method_call",
-            "/org/freedesktop/FileManager1",
-            "org.freedesktop.FileManager1.ShowItems",
-            &format!("array:string:file://{uri}"),
-            "string:",
-        ])
-        .spawn()
-        .context("dbus-send")?;
-    Ok(())
 }
 
 fn main() -> Result<()> {
