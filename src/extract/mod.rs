@@ -1,0 +1,360 @@
+//! Which files to index and how to cut them into embeddable pieces.
+//! Dispatch and shared helpers live here; each format family has its own module.
+
+use std::hash::{Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use crate::embed::{self, Modality, Part};
+
+mod mail;
+mod markup;
+mod media;
+mod office;
+mod pdf;
+
+/// A searchable slice of a file. `loc` says where it is: `L12`, `p3`, `slide 4`, `01:30`.
+/// `text` feeds keyword search and the preview; `media`, when set, is what gets embedded.
+pub struct Piece {
+    pub loc: String,
+    pub text: String,
+    pub media: Option<Part>,
+}
+
+const CHUNK_CHARS: usize = 1500; // ~400 tokens, far under lily's 4096-token pack
+const MAX_PIECES: usize = 2000;
+const MAX_TEXT_BYTES: u64 = 8 << 20;
+
+const CODE: &[&str] = &[
+    "rs", "py", "js", "mjs", "ts", "tsx", "jsx", "go", "c", "h", "cc", "cpp", "hpp", "java", "kt",
+    "kts", "swift", "rb", "php", "cs", "lua", "zig", "sh", "bash", "zsh", "fish", "sql", "vue",
+    "svelte", "scala", "hs", "ml", "ex", "exs", "dart", "glsl", "wgsl", "cmake", "nix", "m", "mm",
+    "r", "jl", "pl", "ps1", "tf", "proto", "gradle",
+];
+const CODE_NAMES: &[&str] = &["Makefile", "Dockerfile"];
+/// Read as is.
+const TEXT: &[&str] = &[
+    "txt", "md", "markdown", "rst", "org", "adoc", "tex", "bib", "sty", "cls", "csv", "tsv", "log",
+    "json", "yaml", "yml", "toml", "ini", "xml", "gpx", "kml", "srt", "vtt", "ass", "ssa", "vcf",
+    "ics", "desktop", "url",
+];
+/// Text through a format-specific extractor.
+const DOCS: &[&str] = &[
+    "pdf", "docx", "pptx", "odt", "odp", "xlsx", "xlsm", "xlsb", "xls", "ods", "epub", "zip",
+    "html", "htm", "xhtml", "svg", "fb2", "rtf", "ipynb", "eml", "mbox",
+];
+const SHEETS: &[&str] = &["xlsx", "xlsm", "xlsb", "xls", "ods"];
+const IMAGE: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "heic", "avif", "bmp", "tiff",
+];
+const AUDIO: &[&str] = &["mp3", "m4a", "wav", "flac", "ogg", "opus", "aac"];
+const VIDEO: &[&str] = &["mp4", "mkv", "webm", "mov", "avi"];
+
+fn ext(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+pub fn is_code(path: &Path) -> bool {
+    CODE.contains(&ext(path).as_str())
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| CODE_NAMES.contains(&n))
+}
+
+pub fn modality(path: &Path) -> Option<Modality> {
+    let e = ext(path);
+    let e = e.as_str();
+    if is_code(path) || TEXT.contains(&e) || DOCS.contains(&e) || legacy_tool(e).is_some() {
+        Some(Modality::Text)
+    } else if IMAGE.contains(&e) {
+        Some(Modality::Image)
+    } else if AUDIO.contains(&e) {
+        Some(Modality::Audio)
+    } else if VIDEO.contains(&e) {
+        Some(Modality::Video)
+    } else {
+        None
+    }
+}
+
+/// The CLI that reads a legacy Office binary, if it's installed; without it the format is skipped.
+fn legacy_tool(e: &str) -> Option<&'static str> {
+    static HAVE: LazyLock<(bool, bool)> =
+        LazyLock::new(|| (on_path("antiword"), on_path("catppt")));
+    match e {
+        "doc" if HAVE.0 => Some("antiword"),
+        "ppt" if HAVE.1 => Some("catppt"),
+        _ => None,
+    }
+}
+
+fn on_path(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
+}
+
+/// Directories never walked: hidden, build output, dependency caches.
+pub fn skip_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "target" | "__pycache__" | "venv" | "build" | "dist" | "vendor"
+        )
+}
+
+/// Files never read: hidden files and anything that looks like a secret.
+pub fn skip_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let e = ext(path);
+    name.starts_with('.')
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || matches!(
+            e.as_str(),
+            "pem" | "key" | "p12" | "pfx" | "kdbx" | "gpg" | "asc"
+        )
+        || name.contains("secret")
+        || name.contains("credentials")
+}
+
+/// Whether this file can be indexed now. Every known format has a text path (media
+/// through its metadata), so lily's text support is enough; `wanted_mask` re-indexes
+/// media once lily embeds images or audio.
+pub fn indexable(path: &Path) -> bool {
+    !skip_file(path) && modality(path).is_some()
+}
+
+/// Whether indexing this file means media work (page renders, frames, audio decode),
+/// which the battery policy defers to AC power: any wanted modality beyond text.
+pub fn heavy(path: &Path) -> bool {
+    wanted_mask(path) & !embed::supported_mask(&[Modality::Text]) != 0
+}
+
+/// The supported modalities this file would be indexed with; a change means re-index.
+pub fn wanted_mask(path: &Path) -> i64 {
+    use Modality::{Audio, Image, Text};
+    let e = ext(path);
+    let e = e.as_str();
+    embed::supported_mask(match e {
+        "pdf" => &[Text, Image],
+        _ if IMAGE.contains(&e) => &[Text, Image],
+        _ if AUDIO.contains(&e) => &[Text, Audio],
+        _ if VIDEO.contains(&e) => &[Text, Image, Audio],
+        _ => &[],
+    })
+}
+
+pub fn pieces(path: &Path) -> anyhow::Result<Vec<Piece>> {
+    let e = ext(path);
+    let e = e.as_str();
+    let mut out = match e {
+        "pdf" => pdf::pieces(path)?,
+        _ if IMAGE.contains(&e) => media::image(path),
+        _ if AUDIO.contains(&e) => media::audio_file(path)?,
+        _ if VIDEO.contains(&e) => media::video(path)?,
+        _ if SHEETS.contains(&e) => office::sheets(path)?,
+        "docx" => office::docx(path)?,
+        "pptx" => office::pptx(path)?,
+        "odt" => office::odf(path, false)?,
+        "odp" => office::odf(path, true)?,
+        "epub" => office::epub(path)?,
+        "zip" => office::zip_names(path)?,
+        "html" | "htm" | "xhtml" | "svg" | "fb2" => {
+            chunk(&markup::html_text(&read_text(path)?), "L")
+        }
+        "rtf" => markup::rtf(path)?,
+        "ipynb" => markup::ipynb(path)?,
+        "eml" => mail::eml(path)?,
+        "mbox" => mail::mbox(path)?,
+        _ => match legacy_tool(e) {
+            Some(tool) => office::legacy(tool, path)?,
+            None => chunk(&read_text(path)?, "L"),
+        },
+    };
+    out.truncate(MAX_PIECES);
+    Ok(out)
+}
+
+/// The whole file, refusing anything over `max` bytes.
+fn read_capped(path: &Path, max: u64) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(std::fs::metadata(path)?.len() <= max, "too large");
+    Ok(std::fs::read(path)?)
+}
+
+/// A text file as UTF-8 (lossy), refusing binaries and anything over `MAX_TEXT_BYTES`.
+fn read_text(path: &Path) -> anyhow::Result<String> {
+    let bytes = read_capped(path, MAX_TEXT_BYTES)?;
+    anyhow::ensure!(!bytes[..bytes.len().min(8192)].contains(&0), "binary");
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Splits on line boundaries into pieces of at most `CHUNK_CHARS` chars.
+/// With `loc_prefix` "L", `loc` is the first line number of the piece; any other
+/// prefix (a page, slide, sheet or chapter) is every piece's `loc`.
+pub fn chunk(text: &str, loc_prefix: &str) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut start = 1;
+    for (i, line) in text.lines().enumerate() {
+        for part in split_long(line) {
+            if !cur.is_empty() && cur.len() + part.len() + 1 > CHUNK_CHARS {
+                push(&mut out, &mut cur, loc_prefix, start);
+                start = i + 1;
+            }
+            cur.push_str(part);
+            cur.push('\n');
+        }
+    }
+    push(&mut out, &mut cur, loc_prefix, start);
+    out
+}
+
+fn push(out: &mut Vec<Piece>, cur: &mut String, prefix: &str, line: usize) {
+    if !cur.trim().is_empty() {
+        let loc = if prefix == "L" {
+            format!("L{line}")
+        } else {
+            prefix.to_string()
+        };
+        out.push(Piece {
+            loc,
+            text: std::mem::take(cur),
+            media: None,
+        });
+    }
+    cur.clear();
+}
+
+fn split_long(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = line;
+    while rest.len() > CHUNK_CHARS {
+        let mut cut = CHUNK_CHARS;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        parts.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    parts.push(rest);
+    parts
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn media_piece(path: &Path, loc: String, part: Part) -> Piece {
+    Piece {
+        loc,
+        text: file_name(path),
+        media: Some(part),
+    }
+}
+
+fn mmss(secs: usize) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+fn parse_mmss(loc: &str) -> Option<usize> {
+    let (m, s) = loc.split_once(':')?;
+    Some(m.parse::<usize>().ok()? * 60 + s.parse::<usize>().ok()?)
+}
+
+/// Per-file cache for page renders and video frames, keyed by path and mtime.
+pub fn thumbs_dir(path: &Path) -> PathBuf {
+    let mut h = std::hash::DefaultHasher::new();
+    path.hash(&mut h);
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .hash(&mut h);
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+        });
+    cache.join(format!("where-gemma/thumbs/{:016x}", h.finish()))
+}
+
+/// The image the preview shows for a hit, if it has one: the image itself, a
+/// rendered PDF page, or a video frame. Renders into the cache when missing.
+pub fn preview_image(path: &Path, loc: &str) -> Option<PathBuf> {
+    let e = ext(path);
+    if IMAGE.contains(&e.as_str()) {
+        return Some(path.into());
+    }
+    if e == "pdf" {
+        let page = loc.strip_prefix('p')?.parse().ok()?;
+        return pdf::render_page(path, page).ok();
+    }
+    if VIDEO.contains(&e.as_str()) {
+        return media::render_frame(path, parse_mmss(loc)?).ok();
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_respect_size_and_line_numbers() {
+        let text = (1..=400)
+            .map(|i| format!("line number {i:04}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pieces = chunk(&text, "L");
+        assert!(pieces.len() > 1);
+        assert!(pieces.iter().all(|p| p.text.len() <= CHUNK_CHARS + 1));
+        assert_eq!(pieces[0].loc, "L1");
+        let second_first_line = pieces[1].text.lines().next().unwrap();
+        assert_eq!(
+            format!(
+                "line number {:04}",
+                pieces[1].loc[1..].parse::<usize>().unwrap()
+            ),
+            second_first_line
+        );
+    }
+
+    #[test]
+    fn long_lines_split_on_char_boundaries() {
+        let pieces = chunk(&"é".repeat(2000), "L");
+        assert_eq!(pieces.len(), 3);
+    }
+
+    #[test]
+    fn timestamps_round_trip() {
+        assert_eq!(mmss(754), "12:34");
+        assert_eq!(parse_mmss("12:34"), Some(754));
+        assert_eq!(parse_mmss("p3"), None);
+    }
+
+    #[test]
+    fn secrets_are_skipped() {
+        assert!(skip_file(Path::new("/h/.ssh/id_ed25519")));
+        assert!(skip_file(Path::new("/h/certs/server.pem")));
+        assert!(!skip_file(Path::new("/h/notes/plan.md")));
+    }
+
+    #[test]
+    fn media_is_indexable_by_metadata_but_not_heavy_until_lily_embeds_it() {
+        for f in ["a.jpg", "a.mp3", "a.mkv", "a.pdf", "a.docx", "Makefile"] {
+            assert!(indexable(Path::new(f)), "{f}");
+        }
+        assert!(!indexable(Path::new("a.exe")));
+        // Today lily embeds text only: media gets the text bit, which flips when it gains Image/Audio.
+        let text = embed::supported_mask(&[Modality::Text]);
+        assert_eq!(wanted_mask(Path::new("a.jpg")), text);
+        assert_eq!(wanted_mask(Path::new("a.docx")), 0);
+        assert!(!heavy(Path::new("a.mkv")) && !heavy(Path::new("a.pdf")));
+    }
+}
