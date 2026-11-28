@@ -34,8 +34,9 @@ impl ksni::Tray for Tray {
     fn title(&self) -> String {
         "where-gemma".into()
     }
+    /// Monochrome: Plasma recolors it to the theme; other bars draw it light.
     fn icon_name(&self) -> String {
-        APP_ID.into()
+        format!("{APP_ID}-symbolic")
     }
     /// `PREFIX/share/icons` next to `PREFIX/bin`, so the icon shows for any install prefix.
     fn icon_theme_path(&self) -> String {
@@ -44,14 +45,6 @@ impl ksni::Tray for Tray {
             .and_then(|exe| Some(exe.parent()?.parent()?.join("share/icons")))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
-    }
-    /// Passive tucks the icon into Plasma's hidden area while there is nothing to show.
-    fn status(&self) -> ksni::Status {
-        if self.busy {
-            ksni::Status::Active
-        } else {
-            ksni::Status::Passive
-        }
     }
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {

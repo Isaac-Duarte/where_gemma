@@ -55,8 +55,8 @@ file; without it the shortcut is skipped and logged, and you can bind the `where
 yourself as before.
 
 **Tray:** shows the indexing state (Full / Light on battery / Paused on battery / Paused, and
-progress), with Search, Pause/Resume indexing, Edit settings… and Quit. Plasma tucks it into the
-hidden tray area while there is nothing to report; pin it in the tray settings to keep it visible.
+progress), with Search, Pause/Resume indexing, Edit settings… and Quit. It stays Active: bars like
+Waybar hide Passive items entirely, which would leave no way to pause or quit.
 
 **Settings:** `~/.config/where-gemma/config.toml` (an old `folders` file is migrated once):
 

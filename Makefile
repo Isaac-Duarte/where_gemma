@@ -11,6 +11,7 @@ SUBST   := sed -e 's|@BIN@|$(BIN)|g' -e 's|@APP_ID@|$(APP_ID)|g'
 FILES := $(DESTDIR)$(BIN) \
 	$(SHARE)/applications/$(APP_ID).desktop \
 	$(SHARE)/icons/hicolor/scalable/apps/$(APP_ID).svg \
+	$(SHARE)/icons/hicolor/symbolic/apps/$(APP_ID)-symbolic.svg \
 	$(SHARE)/kio/servicemenus/where-gemma-similar.desktop \
 	$(SHARE)/systemd/user/where-gemma.service
 
@@ -22,6 +23,7 @@ install:
 	install -d $(SHARE)/applications $(SHARE)/kio/servicemenus $(SHARE)/systemd/user
 	$(SUBST) data/app.desktop.in > $(SHARE)/applications/$(APP_ID).desktop
 	install -Dm644 data/where-gemma.svg $(SHARE)/icons/hicolor/scalable/apps/$(APP_ID).svg
+	install -Dm644 data/where-gemma-symbolic.svg $(SHARE)/icons/hicolor/symbolic/apps/$(APP_ID)-symbolic.svg
 	@# KF6 runs only executable service menus from the user's data dir.
 	$(SUBST) data/servicemenu.desktop.in > $(SHARE)/kio/servicemenus/where-gemma-similar.desktop
 	chmod 755 $(SHARE)/kio/servicemenus/where-gemma-similar.desktop
