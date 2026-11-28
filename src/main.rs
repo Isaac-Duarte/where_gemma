@@ -111,12 +111,15 @@ impl Core {
         }
     }
 
-    /// `code:` searches the code index; everything else searches documents.
+    /// Name and keyword matches, without the model.
+    pub fn quick(&self, query: &str) -> Result<Vec<Hit>> {
+        let (code, q) = parse_query(query);
+        let q: String = q.chars().take(2000).collect();
+        self.store.quick(&self.store.conn()?, &q, code, RESULTS)
+    }
+
     pub fn search(&self, query: &str) -> Result<Vec<Hit>> {
-        let (code, q) = match query.strip_prefix("code:") {
-            Some(rest) => (true, rest.trim()),
-            None => (false, query.trim()),
-        };
+        let (code, q) = parse_query(query);
         if q.is_empty() {
             return Ok(Vec::new());
         }
@@ -158,6 +161,14 @@ impl Core {
             Some(path),
             RESULTS,
         )
+    }
+}
+
+/// `code:` searches the code index; everything else searches documents.
+pub fn parse_query(query: &str) -> (bool, &str) {
+    match query.strip_prefix("code:") {
+        Some(rest) => (true, rest.trim()),
+        None => (false, query.trim()),
     }
 }
 

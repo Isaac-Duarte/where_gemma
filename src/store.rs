@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Statement, params};
 
 use crate::embed::DIMS;
 use crate::extract::Piece;
@@ -16,6 +16,12 @@ const SHORT: usize = 256;
 const SHORTLIST: usize = 300;
 /// Added to the cosine of chunks that contain every query word.
 const KEYWORD_BOOST: f32 = 0.08;
+/// Added for files whose name has every query word: typing a name should find the file.
+const NAME_BOOST: f32 = 0.15;
+/// Most name matches a semantic search brings in, and chunks of each it scores.
+const NAMED: usize = 20;
+const NAMED_CHUNKS: usize = 50;
+const CHUNK_SQL: &str = "SELECT f.path, c.loc, c.text, c.vec, f.code, f.mtime FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id = ?1";
 /// Best chunks this close are copies of one document (measured: copies ~0.99,
 /// related-but-different files ~0.81-0.85, unrelated files <0.77).
 const DUPLICATE_COS: f32 = 0.95;
@@ -194,8 +200,30 @@ impl Store {
         Ok(ids)
     }
 
+    /// Matches that need no model, for while the user types: files whose name has words
+    /// starting with the query's, then files whose text does. One hit per file.
+    pub fn quick(&self, conn: &Connection, query: &str, code: bool, k: usize) -> Result<Vec<Hit>> {
+        let mut first =
+            conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
+        let mut ids: Vec<i64> = named(conn, query, code)?
+            .into_iter()
+            .take(k)
+            .filter_map(|(file, _)| first.query_row([file], |r| r.get(0)).ok())
+            .collect();
+        ids.extend(fts(conn, query, true)?);
+        let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
+        let mut seen = HashSet::new();
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| chunk(&mut stmt, id))
+            .filter(|c| c.code == code && seen.insert(c.hit.path.clone()))
+            .map(|c| c.hit)
+            .take(k)
+            .collect())
+    }
+
     /// Best chunk per file, best files first. `query_vec` is a full `DIMS` vector;
-    /// `words` feed the keyword boost; `exclude` drops one file (search by example).
+    /// `words` feed the keyword and name boosts; `exclude` drops one file (search by example).
     pub fn search(
         &self,
         conn: &Connection,
@@ -223,49 +251,42 @@ impl Store {
             }
             scored[..n].iter().map(|s| s.1).collect()
         };
-        let keyword_hits = fts(conn, words)?;
+        let keyword_hits: HashSet<i64> = fts(conn, words, false)?.into_iter().collect();
         ids.extend(&keyword_hits);
+        let mut name_hits = HashSet::new();
+        let mut of_file = conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 LIMIT ?2")?;
+        for (file, path) in named(conn, words, code)?.into_iter().take(NAMED) {
+            for id in of_file.query_map(params![file, NAMED_CHUNKS], |r| r.get(0))? {
+                ids.push(id?);
+            }
+            name_hits.insert(path);
+        }
 
-        let mut best: HashMap<String, (Hit, Vec<f32>)> = HashMap::new();
-        let mut stmt = conn.prepare_cached(
-            "SELECT f.path, c.loc, c.text, c.vec, f.code, f.mtime FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id = ?1",
-        )?;
+        let mut best: HashMap<PathBuf, (Hit, Vec<f32>)> = HashMap::new();
+        let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
         for id in ids {
-            let Some((path, loc, text, vec, is_code, mtime)) = stmt
-                .query_row([id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get::<_, Vec<u8>>(3)?,
-                        r.get::<_, bool>(4)?,
-                        r.get::<_, i64>(5)?,
-                    ))
-                })
-                .ok()
+            let Some(Chunk {
+                mut hit,
+                vec,
+                code: is_code,
+            }) = chunk(&mut stmt, id)
             else {
                 continue; // removed since the shortlist was taken
             };
-            if is_code != code || exclude.is_some_and(|e| Path::new(&path) == e) {
+            if is_code != code || exclude.is_some_and(|e| hit.path == e) {
                 continue;
             }
-            let boost = if keyword_hits.contains(&id) {
-                KEYWORD_BOOST
-            } else {
-                0.0
-            };
+            let mut boost = 0.0;
+            if keyword_hits.contains(&id) {
+                boost += KEYWORD_BOOST;
+            }
+            if name_hits.contains(&hit.path) {
+                boost += NAME_BOOST;
+            }
             let vec = from_blob(&vec);
-            let score = dot(query_vec, &vec) + boost;
-            if best.get(&path).is_none_or(|(h, _)| score > h.score) {
-                let hit = Hit {
-                    path: path.clone().into(),
-                    loc,
-                    text,
-                    score,
-                    mtime,
-                    similar: Vec::new(),
-                };
-                best.insert(path, (hit, vec));
+            hit.score = dot(query_vec, &vec) + boost;
+            if best.get(&hit.path).is_none_or(|(h, _)| hit.score > h.score) {
+                best.insert(hit.path.clone(), (hit, vec));
             }
         }
         let mut ranked: Vec<(Hit, Vec<f32>)> = best.into_values().collect();
@@ -306,22 +327,90 @@ impl Mem {
     }
 }
 
-/// Chunk ids containing every word of the query (FTS5, implicit AND).
-fn fts(conn: &Connection, words: &str) -> Result<HashSet<i64>> {
+struct Chunk {
+    /// `score` and `similar` are left for the caller.
+    hit: Hit,
+    vec: Vec<u8>,
+    code: bool,
+}
+
+/// One row of `CHUNK_SQL`.
+fn chunk(stmt: &mut Statement, id: i64) -> Option<Chunk> {
+    stmt.query_row([id], |r| {
+        Ok(Chunk {
+            hit: Hit {
+                path: r.get::<_, String>(0)?.into(),
+                loc: r.get(1)?,
+                text: r.get(2)?,
+                score: 0.0,
+                mtime: r.get(5)?,
+                similar: Vec::new(),
+            },
+            vec: r.get(3)?,
+            code: r.get(4)?,
+        })
+    })
+    .ok()
+}
+
+/// Chunk ids containing every word of the query (FTS5, implicit AND). With `prefix`, a word
+/// only has to start one, and the ids come best first.
+fn fts(conn: &Connection, words: &str, prefix: bool) -> Result<Vec<i64>> {
+    let (star, order) = if prefix {
+        ("*", "ORDER BY rank")
+    } else {
+        ("", "")
+    };
     let terms: Vec<String> = words
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() > 1)
-        .map(|w| format!("\"{w}\""))
+        .map(|w| format!("\"{w}\"{star}"))
         .collect();
     if terms.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(Vec::new());
     }
-    let mut stmt =
-        conn.prepare_cached("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 LIMIT 200")?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 {order} LIMIT 200"
+    ))?;
     let ids = stmt
         .query_map([terms.join(" ")], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(ids)
+}
+
+/// (id, path) of the files whose name has, for every query word, a word starting with it.
+/// Shortest name (the closest match) first, then newest.
+// shortcut: reads every file row on each keystroke; index the names (FTS5) if a big library lags.
+fn named(conn: &Connection, query: &str, code: bool) -> Result<Vec<(i64, PathBuf)>> {
+    let terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached("SELECT id, path, mtime FROM files WHERE code = ?1")?;
+    let mut rows = stmt.query([code])?;
+    let mut found = Vec::new();
+    while let Some(r) = rows.next()? {
+        let path = PathBuf::from(r.get::<_, String>(1)?);
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        let has = |t: &String| {
+            name.split(|c: char| !c.is_alphanumeric())
+                .any(|w| w.starts_with(t.as_str()))
+        };
+        if terms.iter().all(has) {
+            let rank = (name.len(), -r.get::<_, i64>(2)?);
+            found.push((rank, r.get::<_, i64>(0)?, path));
+        }
+    }
+    found.sort();
+    Ok(found.into_iter().map(|(_, id, path)| (id, path)).collect())
 }
 
 fn short(v: &[f32]) -> Vec<f32> {
@@ -461,6 +550,67 @@ mod tests {
         store.remove(&conn, Path::new("/d")).unwrap();
         assert_eq!(store.chunk_count(), 1, "/dx is not under /d");
         assert_eq!(Store::open(&db).unwrap().known(&conn).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_and_prefixes_match_without_the_model() {
+        let dir = std::env::temp_dir().join(format!("wg-quick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let _ = std::fs::remove_file(&db);
+        let store = Store::open(&db).unwrap();
+        let mut conn = store.conn().unwrap();
+        let files = [
+            ("/d/tax_2024_checklist.md", false, "receipts and forms", 0),
+            ("/d/scan_0042.txt", false, "dentist invoice, taxes paid", 1),
+            ("/d/taxes.py", true, "def total(): pass", 2),
+        ];
+        for (path, code, text, hot) in files {
+            let piece = Piece {
+                loc: "L1".into(),
+                text: text.into(),
+                media: None,
+            };
+            let stamp = Stamp {
+                mtime: 1,
+                size: 1,
+                mods: 0,
+            };
+            store
+                .put(
+                    &mut conn,
+                    Path::new(path),
+                    stamp,
+                    code,
+                    &[piece],
+                    &[unit(hot)],
+                )
+                .unwrap();
+        }
+        let quick = |q: &str, code| -> Vec<String> {
+            let hits = store.quick(&conn, q, code, 10).unwrap();
+            hits.iter()
+                .map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        // Name prefixes come first, then text prefixes; code stays apart.
+        assert_eq!(quick("Tax", false), ["tax_2024_checklist.md", "scan_0042.txt"]);
+        assert_eq!(quick("tax che", false), ["tax_2024_checklist.md"]);
+        assert_eq!(quick("dent", false), ["scan_0042.txt"]);
+        assert_eq!(quick("tax", true), ["taxes.py"]);
+        assert!(quick("ax", false).is_empty(), "prefixes, not substrings");
+        assert!(quick("  ", false).is_empty());
+        // In the semantic search the name boost beats a weak vector match, not a strong one.
+        let top = |vec: &[f32]| {
+            let hits = store
+                .search(&conn, vec, "checklist", false, None, 10)
+                .unwrap();
+            hits[0].path.clone()
+        };
+        assert_eq!(top(&unit(1)), Path::new("/d/scan_0042.txt"));
+        let weak: Vec<f32> = unit(1).iter().map(|x| x * 0.1).collect();
+        assert_eq!(top(&weak), Path::new("/d/tax_2024_checklist.md"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
