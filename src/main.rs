@@ -215,6 +215,7 @@ fn gui() -> Result<()> {
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        launcher::style_theme(cx);
         launcher::init(cx);
         launcher::toggle(core.clone(), cx);
         cx.spawn(async move |cx| {

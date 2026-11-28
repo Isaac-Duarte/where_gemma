@@ -18,6 +18,16 @@ actions!(launcher, [SelectNext, SelectPrev, Close]);
 const CONTEXT: &str = "Launcher";
 const DEBOUNCE: Duration = Duration::from_millis(120);
 
+const WINDOW_RADIUS: f32 = 14.;
+
+/// Makes the kit's client-side frame and root surface the launcher's glass panel,
+/// so the frame's rounded border and the content share one radius.
+pub fn style_theme(cx: &mut App) {
+    let theme = gpui_kit::component::Theme::global_mut(cx);
+    theme.window_radius = px(WINDOW_RADIUS);
+    theme.tokens.background = glass().into();
+}
+
 fn glass() -> Hsla {
     hsla(225. / 360., 0.18, 0.08, 0.80)
 }
@@ -270,12 +280,10 @@ impl Render for Launcher {
                     this.search_like(p, cx);
                 }
             }))
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(accent(0.8)))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(accent(0.08)))
             .size_full()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(hairline())
-            .bg(glass())
+            // The kit's root surface paints the glass and its frame rounds it (see `style_theme`).
+            .rounded(px(WINDOW_RADIUS))
             .text_color(text())
             .overflow_hidden()
             .child(
