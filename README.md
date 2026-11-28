@@ -38,8 +38,8 @@ where-gemma search "code: retry with exponential backoff"
 where-gemma eval [DIR]       # recall@1/@5, MRR over DIR/corpus + DIR/queries.tsv (default evals/)
 ```
 
-The checked-in `evals/` set (37 files, 31 reworded queries) scores recall@1 97%, MRR 0.984 with
-Q8_0. It is too easy to separate prompt variants (`title: none` vs file name, code vs search
+The checked-in `evals/` set (37 files, 31 reworded queries) scores recall@1 97%, MRR 0.984 (BF16 and
+Q8_0 alike). It is too easy to separate prompt variants (`title: none` vs file name, code vs search
 prompt all tie), so for tuning, write a `queries.tsv` over your own files and point `eval` at it.
 
 Launcher keys: type to search, `↑/↓` select, `Enter` open, `Ctrl+Enter` reveal in Dolphin,
@@ -49,8 +49,10 @@ Launcher keys: type to search, `↑/↓` select, `Enter` open, `Ctrl+Enter` reve
 `where-gemma`, bound to `Ctrl+Shift+Space`. The second invocation toggles the running instance
 over `$XDG_RUNTIME_DIR/where-gemma.sock`.
 
-**Model:** link or copy a GGUF to `~/.local/share/where-gemma/embeddinggemma-2-Q8_0.gguf`, or
-set `WHERE_GEMMA_MODEL`.
+**Model:** link or copy a GGUF to `~/.local/share/where-gemma/embeddinggemma-2-BF16.gguf`, or
+set `WHERE_GEMMA_MODEL`. BF16 is the default: on M5 it is both fastest in lily (no dequantization
+before the cooperative-matrix units, ~14% more throughput than Q8_0) and lossless; Q8_0 or
+UD-Q4_K_XL only save memory.
 
 ## Build
 

@@ -38,7 +38,7 @@ impl Core {
         std::fs::create_dir_all(db.parent().unwrap_or(&data))?;
         let model = std::env::var_os("WHERE_GEMMA_MODEL")
             .map(PathBuf::from)
-            .unwrap_or_else(|| data.join("embeddinggemma-2-Q8_0.gguf"));
+            .unwrap_or_else(|| data.join("embeddinggemma-2-BF16.gguf"));
         anyhow::ensure!(
             model.exists(),
             "no model at {} (set WHERE_GEMMA_MODEL or link an EmbeddingGemma 2 GGUF there)",
