@@ -57,8 +57,16 @@ UD-Q4_K_XL only save memory.
 
 ## Build
 
-lily is a path dependency at `../../../aurora/src/aurora-lily`. GPUI needs fontconfig, wayland
-and xkbcommon headers, and lily needs `glslc`. On Aurora, build in a toolbox:
+lily comes from git (`Isaac-Duarte/aurora-lily`, branch `feat/embeddinggemma2`). To build against
+a local lily checkout instead, add a gitignored `.cargo/config.toml`:
+
+```toml
+[patch."https://github.com/Isaac-Duarte/aurora-lily"]
+lily = { path = "/path/to/aurora-lily" }
+```
+
+GPUI needs fontconfig, wayland and xkbcommon headers, and lily needs `glslc`. On Aurora, build in
+a toolbox:
 
 ```sh
 toolbox run -c gpui-kit-build bash -lc 'GLSLC=/run/host/usr/bin/glslc cargo build --release'

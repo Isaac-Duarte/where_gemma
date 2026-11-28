@@ -13,8 +13,10 @@ path = "src/main.rs"
 anyhow = "1"
 async-channel = "2"
 gpui-kit = "0.10"
-# In-process EmbeddingGemma 2 on Vulkan. Path dep: lily is developed alongside this app.
-lily = { path = "../../../aurora/src/aurora-lily" }
+# In-process EmbeddingGemma 2 on Vulkan. Cargo.lock pins the commit; to build against a local
+# lily checkout, add a `[patch."https://github.com/Isaac-Duarte/aurora-lily"]` entry to
+# .cargo/config.toml (gitignored).
+lily = { git = "https://github.com/Isaac-Duarte/aurora-lily", branch = "feat/embeddinggemma2" }
 notify = "8"
 # Must match lily's rusqlite: libsqlite3-sys can only be linked once.
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
