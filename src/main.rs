@@ -16,6 +16,7 @@ mod indexer;
 mod launcher;
 mod menu;
 mod open;
+mod outputs;
 mod power;
 mod shortcut;
 mod store;

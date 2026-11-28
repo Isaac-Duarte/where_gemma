@@ -34,6 +34,10 @@ notify = "9"
 quick-xml = { version = "0.42", features = ["escape-html"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
+# Already in gpui's tree; the tray menu asks where the outputs are and names gpui's display.
+uuid = { version = "1", features = ["v5"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 # Must match lily's rusqlite: libsqlite3-sys can only be linked once.
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
 serde_json = "1"

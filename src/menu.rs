@@ -1,9 +1,13 @@
-//! The tray menu, drawn by the app: a transparent layer surface the size of the screen, hanging
-//! from the bar, holding a small panel near the clicked icon. A click anywhere else on it closes
-//! the menu; the bar stays uncovered, so a second right-click on the icon reaches it and closes too.
+//! The tray menu, drawn by the app: a transparent layer surface the size of the clicked output,
+//! hanging from its bar, holding a small panel near the clicked icon. A click anywhere else on it
+//! closes the menu; the bar stays uncovered, so a second right-click on the icon closes it too.
+//!
+//! The output and size are settled before the window exists and it is never resized: resizing to
+//! whatever output gpui said it was on looped forever where a neighbor overlapped.
 
 use std::sync::Arc;
 
+use anyhow::{Context as _, Result};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::{
@@ -12,9 +16,11 @@ use gpui_kit::component::{
 use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use uuid::Uuid;
 
 use crate::config::{self, Effort};
 use crate::launcher::{self, accent, glass, hairline, muted, text};
+use crate::outputs::{self, Output};
 use crate::power::Mode;
 use crate::{Core, tray};
 
@@ -49,11 +55,22 @@ pub fn toggle(core: Arc<Core>, at: (i32, i32), cx: &mut App) {
     if close(cx) {
         return;
     }
-    // A click low on the screen came from a bottom bar. gpui's height is at least half the real
-    // one (it divides by the integer scale), so a top bar's click stays above half of it.
-    // shortcut: wrong for a monitor stacked below another, until the click's output is known here.
-    let height = cx.displays().iter().map(|d| d.bounds().size.height).min();
-    let bottom = height.is_some_and(|h| at.1 as f32 > f32::from(h) / 2.);
+    // shortcut: no layer shell, no menu; KWin and wlroots have it, GNOME has no tray anyway.
+    if let Err(e) = open(core, at, cx) {
+        eprintln!("where-gemma: can't open the tray menu: {e:#}");
+    }
+}
+
+fn open(core: Arc<Core>, at: (i32, i32), cx: &mut App) -> Result<()> {
+    let outputs = outputs::all()?;
+    let (output, left, bottom) = locate(&outputs, at).context("no outputs")?;
+    // gpui names a display only by a hash of the output's name.
+    let uuid = Uuid::new_v5(&Uuid::NAMESPACE_DNS, output.name.as_bytes());
+    let display = cx
+        .displays()
+        .into_iter()
+        .find(|d| d.uuid().is_ok_and(|id| id == uuid))
+        .with_context(|| format!("gpui has no display {}", output.name))?;
     let edge = if bottom { Anchor::BOTTOM } else { Anchor::TOP };
     let options = WindowOptions {
         kind: WindowKind::LayerShell(LayerShellOptions {
@@ -63,11 +80,12 @@ pub fn toggle(core: Arc<Core>, at: (i32, i32), cx: &mut App) {
             keyboard_interactivity: KeyboardInteractivity::OnDemand,
             ..Default::default()
         }),
-        // Grown to the output's size once that is known. Not 0x0 for the compositor to fill: on a
-        // scaled output gpui then sends a zero viewport, a protocol error that kills the app.
+        display_id: Some(display.id()),
+        // The whole output, so it hangs past the far edge by the bar's height. Not 0x0 for the
+        // compositor to fill: on a scaled output gpui then dies of a protocol error.
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             Point::default(),
-            size(px(1.), px(1.)),
+            size(px(output.width as f32), px(output.height as f32)),
         ))),
         titlebar: None,
         window_background: WindowBackgroundAppearance::Transparent,
@@ -76,40 +94,34 @@ pub fn toggle(core: Arc<Core>, at: (i32, i32), cx: &mut App) {
         ..Default::default()
     };
     // Not `gpui_kit::open_window`: its Root frames the window and paints it, all screen of it.
-    match cx.open_window(options, |window, cx| {
-        cx.new(|cx| Menu::new(core, at, bottom, window, cx))
-    }) {
-        Ok(handle) => cx.set_global(OpenMenu(handle.into())),
-        // shortcut: no layer shell, no menu; KWin and wlroots have it, GNOME has no tray anyway.
-        Err(e) => eprintln!("where-gemma: can't open the tray menu: {e:#}"),
-    }
+    let handle = cx.open_window(options, |window, cx| {
+        cx.new(|cx| Menu::new(core, left, bottom, window, cx))
+    })?;
+    cx.set_global(OpenMenu(handle.into()));
+    Ok(())
 }
 
-/// The output's logical left edge and size, from gpui's, which are both divided by its integer
-/// scale (the size from physical pixels, the position from logical ones).
-fn output(bounds: Bounds<Pixels>, scale: f32) -> (f32, Size<Pixels>) {
-    let int = scale.ceil();
-    let real = |v: Pixels| px((f32::from(v) * int / scale).round());
-    (
-        f32::from(bounds.origin.x) * int,
-        size(real(bounds.size.width), real(bounds.size.height)),
-    )
-}
-
-/// The panel's left edge on an output `width` wide starting at `origin_x`. A `click` that isn't
-/// on it (hosts may send zeros) means the right edge.
-fn place(click: (i32, i32), origin_x: f32, width: f32) -> f32 {
-    let right = (width - WIDTH - GAP).max(GAP);
-    let x = click.0 as f32 - origin_x;
-    if click == (0, 0) || !(0. ..=width).contains(&x) {
-        return right;
+/// The output a click is on, the panel's left edge there, and whether it hangs from a bottom bar.
+/// A click on no output (hosts may send zeros) gets the first one's top right.
+// shortcut: a side panel shifts the surface, and so the menu, by its width; add it if it matters.
+fn locate(outputs: &[Output], (x, y): (i32, i32)) -> Option<(&Output, f32, bool)> {
+    let right = |o: &Output| (o.width as f32 - WIDTH - GAP).max(GAP);
+    let hit = outputs.iter().find(|o| {
+        (x, y) != (0, 0) && (o.x..o.x + o.width).contains(&x) && (o.y..o.y + o.height).contains(&y)
+    });
+    match hit {
+        Some(o) => {
+            let left = ((x - o.x) as f32 - WIDTH / 2.).min(right(o)).max(GAP);
+            Some((o, left, y - o.y > o.height / 2))
+        }
+        None => outputs.first().map(|o| (o, right(o), false)),
     }
-    (x - WIDTH / 2.).min(right).max(GAP)
 }
 
 struct Menu {
     core: Arc<Core>,
-    at: (i32, i32),
+    /// The panel's left edge.
+    left: f32,
     bottom: bool,
     focus: FocusHandle,
     _blur: Subscription,
@@ -119,7 +131,7 @@ struct Menu {
 impl Menu {
     fn new(
         core: Arc<Core>,
-        at: (i32, i32),
+        left: f32,
         bottom: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -135,7 +147,7 @@ impl Menu {
         Self {
             _ticker: launcher::watch_status(core.clone(), cx),
             core,
-            at,
+            left,
             bottom,
             focus,
             _blur: blur,
@@ -191,18 +203,8 @@ fn item(id: &'static str, icon: IconName, label: &'static str) -> Button {
 }
 
 impl Render for Menu {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // With several outputs, unknown until the 1x1 surface is mapped on one.
-        let Some(display) = window.display(cx) else {
-            return div();
-        };
-        // shortcut: a rotated output reports its size unrotated.
-        let (origin_x, full) = output(display.bounds(), window.scale_factor());
-        if window.viewport_size() != full {
-            window.resize(full);
-        }
-        let left = place(self.at, origin_x, f32::from(full.width));
-        let bottom = self.bottom;
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (left, bottom) = (self.left, self.bottom);
         let paused = self.core.control.status().mode == Mode::UserPaused;
         let (pause_icon, pause_label) = if paused {
             (IconName::Play, "Resume indexing")
@@ -292,29 +294,40 @@ impl Render for Menu {
 #[cfg(test)]
 mod tests {
     // Not `*`: gpui's own `test` attribute would come with it.
-    use super::{GAP, WIDTH, output, place};
-    use gpui_kit::{Bounds, point, px, size};
+    use super::{GAP, Output, WIDTH, locate};
 
     #[test]
-    fn menu_opens_under_the_click_and_stays_on_screen() {
-        let at = |x, y, origin| place((x, y), origin, 1512.);
-        let right = 1512. - WIDTH - GAP;
-        assert_eq!(at(700, 18, 0.), 700. - WIDTH / 2.);
-        assert_eq!(at(1500, 18, 0.), right);
-        assert_eq!(at(10, 18, 0.), GAP);
-        // A second monitor.
-        assert_eq!(at(2212, 18, 1512.), 700. - WIDTH / 2.);
-        // Nothing usable from the host: the right edge.
-        assert_eq!(at(0, 0, 0.), right);
-        assert_eq!(at(4000, 18, 0.), right);
-        assert_eq!(place((700, 18), 0., 0.), GAP);
-    }
-
-    #[test]
-    fn output_geometry_is_undone_from_gpuis() {
-        // 2268x1425 pixels at 150%, at x = 1512: gpui halves both.
-        let seen = Bounds::new(point(px(756.), px(0.)), size(px(1134.), px(712.5)));
-        assert_eq!(output(seen, 1.5), (1512., size(px(1512.), px(950.))));
-        assert_eq!(output(seen, 2.), (1512., size(px(1134.), px(713.))));
+    fn menu_opens_under_the_click_on_its_output() {
+        // Three 1080p in a row, and a 175% laptop panel below the first two.
+        let outputs = [
+            ("DP-1", 0, 0, 1920, 1080),
+            ("DP-3", 1920, 0, 1920, 1080),
+            ("eDP-1", 236, 1080, 1728, 1122),
+        ]
+        .map(|(name, x, y, width, height)| Output {
+            name: name.into(),
+            x,
+            y,
+            width,
+            height,
+        });
+        let at = |x, y| {
+            let (o, left, bottom) = locate(&outputs, (x, y)).unwrap();
+            (o.name.as_str(), left, bottom)
+        };
+        let right = |width: f32| width - WIDTH - GAP;
+        let centered = |x: f32| x - WIDTH / 2.;
+        assert_eq!(at(1000, 18), ("DP-1", centered(1000.), false));
+        assert_eq!(at(3769, 18), ("DP-3", right(1920.), false));
+        assert_eq!(at(1930, 18), ("DP-3", GAP, false));
+        // The lower panel's top bar is a top bar, and x counts from its own edge.
+        assert_eq!(at(1236, 1098), ("eDP-1", centered(1000.), false));
+        assert_eq!(at(1892, 1098), ("eDP-1", right(1728.), false));
+        // A bottom bar there.
+        assert_eq!(at(1236, 2180), ("eDP-1", centered(1000.), true));
+        // Nothing usable from the host.
+        assert_eq!(at(0, 0), ("DP-1", right(1920.), false));
+        assert_eq!(at(9000, 18), ("DP-1", right(1920.), false));
+        assert!(locate(&[], (5, 5)).is_none());
     }
 }
