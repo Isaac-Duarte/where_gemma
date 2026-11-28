@@ -25,7 +25,7 @@ Every workstream: load the `ponytail` skill, keep `cargo clippy` clean, keep `ca
 - Batch small files into fewer embed calls.
 - A control handle (status, user pause/resume) for the tray.
 
-## W3 Desktop integration (after W2)
+## W3 Desktop integration (after W2) — merged
 - `where-gemma daemon`, systemd user unit, `make install` (binary, .desktop, icon, unit).
 - `config.toml`, reverse-DNS app id, `ksni` tray (status, pause/resume, settings, quit),
   GlobalShortcuts portal via `ashpd`, launcher `OnDemand` focus + dismiss on focus loss,
@@ -34,9 +34,13 @@ Every workstream: load the `ponytail` skill, keep `cargo clippy` clean, keep `ca
 ## W4 Settings window (after W3)
 Folders, exclusions, shortcut, model path, battery policy; writes `config.toml`.
 
-## W6 Media embedding (lily multimodal landed)
+## W6 Media embedding (lily multimodal landed) — merged
 Load the mmproj beside the model, make `embed::supports` real, map `Part::Image`/`Part::Audio`
 to lily's multimodal inputs; PDFs, photos, audio and video re-index via `wanted_mask`.
+
+## W7 GPU failure and memory safety — merged, GPU checks pending
+Back off when the model or GPU is unavailable, load the projector only for media, release the
+model 30 s after indexing. Not yet run against the model.
 
 ## W5 Quality (any time)
 `[lints]` table, CI on `ubuntu-24.04-arm` (lily from git), README refresh.
