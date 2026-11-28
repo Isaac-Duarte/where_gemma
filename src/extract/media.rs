@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use exif::{In, Tag, Value};
+use lily::embeddinggemma2::media::ImageLimits;
 
 use super::{Piece, file_name, media_piece, mmss, thumbs_dir};
 use crate::embed::{self, Modality, Part};
@@ -20,7 +21,7 @@ const MAX_AUDIO_S: usize = 20 * 60;
 
 pub fn image(path: &Path) -> Vec<Piece> {
     let mut out = Vec::new();
-    if embed::supports(Modality::Image) && decodable(path) {
+    if embed::supports(Modality::Image) && decodable(path) && !oversized(path) {
         out.push(media_piece(path, "image".into(), Part::Image(path.into())));
     }
     out.push(info(path, exif_text(path)));
@@ -51,6 +52,12 @@ pub fn video(path: &Path) -> anyhow::Result<Vec<Piece>> {
 /// HEIC is HEVC inside, which stock Aurora's ffmpeg can't decode; it keeps its metadata piece.
 pub(super) fn decodable(path: &Path) -> bool {
     super::ext(path) != "heic"
+}
+
+/// Over lily's source-pixel limit (200 MP phone shots), read from the header only.
+fn oversized(path: &Path) -> bool {
+    image::image_dimensions(path)
+        .is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > ImageLimits::default().max_source_pixels)
 }
 
 /// The metadata as one text piece; just the file name when there is none.
@@ -315,6 +322,24 @@ mod tests {
             w.iter().map(|x| x.1.len()).sum::<usize>(),
             (30 + 30 + 20) * r
         );
+    }
+
+    #[test]
+    fn oversized_images_are_spotted_from_the_header() {
+        let path = std::env::temp_dir().join(format!("wg-huge-{}.bmp", std::process::id()));
+        // A 54-byte BMP header claiming 20000x10000, with no pixel data.
+        let mut bmp = vec![0u8; 54];
+        bmp[..2].copy_from_slice(b"BM");
+        for (at, v) in [(10, 54u32), (14, 40), (18, 20_000), (22, 10_000)] {
+            bmp[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        bmp[26] = 1;
+        bmp[28] = 24;
+        std::fs::write(&path, bmp).unwrap();
+        let huge = oversized(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(huge);
+        assert!(!oversized(Path::new("/nonexistent.png")));
     }
 
     #[test]

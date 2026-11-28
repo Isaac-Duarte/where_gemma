@@ -225,7 +225,10 @@ fn decode_rgb(path: &Path) -> Result<RgbImage> {
         u64::from(w) * u64::from(h) <= limits.max_source_pixels,
         "image is too large ({w}x{h})"
     );
-    let orientation = decoder.orientation()?;
+    // A broken EXIF block shouldn't hide a readable picture.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
     let img = img.into_rgb8();
