@@ -1,5 +1,6 @@
 //! Retrieval eval: index `DIR/corpus` into a scratch DB, run each `query<TAB>expected file name`
 //! line of `DIR/queries.tsv`, and report recall@1, recall@5, MRR and the top-1 margin.
+//! A `like:PATH` query (relative to DIR) searches by example with that file.
 
 use std::path::Path;
 
@@ -23,7 +24,10 @@ pub fn run(dir: &Path) -> Result<()> {
     let (mut n, mut top1, mut top5, mut rr, mut margin) = (0usize, 0usize, 0usize, 0f32, 0f32);
     for line in queries.lines().filter(|l| !l.trim().is_empty()) {
         let (query, want) = line.split_once('\t').context("query<TAB>file per line")?;
-        let hits = core.search(query)?;
+        let hits = match query.strip_prefix("like:") {
+            Some(example) => core.search_like(&dir.join(example))?,
+            None => core.search(query)?,
+        };
         let rank = hits
             .iter()
             .position(|h| h.path.file_name().is_some_and(|f| f == want));
