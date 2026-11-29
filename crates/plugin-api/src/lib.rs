@@ -50,7 +50,8 @@ pub struct Item {
     /// Footer Enter verb; falls back to `action.default_verb()` when empty.
     #[serde(default)]
     pub verb: String,
-    /// Scores `>= 80` claim default Enter selection over files and apps when unscoped.
+    /// Scores `>= 80` claim default Enter selection over files and apps when unscoped;
+    /// scores `< 0` render below files and apps as fallback actions.
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
@@ -119,7 +120,7 @@ pub struct SecondaryAction {
 pub trait Provider: Send + Sync {
     fn id(&self) -> &str;
     fn name(&self) -> &str;
-    fn prefixes(&self) -> &[&str];
+    fn prefixes(&self) -> Vec<&str>;
     fn unscoped(&self) -> bool {
         true
     }
@@ -201,8 +202,8 @@ mod tests {
         fn name(&self) -> &str {
             "Echo"
         }
-        fn prefixes(&self) -> &[&str] {
-            &["echo:"]
+        fn prefixes(&self) -> Vec<&str> {
+            vec!["echo:"]
         }
         fn query(&self, query: &str, scoped: bool) -> Vec<Item> {
             if !scoped && query.is_empty() {

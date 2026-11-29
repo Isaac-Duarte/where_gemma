@@ -137,6 +137,7 @@ impl Registry {
             crate::config::config_dir().join("plugins"),
             env,
             where_gemma_builtins::BrowserEnv::current(),
+            crate::config::get().web_search(),
         )
     }
 
@@ -146,6 +147,7 @@ impl Registry {
             dir,
             where_gemma_builtins::RepoEnv::default(),
             where_gemma_builtins::BrowserEnv::default(),
+            where_gemma_builtins::WebSearchEnv::default(),
         )
     }
 
@@ -153,9 +155,10 @@ impl Registry {
         dir: PathBuf,
         repo_env: where_gemma_builtins::RepoEnv,
         browser_env: where_gemma_builtins::BrowserEnv,
+        web_search_env: where_gemma_builtins::WebSearchEnv,
     ) -> Self {
         let reg = Self {
-            builtins: where_gemma_builtins::all(repo_env, browser_env),
+            builtins: where_gemma_builtins::all(repo_env, browser_env, web_search_env),
             external: RwLock::new(Vec::new()),
             dir,
             dir_stamp: Mutex::default(),
@@ -194,7 +197,7 @@ impl Registry {
         let mut taken_prefixes: HashSet<String> = self
             .builtins
             .iter()
-            .flat_map(|p| p.prefixes().iter().map(|s| s.to_string()))
+            .flat_map(|p| p.prefixes().into_iter().map(str::to_string))
             .collect();
         let existing: Vec<Arc<ExternalPlugin>> = self.external.read().unwrap().clone();
         let mut loaded = Vec::new();
@@ -245,7 +248,7 @@ impl Registry {
             .map(|b| PluginInfo {
                 id: b.id().to_string(),
                 name: b.name().to_string(),
-                prefixes: b.prefixes().iter().map(|s| s.to_string()).collect(),
+                prefixes: b.prefixes().into_iter().map(str::to_string).collect(),
                 unscoped: b.unscoped(),
                 builtin: true,
             })
@@ -274,9 +277,20 @@ impl Registry {
     pub fn split_prefix<'a>(&self, typed: &'a str) -> Option<(PluginScope, &'a str)> {
         let trimmed = typed.trim_start();
         let mut best: Option<(usize, PluginScope, &'a str)> = None;
+        let strip = |prefix: &str| -> Option<&'a str> {
+            let rest = trimmed.strip_prefix(prefix)?;
+            // Leading-colon prefixes (`:g`, `:code`) require a word boundary so `:g` won't match `:gh`.
+            if prefix.starts_with(':')
+                && !rest.is_empty()
+                && !rest.starts_with(char::is_whitespace)
+            {
+                return None;
+            }
+            Some(rest.trim_start())
+        };
         for b in &self.builtins {
-            for &prefix in b.prefixes() {
-                if let Some(rest) = trimmed.strip_prefix(prefix)
+            for prefix in b.prefixes() {
+                if let Some(rest) = strip(prefix)
                     && best.as_ref().is_none_or(|(len, ..)| prefix.len() > *len)
                 {
                     best = Some((
@@ -286,14 +300,14 @@ impl Registry {
                             name: b.name().to_string(),
                             prefix: prefix.to_string(),
                         },
-                        rest.trim_start(),
+                        rest,
                     ));
                 }
             }
         }
         for p in self.external.read().unwrap().iter() {
             for prefix in &p.prefixes {
-                if let Some(rest) = trimmed.strip_prefix(prefix.as_str())
+                if let Some(rest) = strip(prefix.as_str())
                     && best.as_ref().is_none_or(|(len, ..)| prefix.len() > *len)
                 {
                     best = Some((
@@ -303,7 +317,7 @@ impl Registry {
                             name: p.name.clone(),
                             prefix: prefix.clone(),
                         },
-                        rest.trim_start(),
+                        rest,
                     ));
                 }
             }
@@ -526,7 +540,7 @@ mod tests {
         write_exec(&p_collide.join("run.py"), "#!/usr/bin/env python3\n");
         std::fs::write(
             p_collide.join("plugin.toml"),
-            "name = \"Bad\"\nprefixes = [\"p:\"]\nexec = [\"./run.py\"]\n",
+            "name = \"Bad\"\nprefixes = [\":p\"]\nexec = [\"./run.py\"]\n",
         )
         .unwrap();
 

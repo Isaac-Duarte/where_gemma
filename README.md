@@ -167,7 +167,12 @@ Window switching is a KRunner thing where-gemma does not do.
 
 ## Plugins
 
-- **Browser bookmarks and history (`web:` / `bookmarks:`):** searches the titles and addresses in
+- **Web search (`:s` / `:search`, `:g`, `:ddg`, `:gh`, `:yt`, `:w` / `:wiki`, `:mdn`, `:arch`):**
+  quick browser search shortcuts plus a fallback row at the bottom of unscoped results for your
+  default search engine. `Enter` opens the search in your default browser; `Ctrl+Enter` copies the
+  URL. Set `search_engine = "ddg"` (or `"off"` to disable the fallback) and add or override engines
+  with `[[search_engines]]` (`name`, `prefix`/`prefixes`, `url` with `{}`) in `config.toml`.
+- **Browser bookmarks and history (`:web` / `:bookmarks`):** searches the titles and addresses in
   your local Firefox, Zen, LibreWolf, Waterfox, Chrome, Chromium, Brave, Edge, Vivaldi and Helium
   profiles, Flatpaks included. Every word must appear; bookmarks come before history, newest first.
   `Enter` opens the page in your default browser; `Ctrl+Enter` or `Ctrl+K` copies the URL. Nothing
@@ -348,9 +353,9 @@ nothing wrong the bar is just the field; while indexing, paused or waiting it sa
 | `Ctrl+C` / `Ctrl+Shift+C` | Copy image (for image files) or copy file (`text/uri-list`); `Ctrl+Shift+C` always copies the path |
 | `Ctrl+V` | Paste a clipboard image (or file) to search for visually similar files |
 | `Tab` | Files similar to the selected one (or autofill in the `/` palette) |
-| `/` (or click `/`) | Command & prefix palette with clickable examples; `/` mid-query autofills filters |
+| `:` (or click `:`) | Command & prefix autofill palette with clickable examples; `:` mid-query autofills filters |
 | `ext:`/`type:`, `-ext:`/`-type:`, `in:`, `-in:`, `last:`, `after:`, `before:` | Inline filters and exclusions with live value autofill (e.g. `ext:pdf,md -in:archive last:7d`); filter-only queries list newest first without the GPU |
-| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:`, `cb:` `clip:`, `recent:`, `repo:` `r:`, `web:` | At the start: search only that (becomes a chip) |
+| `:code` `:c`, `:images` `:i`, `:audio` `:a`, `:video` `:v`, `:programs` `:p`, `:cb` `:clip`, `:recent`, `:repo` `:r`, `:web`, `:s` `:g` `:ddg` `:gh` `:yt` `:w` `:mdn` `:arch` | At the start (with space or Tab/Enter): search only that (becomes a chip) |
 | `Backspace` on an empty field | Remove the chip, back to the search before |
 | `Esc` | Dismiss palette, remove the chip, else close |
 

@@ -469,11 +469,11 @@ mod tests {
             (words, filter.prefer.is_some(), filter.after.is_some())
         };
         let is = |words: &str, prefer, after| (words.to_string(), prefer, after);
-        for scope in ["", "images: ", "i:", "audio:", "v:"] {
+        for scope in ["", ":images ", ":i ", ":audio ", ":v "] {
             let query = format!("{scope}invoice from last spring");
             assert_eq!(parsed(&query), is("invoice", true, false), "{scope}");
         }
-        for scope in ["code:", "cb:", "recent:", "p:"] {
+        for scope in [":code ", ":cb ", ":recent ", ":p "] {
             let query = format!("{scope}invoice from last spring");
             let kept = is("invoice from last spring", false, false);
             assert_eq!(parsed(&query), kept, "{scope}");
@@ -489,7 +489,7 @@ mod tests {
         );
         let first = |q: &str| parse_query_at(q, now).1.date_first;
         for q in [
-            "images: my photos from last summer",
+            ":images my photos from last summer",
             "from last summer",
             "videos from 2024",
         ] {

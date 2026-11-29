@@ -136,11 +136,11 @@ impl Launcher {
                             .rounded(px(4.))
                             .hover(|el| el.bg(p.chip))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_query("/".into(), window, cx);
+                                this.set_query(":".into(), window, cx);
                                 this.input.update(cx, |input, cx| input.focus(window, cx));
                                 this.typed(window, cx);
                             }))
-                            .child(theme::keycap("/", p)),
+                            .child(theme::keycap(":", p)),
                     )
                 }
             })
@@ -343,6 +343,20 @@ impl Launcher {
             }
             let ix = self.plugin_hits.len() + self.apps.len() + self.clip_hits.len() + i;
             rows.push(self.row(ix, hit, now, cx).into_any_element());
+        }
+        let tail =
+            self.plugin_hits.len() + self.apps.len() + self.clip_hits.len() + self.hits.len();
+        let mut prev_fallback: Option<&str> = None;
+        for (i, ph) in self.fallback_hits.iter().enumerate() {
+            if prev_fallback != Some(ph.plugin_id.as_str()) {
+                let count = self.fallback_hits[i..]
+                    .iter()
+                    .take_while(|hit| hit.plugin_id == ph.plugin_id)
+                    .count();
+                rows.push(band(ph.plugin_name.clone(), count.to_string(), p).into_any_element());
+                prev_fallback = Some(&ph.plugin_id);
+            }
+            rows.push(self.plugin_row(tail + i, cx).into_any_element());
         }
         if self.meaning_pending() {
             rows.push(band(rest, "searching", p).into_any_element());

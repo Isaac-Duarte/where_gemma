@@ -62,8 +62,8 @@ impl Provider for Repos {
         "Repositories"
     }
 
-    fn prefixes(&self) -> &[&str] {
-        &["repo:", "repos:", "r:"]
+    fn prefixes(&self) -> Vec<&str> {
+        vec![":repo", ":repos", ":r"]
     }
 
     fn unscoped(&self) -> bool {

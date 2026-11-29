@@ -421,8 +421,8 @@ impl Provider for Bookmarks {
         "Web"
     }
 
-    fn prefixes(&self) -> &[&str] {
-        &["web:", "bookmarks:"]
+    fn prefixes(&self) -> Vec<&str> {
+        vec![":web", ":bookmarks"]
     }
 
     fn unscoped(&self) -> bool {

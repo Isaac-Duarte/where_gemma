@@ -86,8 +86,8 @@ const LAST_PRESETS: [(&str, &str); 8] = [
 ];
 
 /// Returns `Some(PaletteState)` when the launcher input is in command/autofill mode:
-/// - Leading `/` shows scopes, filters, and plugins (even with 0 matches, so `/zzz` won't search).
-/// - Trailing `/` after whitespace suggests filters (`/la` -> `last:`), falling through when none match.
+/// - Leading `:` (before whitespace) shows scopes, filters, and plugins (even with 0 matches, so `:zzz` won't search).
+/// - Trailing `:` after whitespace suggests filters (`:la` -> `last:`), falling through when none match.
 /// - Trailing active filter (`ext:`, `in:`, `-ext:`, `-in:`, `last:`) suggests matching values.
 pub(super) fn match_palette(
     input: &str,
@@ -97,8 +97,10 @@ pub(super) fn match_palette(
     was_value_palette: bool,
 ) -> Option<PaletteState> {
     let trimmed = input.trim_start();
-    if let Some(rest) = trimmed.strip_prefix('/') {
-        let q = rest.trim().to_lowercase();
+    if let Some(rest) = trimmed.strip_prefix(':')
+        && !rest.contains(char::is_whitespace)
+    {
+        let q = rest.to_lowercase();
         let filters_first = matches!(scope, Some(Chip::Only(s)) if *s != Scope::Programs);
         let all = catalog(plugins, filters_first);
         let commands = filter_commands(all, &q, false, filters_first);
@@ -119,7 +121,7 @@ pub(super) fn match_palette(
     }
 
     let (token_start, tail) = trailing_token(input);
-    if let Some(after) = tail.strip_prefix('/') {
+    if let Some(after) = tail.strip_prefix(':') {
         let q = after.to_lowercase();
         let all = catalog(plugins, true);
         let commands = filter_commands(all, &q, true, true);
@@ -461,20 +463,27 @@ fn group_bucket(group: CommandGroup, filters_first: bool) -> u8 {
 fn match_tier(cmd: &Command, q: &str) -> Option<u8> {
     let title = cmd.title.to_lowercase();
     let pfx = cmd.prefix.to_lowercase();
-    let pfx_bare = pfx.trim_end_matches([':', '=']);
+    let pfx_bare = pfx.trim_matches([':', '=']);
+    let alias_exact = cmd.aliases.iter().any(|a| {
+        let a = a.to_lowercase();
+        a == q || a.trim_matches([':', '=']) == q
+    });
+    if pfx_bare == q || pfx == q || title == q || alias_exact {
+        return Some(0);
+    }
     let alias_starts = cmd.aliases.iter().any(|a| {
         let a = a.to_lowercase();
-        a.starts_with(q) || a.trim_end_matches([':', '=']).starts_with(q)
+        a.starts_with(q) || a.trim_matches([':', '=']).starts_with(q)
     });
     if pfx_bare.starts_with(q) || pfx.starts_with(q) || title.starts_with(q) || alias_starts {
-        return Some(0);
+        return Some(1);
     }
     let alias_contains = cmd.aliases.iter().any(|a| a.to_lowercase().contains(q));
     if pfx.contains(q) || title.contains(q) || alias_contains {
-        return Some(1);
+        return Some(2);
     }
     if cmd.summary.to_lowercase().contains(q) || cmd.group.title().to_lowercase().contains(q) {
-        return Some(2);
+        return Some(3);
     }
     None
 }
@@ -485,13 +494,13 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             id: "scope:code".into(),
             group: CommandGroup::Scope,
             title: "Code".into(),
-            prefix: "code:".into(),
-            aliases: vec!["c:".into()],
+            prefix: ":code".into(),
+            aliases: vec![":c".into()],
             summary: "Search source files & git repos".into(),
             detail: "Searches indexed code files and everything inside git repositories using code-tuned retrieval prompts.".into(),
             examples: vec![
-                ("code: retry with backoff".into(), "Semantic code search".into()),
-                ("c: main ext:rs".into(), "Rust files named main".into()),
+                (":code retry with backoff".into(), "Semantic code search".into()),
+                (":c main ext:rs".into(), "Rust files named main".into()),
             ],
             icon: IconName::FileCode,
             action: CommandAction::Scope(Scope::Code),
@@ -500,13 +509,13 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             id: "scope:images".into(),
             group: CommandGroup::Scope,
             title: "Images".into(),
-            prefix: "images:".into(),
-            aliases: vec!["image:".into(), "i:".into()],
+            prefix: ":images".into(),
+            aliases: vec![":image".into(), ":i".into()],
             summary: "Search photos & screenshots in a grid".into(),
             detail: "Searches images by visual content and EXIF metadata, displayed as a thumbnail grid.".into(),
             examples: vec![
-                ("images: sunset over water".into(), "Visual image search".into()),
-                ("i: ext:png last:7d".into(), "PNGs from the last 7 days".into()),
+                (":images sunset over water".into(), "Visual image search".into()),
+                (":i ext:png last:7d".into(), "PNGs from the last 7 days".into()),
             ],
             icon: IconName::FileImage,
             action: CommandAction::Scope(Scope::Images),
@@ -515,11 +524,11 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             id: "scope:audio".into(),
             group: CommandGroup::Scope,
             title: "Audio".into(),
-            prefix: "audio:".into(),
-            aliases: vec!["a:".into()],
+            prefix: ":audio".into(),
+            aliases: vec![":a".into()],
             summary: "Search music & voice recordings".into(),
             detail: "Searches audio files by acoustic content and embedded tags.".into(),
-            examples: vec![("audio: acoustic guitar".into(), "Find matching audio".into())],
+            examples: vec![(":audio acoustic guitar".into(), "Find matching audio".into())],
             icon: IconName::AudioLines,
             action: CommandAction::Scope(Scope::Audio),
         },
@@ -527,11 +536,11 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             id: "scope:video".into(),
             group: CommandGroup::Scope,
             title: "Video".into(),
-            prefix: "video:".into(),
-            aliases: vec!["videos:".into(), "v:".into()],
+            prefix: ":video".into(),
+            aliases: vec![":videos".into(), ":v".into()],
             summary: "Search video clips & keyframes".into(),
             detail: "Searches videos by keyframes, audio track, tags, and subtitles, jumping to the matched timestamp on Enter.".into(),
-            examples: vec![("video: birthday cake".into(), "Search video moments".into())],
+            examples: vec![(":video birthday cake".into(), "Search video moments".into())],
             icon: IconName::Film,
             action: CommandAction::Scope(Scope::Video),
         },
@@ -539,13 +548,13 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             id: "scope:programs".into(),
             group: CommandGroup::Scope,
             title: "Programs".into(),
-            prefix: "programs:".into(),
-            aliases: vec!["program:".into(), "apps:".into(), "app:".into(), "p:".into()],
+            prefix: ":programs".into(),
+            aliases: vec![":program".into(), ":apps".into(), ":app".into(), ":p".into()],
             summary: "Browse & launch installed apps".into(),
             detail: "Lists desktop applications matching by name, generic name, keywords, or comment. Without a prefix, System Settings pages and lock, sleep, restart, shut down and log out are found too.".into(),
             examples: vec![
-                ("p:".into(), "List all installed programs".into()),
-                ("p: browser".into(), "Filter apps by keyword".into()),
+                (":p".into(), "List all installed programs".into()),
+                (":p browser".into(), "Filter apps by keyword".into()),
             ],
             icon: IconName::AppWindow,
             action: CommandAction::Scope(Scope::Programs),
@@ -554,14 +563,14 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             id: "scope:clipboard".into(),
             group: CommandGroup::Scope,
             title: "Clipboard".into(),
-            prefix: "cb:".into(),
-            aliases: vec!["clip:".into(), "clipboard:".into()],
+            prefix: ":cb".into(),
+            aliases: vec![":clip".into(), ":clipboard".into()],
             summary: "Search copied text & screenshots".into(),
             detail: "Browse and semantically search Wayland clipboard history stored locally with private permissions.".into(),
             examples: vec![
-                ("cb:".into(), "Browse recent copies".into()),
-                ("cb: last:24h".into(), "Copies from the last 24 hours".into()),
-                ("cb: type:image".into(), "Copied screenshots & images".into()),
+                (":cb".into(), "Browse recent copies".into()),
+                (":cb last:24h".into(), "Copies from the last 24 hours".into()),
+                (":cb type:image".into(), "Copied screenshots & images".into()),
             ],
             icon: IconName::Clipboard,
             action: CommandAction::Scope(Scope::Clipboard),
@@ -570,14 +579,14 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             id: "scope:recent".into(),
             group: CommandGroup::Scope,
             title: "Recent files".into(),
-            prefix: "recent:".into(),
+            prefix: ":recent".into(),
             aliases: Vec::new(),
             summary: "Lately opened or modified files".into(),
             detail: "Files by when you last opened them from here or changed them, newest first. Words narrow by name and text; filters work too.".into(),
             examples: vec![
-                ("recent:".into(), "Everything, newest first".into()),
-                ("recent: ext:pdf".into(), "Recent PDFs".into()),
-                ("recent: invoice".into(), "Recent files saying invoice".into()),
+                (":recent".into(), "Everything, newest first".into()),
+                (":recent ext:pdf".into(), "Recent PDFs".into()),
+                (":recent invoice".into(), "Recent files saying invoice".into()),
             ],
             icon: IconName::Clock,
             action: CommandAction::Scope(Scope::Recent),
@@ -720,8 +729,8 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
                     summary: "Search browser bookmarks & history".into(),
                     detail: "Reads local Firefox, Zen and Chromium-family profiles without changing them, bookmarks first. Enter opens the page; Ctrl+Enter copies its URL.".into(),
                     examples: vec![
-                        ("web:".into(), "List bookmarks".into()),
-                        ("web: docs".into(), "Search titles and URLs".into()),
+                        (":web".into(), "List bookmarks".into()),
+                        (":web docs".into(), "Search titles and URLs".into()),
                     ],
                     icon: IconName::Bookmark,
                     action: CommandAction::Plugin {
@@ -740,10 +749,35 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
                     summary: "Switch to a git repository".into(),
                     detail: "Browse git repositories under your indexed folders. Enter opens the repo in your editor; Ctrl+Enter opens a terminal there.".into(),
                     examples: vec![
-                        ("r:".into(), "List recent git repositories".into()),
-                        ("repo: where".into(), "Filter repositories by name".into()),
+                        (":r".into(), "List recent git repositories".into()),
+                        (":repo where".into(), "Filter repositories by name".into()),
                     ],
                     icon: IconName::FolderGit,
+                    action: CommandAction::Plugin {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        prefix,
+                    },
+                }
+            } else if p.id.starts_with("search-") {
+                let examples = p
+                    .prefixes
+                    .first()
+                    .map(|pfx| vec![(format!("{pfx} rust"), format!("Search {} for rust", p.name))])
+                    .unwrap_or_default();
+                Command {
+                    id: format!("plugin:{}", p.id),
+                    group: CommandGroup::Plugin,
+                    title: p.name.clone(),
+                    prefix: prefix.clone(),
+                    aliases,
+                    summary: format!("Search {} in your browser", p.name),
+                    detail: format!(
+                        "Open a {} search in your browser. Enter opens the search; Ctrl+Enter copies the URL.",
+                        p.name
+                    ),
+                    examples,
+                    icon: IconName::Globe,
                     action: CommandAction::Plugin {
                         id: p.id.clone(),
                         name: p.name.clone(),
@@ -1096,21 +1130,21 @@ mod tests {
             PluginInfo {
                 id: "calc".into(),
                 name: "Calculator".into(),
-                prefixes: vec!["=".into(), "calc:".into()],
+                prefixes: vec!["=".into(), ":calc".into()],
                 unscoped: true,
                 builtin: true,
             },
             PluginInfo {
                 id: "repo".into(),
                 name: "Repositories".into(),
-                prefixes: vec!["repo:".into(), "repos:".into(), "r:".into()],
+                prefixes: vec![":repo".into(), ":repos".into(), ":r".into()],
                 unscoped: false,
                 builtin: true,
             },
             PluginInfo {
                 id: "quick-uuid".into(),
                 name: "Quick UUID".into(),
-                prefixes: vec!["uuid:".into()],
+                prefixes: vec![":uuid".into()],
                 unscoped: false,
                 builtin: false,
             },
@@ -1129,9 +1163,9 @@ mod tests {
     }
 
     #[test]
-    fn leading_slash_lists_scopes_filters_and_plugins_and_handles_misses() {
+    fn leading_colon_lists_scopes_filters_and_plugins_and_handles_misses() {
         let f = FilterFacets::default();
-        let pal = match_palette("/", None, &plugins(), &f, false).unwrap();
+        let pal = match_palette(":", None, &plugins(), &f, false).unwrap();
         assert_eq!(pal.mode, PaletteMode::Leading);
         assert!(pal.commands.iter().any(|c| c.id == "scope:code"));
         assert!(pal.commands.iter().any(|c| c.id == "scope:clipboard"));
@@ -1142,48 +1176,51 @@ mod tests {
         assert!(pal.commands.iter().any(|c| c.id == "plugin:repo"));
         assert!(pal.commands.iter().any(|c| c.id == "plugin:quick-uuid"));
 
-        // `/repo` looks up the Repositories command whose inserted prefix stays `repo:`.
-        let repo = match_palette("/repo", None, &plugins(), &f, false).unwrap();
+        // `:repo` looks up the Repositories command whose inserted prefix stays `:repo`.
+        let repo = match_palette(":repo", None, &plugins(), &f, false).unwrap();
         assert_eq!(repo.commands[0].id, "plugin:repo");
-        assert_eq!(repo.commands[0].prefix, "repo:");
+        assert_eq!(repo.commands[0].prefix, ":repo");
         assert_eq!(
             repo.commands[0].action,
             CommandAction::Plugin {
                 id: "repo".into(),
                 name: "Repositories".into(),
-                prefix: "repo:".into(),
+                prefix: ":repo".into(),
             }
         );
 
-        // Non-matching `/zzz` stays in Leading mode with 0 commands instead of searching files.
-        let miss = match_palette("/zzz", None, &plugins(), &f, false).unwrap();
+        // Once whitespace follows `:repo `, palette yields so prefix splitting can commit the chip.
+        assert_eq!(match_palette(":repo ", None, &plugins(), &f, false), None);
+
+        // Non-matching `:zzz` stays in Leading mode with 0 commands instead of searching files.
+        let miss = match_palette(":zzz", None, &plugins(), &f, false).unwrap();
         assert_eq!(miss.mode, PaletteMode::Leading);
         assert!(miss.commands.is_empty());
     }
 
     #[test]
-    fn leading_slash_ranks_prefixes_and_puts_filters_first_when_scoped() {
+    fn leading_colon_ranks_prefixes_and_puts_filters_first_when_scoped() {
         let f = FilterFacets::default();
-        let unscoped = match_palette("/", None, &plugins(), &f, false).unwrap();
+        let unscoped = match_palette(":", None, &plugins(), &f, false).unwrap();
         assert_eq!(unscoped.commands[0].group, CommandGroup::Scope);
 
         let scoped =
-            match_palette("/", Some(&Chip::Only(Scope::Code)), &plugins(), &f, false).unwrap();
+            match_palette(":", Some(&Chip::Only(Scope::Code)), &plugins(), &f, false).unwrap();
         assert_eq!(scoped.commands[0].group, CommandGroup::Filter);
 
-        let ext = match_palette("/ex", None, &plugins(), &f, false).unwrap();
+        let ext = match_palette(":ex", None, &plugins(), &f, false).unwrap();
         assert_eq!(ext.commands[0].prefix, "ext:");
         assert_eq!(ext.commands[0].action, CommandAction::Filter("ext:".into()));
 
-        let neg = match_palette("/-in", None, &plugins(), &f, false).unwrap();
+        let neg = match_palette(":-in", None, &plugins(), &f, false).unwrap();
         assert_eq!(neg.commands[0].prefix, "-in:");
         assert_eq!(neg.commands[0].action, CommandAction::Filter("-in:".into()));
     }
 
     #[test]
-    fn trailing_slash_autofills_filters_only_and_falls_through_on_non_filters() {
+    fn trailing_colon_autofills_filters_only_and_falls_through_on_non_filters() {
         let f = FilterFacets::default();
-        let pal = match_palette("invoice /la", None, &plugins(), &f, false).unwrap();
+        let pal = match_palette("invoice :la", None, &plugins(), &f, false).unwrap();
         assert_eq!(
             pal.mode,
             PaletteMode::Trailing {
@@ -1194,7 +1231,7 @@ mod tests {
         assert_eq!(pal.commands[0].prefix, "last:");
 
         let bare = match_palette(
-            "invoice /",
+            "invoice :",
             Some(&Chip::Only(Scope::Code)),
             &plugins(),
             &f,
@@ -1208,10 +1245,10 @@ mod tests {
         );
         assert_eq!(bare.commands.len(), 7);
 
-        // Leading or mid-query `:hover` is no longer captured by the command palette.
+        // Leading or mid-query `/hover` is no longer captured by the command palette.
         assert_eq!(
             match_palette(
-                ":hover",
+                "/hover",
                 Some(&Chip::Only(Scope::Code)),
                 &plugins(),
                 &f,
@@ -1221,7 +1258,7 @@ mod tests {
         );
         assert_eq!(
             match_palette(
-                "css :hover",
+                "css /hover",
                 Some(&Chip::Only(Scope::Code)),
                 &plugins(),
                 &f,
@@ -1230,10 +1267,10 @@ mod tests {
             None
         );
 
-        // Leading `/hover` stays in command mode (0 commands); mid-query `/hover` falls through.
+        // Leading `:hover` stays in command mode (0 commands); mid-query `:hover` falls through.
         assert_eq!(
             match_palette(
-                "/hover",
+                ":hover",
                 Some(&Chip::Only(Scope::Code)),
                 &plugins(),
                 &f,
@@ -1247,7 +1284,7 @@ mod tests {
         );
         assert_eq!(
             match_palette(
-                "css /hover",
+                "css :hover",
                 Some(&Chip::Only(Scope::Code)),
                 &plugins(),
                 &f,
@@ -1255,10 +1292,10 @@ mod tests {
             ),
             None
         );
-        // Programs/plugin scopes don't offer file filters on trailing `/`.
+        // Programs/plugin scopes don't offer file filters on trailing `:`.
         assert_eq!(
             match_palette(
-                "term /ex",
+                "term :ex",
                 Some(&Chip::Only(Scope::Programs)),
                 &plugins(),
                 &f,

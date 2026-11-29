@@ -294,7 +294,7 @@ impl Launcher {
             return;
         }
         if self.clipboard() {
-            let full = format!("cb:{query}");
+            let full = format!(":cb {query}");
             let (_, _, stripped) = crate::app::parse_query(&full);
             let empty_words = stripped.is_empty();
             let typed = (!empty_words).then(|| full.clone());
@@ -334,7 +334,7 @@ impl Launcher {
             return;
         }
         let full = match self.scope {
-            Some(Chip::Only(only)) => format!("{}{query}", only.prefix()),
+            Some(Chip::Only(only)) => format!("{} {query}", only.prefix()),
             _ => query.clone(),
         };
         let (_, filter, stripped) = crate::app::parse_query(&full);
@@ -531,6 +531,7 @@ impl Launcher {
         self.builtin_hits.clear();
         self.external_hits.clear();
         self.plugin_hits.clear();
+        self.fallback_hits.clear();
         self.apps.clear();
         self.good_app = false;
         self.clip_hits.clear();

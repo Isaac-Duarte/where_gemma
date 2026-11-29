@@ -375,6 +375,7 @@ pub struct Launcher {
     builtin_hits: Vec<PluginHit>,
     external_hits: Vec<PluginHit>,
     plugin_hits: Vec<PluginHit>,
+    fallback_hits: Vec<PluginHit>,
     plugin_gen: u64,
     /// The apps that match, listed after plugins and above the files.
     apps: Vec<Arc<Program>>,
@@ -536,6 +537,7 @@ impl Launcher {
             builtin_hits: Vec::new(),
             external_hits: Vec::new(),
             plugin_hits: Vec::new(),
+            fallback_hits: Vec::new(),
             plugin_gen: 0,
             apps: Vec::new(),
             good_app: false,
@@ -608,13 +610,22 @@ impl Launcher {
         match &self.palette {
             Some(pal) => pal.commands.len(),
             None => {
-                self.plugin_hits.len() + self.apps.len() + self.clip_hits.len() + self.hits.len()
+                self.plugin_hits.len()
+                    + self.apps.len()
+                    + self.clip_hits.len()
+                    + self.hits.len()
+                    + self.fallback_hits.len()
             }
         }
     }
 
     pub(super) fn plugin_hit(&self, ix: usize) -> Option<&PluginHit> {
-        self.plugin_hits.get(ix)
+        if let Some(ph) = self.plugin_hits.get(ix) {
+            return Some(ph);
+        }
+        let tail =
+            self.plugin_hits.len() + self.apps.len() + self.clip_hits.len() + self.hits.len();
+        self.fallback_hits.get(ix.checked_sub(tail)?)
     }
 
     pub(super) fn app(&self, ix: usize) -> Option<&Arc<Program>> {
@@ -666,12 +677,18 @@ impl Launcher {
             .iter()
             .map(|h| h.plugin_id.as_str())
             .collect();
+        let fallback_ids: Vec<&str> = self
+            .fallback_hits
+            .iter()
+            .map(|h| h.plugin_id.as_str())
+            .collect();
         list_child_index(
             &plugin_ids,
             self.apps.len(),
             self.clip_hits.len(),
             self.names,
             self.hits.len(),
+            &fallback_ids,
             ix,
         )
     }
@@ -721,7 +738,12 @@ impl Launcher {
         merged.extend(self.builtin_hits.iter().cloned());
         merged.extend(self.external_hits.iter().cloned());
         merged.sort_by_key(|h| std::cmp::Reverse(h.item.priority));
-        self.relist(|this| this.plugin_hits = merged);
+        let split = merged.partition_point(|h| h.item.priority >= 0);
+        let fallback = merged.split_off(split);
+        self.relist(|this| {
+            this.plugin_hits = merged;
+            this.fallback_hits = fallback;
+        });
     }
 
     /// Lists the apps for what the field and chip say now; a file scope or active filter has none.
@@ -1420,6 +1442,11 @@ impl Launcher {
         self.scope = None;
         self.back.clear();
         self.palette = None;
+        let text = if text.trim_start().starts_with(':') && !text.contains(char::is_whitespace) {
+            format!("{text} ")
+        } else {
+            text
+        };
         self.set_query(text, window, cx);
         self.input.update(cx, |input, cx| input.focus(window, cx));
         self.typed(window, cx);
@@ -1833,6 +1860,7 @@ fn list_child_index(
     clips: usize,
     names: usize,
     hits: usize,
+    fallback_ids: &[&str],
     ix: usize,
 ) -> usize {
     if ix == 0 {
@@ -1848,13 +1876,22 @@ fn list_child_index(
             .filter(|&k| k == 0 || plugin_ids[k] != plugin_ids[k - 1])
             .count()
     };
+    let tail = plugins + apps + clips + hits;
+    let fallback_headers = if fallback_ids.is_empty() || ix < tail {
+        0
+    } else {
+        let end = (ix - tail).min(fallback_ids.len() - 1);
+        (0..=end)
+            .filter(|&k| k == 0 || fallback_ids[k] != fallback_ids[k - 1])
+            .count()
+    };
     let headers = [
         apps > 0 && ix >= plugins,
         clips > 0 && ix >= plugins + apps,
         names > 0 && ix >= plugins + apps + clips,
         hits > 0 && ix >= plugins + apps + clips + names,
     ];
-    ix + plugin_headers + headers.into_iter().filter(|h| *h).count()
+    ix + plugin_headers + fallback_headers + headers.into_iter().filter(|h| *h).count()
 }
 
 /// Where the selection starts: strong or scoped plugins first, then good app matches, else clips/files.
@@ -1873,6 +1910,8 @@ fn default_row(
         plugins
     } else if clips > 0 || hits > 0 {
         plugins + apps
+    } else if apps > 0 {
+        plugins
     } else {
         0
     }
@@ -1890,14 +1929,16 @@ mod tests {
     #[test]
     fn list_child_index_accounts_for_plugin_apps_and_file_headers() {
         let plugins = ["calc", "uuid", "uuid"];
-        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 0), 0);
-        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 1), 3);
-        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 2), 4);
-        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 3), 6);
-        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 5), 9);
-        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 6), 11);
-        assert_eq!(list_child_index(&[], 0, 0, 2, 3, 2), 4);
-        assert_eq!(list_child_index(&[], 0, 3, 0, 0, 1), 2);
+        let fallback = ["search-google"];
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, &fallback, 0), 0);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, &fallback, 1), 3);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, &fallback, 2), 4);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, &fallback, 3), 6);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, &fallback, 5), 9);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, &fallback, 6), 11);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, &fallback, 7), 13);
+        assert_eq!(list_child_index(&[], 0, 0, 2, 3, &[], 2), 4);
+        assert_eq!(list_child_index(&[], 0, 3, 0, 0, &[], 1), 2);
     }
 
     #[test]
@@ -1908,5 +1949,6 @@ mod tests {
         assert_eq!(default_row(false, Some(20), 1, false, 2, 0, 5), 3);
         assert_eq!(default_row(false, None, 0, false, 0, 4, 0), 0);
         assert_eq!(default_row(false, None, 0, false, 2, 0, 0), 0);
+        assert_eq!(default_row(false, None, 0, false, 0, 0, 0), 0);
     }
 }

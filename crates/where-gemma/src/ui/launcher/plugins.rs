@@ -54,7 +54,7 @@ impl Launcher {
 
     pub(super) fn plugin_row(&self, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette(cx);
-        let hit = &self.plugin_hits[ix];
+        let hit = self.plugin_hit(ix).expect("plugin row index");
         let selected = ix == self.selected;
         let meta = if selected { p.select_ink2 } else { p.ink3 };
         let glyph_color = if selected { p.select_ink } else { p.ink2 };

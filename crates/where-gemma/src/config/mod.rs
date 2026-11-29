@@ -34,6 +34,14 @@ const HEADER: &str = "\
 # clipboard_history: watch Wayland clipboard for semantic search with `cb:` (default true).
 # theme:   \"dark\" (default), \"light\" or \"system\" (follows the desktop's colour scheme).
 #          Also in Settings.
+# search_engine: default web search engine for `:s` / `:search` and unscoped fallback
+#          (default \"google\"; e.g. \"ddg\", \"github\", a custom engine name/prefix, or \"off\").
+# [[search_engines]]: custom or overridden web search shortcuts (put below top-level settings):
+#
+# [[search_engines]]
+# name = \"Kagi\"
+# prefix = \":k\"             # or prefixes = [\":k\", \":kagi\"]
+# url = \"https://kagi.com/search?q={}\"
 # [[schedule]]: daily blocks, local time, that set the effort or switch indexing off; outside
 #          them `effort` applies. They may cross midnight, and the first match wins. Put them at
 #          the end of the file, below every setting:
@@ -44,8 +52,8 @@ const HEADER: &str = "\
 # effort = \"high\"   # \"off\", \"low\", \"medium\" or \"high\"
 ";
 
-/// The keys a `[[schedule]]` block above them would take in.
-const TOP_KEYS: [&str; 8] = [
+/// The keys an array table (`[[schedule]]` / `[[search_engines]]`) above them would take in.
+const TOP_KEYS: [&str; 9] = [
     "folders",
     "exclude",
     "model",
@@ -54,6 +62,7 @@ const TOP_KEYS: [&str; 8] = [
     "plugged_in_only",
     "clipboard_history",
     "theme",
+    "search_engine",
 ];
 
 /// The longest single rest, however long the batch took.
@@ -208,6 +217,10 @@ pub struct Config {
     schedule: Option<toml::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     theme: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_engine: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_engines: Option<toml::Value>,
     #[serde(skip)]
     home: PathBuf,
     #[serde(skip)]
@@ -378,6 +391,44 @@ impl Config {
         })
     }
 
+    pub fn web_search(&self) -> where_gemma_builtins::WebSearchEnv {
+        let default_engine = self.search_engine.as_ref().and_then(|v| {
+            v.as_str().map(str::to_string).or_else(|| {
+                eprintln!("where-gemma: search_engine = {v} isn't a string; using default");
+                None
+            })
+        });
+        let engines = match &self.search_engines {
+            None => Vec::new(),
+            Some(v) => match v.as_array() {
+                Some(items) => items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| {
+                        read_search_engine(item)
+                            .map_err(|e| {
+                                eprintln!(
+                                    "where-gemma: skipping search_engines entry {}: {e:#}",
+                                    i + 1
+                                )
+                            })
+                            .ok()
+                    })
+                    .collect(),
+                None => {
+                    eprintln!(
+                        "where-gemma: search_engines isn't a list of [[search_engines]] blocks; ignoring it"
+                    );
+                    Vec::new()
+                }
+            },
+        };
+        where_gemma_builtins::WebSearchEnv {
+            default_engine,
+            engines,
+        }
+    }
+
     /// True if `path` (absolute) or one of its parents matches an `exclude` pattern.
     pub fn excluded(&self, path: &Path, is_dir: bool) -> bool {
         self.matcher
@@ -444,22 +495,74 @@ fn load(dir: &Path, home: &Path) -> Config {
     cfg
 }
 
-/// `text` as a `Config`. A `[[schedule]]` block takes in the keys under it, so settings below one
-/// pasted above them are lifted back out rather than lost, folders and all.
+/// `text` as a `Config`. An array table (`[[schedule]]` / `[[search_engines]]`) takes in keys
+/// under it, so settings below one pasted above them are lifted back out rather than lost.
 fn from_text(text: &str) -> Result<Config, toml::de::Error> {
     let mut table: toml::Table = toml::from_str(text)?;
     let mut stray = Vec::new();
-    let blocks = table.get_mut("schedule").and_then(|s| s.as_array_mut());
-    for block in blocks.into_iter().flatten() {
-        if let Some(block) = block.as_table_mut() {
-            stray.extend(TOP_KEYS.iter().filter_map(|&k| block.remove_entry(k)));
+    for section in ["schedule", "search_engines"] {
+        let blocks = table.get_mut(section).and_then(|s| s.as_array_mut());
+        for block in blocks.into_iter().flatten() {
+            if let Some(block) = block.as_table_mut() {
+                stray.extend(
+                    TOP_KEYS
+                        .iter()
+                        .filter_map(|&k| block.remove_entry(k).map(|(k, v)| (section, k, v))),
+                );
+            }
         }
     }
-    for (key, value) in stray {
-        eprintln!("where-gemma: `{key}` is inside a [[schedule]] block; move the block below it");
+    for (section, key, value) in stray {
+        eprintln!("where-gemma: `{key}` is inside a [[{section}]] block; move the block below it");
         table.entry(key).or_insert(value);
     }
     table.try_into()
+}
+
+fn read_search_engine(block: &toml::Value) -> anyhow::Result<where_gemma_builtins::SearchEngineConfig> {
+    let str_field = |key| -> anyhow::Result<String> {
+        block
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .with_context(|| format!("missing `{key}`"))
+    };
+    let name = str_field("name")?;
+    let url = str_field("url")?;
+    anyhow::ensure!(
+        url.starts_with("https://") || url.starts_with("http://"),
+        "url must start with http:// or https://"
+    );
+    anyhow::ensure!(url.contains("{}"), "url must contain `{{}}` for the query");
+    let mut prefixes = Vec::new();
+    if let Some(p) = block.get("prefix").and_then(toml::Value::as_str)
+        && !p.trim().is_empty()
+    {
+        prefixes.push(p.trim().to_string());
+    }
+    if let Some(arr) = block.get("prefixes").and_then(toml::Value::as_array) {
+        for item in arr {
+            if let Some(p) = item.as_str()
+                && !p.trim().is_empty()
+            {
+                prefixes.push(p.trim().to_string());
+            }
+        }
+    }
+    anyhow::ensure!(!prefixes.is_empty(), "missing `prefix` or `prefixes`");
+    let id = block
+        .get("id")
+        .and_then(toml::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(where_gemma_builtins::SearchEngineConfig {
+        id,
+        name,
+        prefixes,
+        url,
+    })
 }
 
 /// Written whole to a temp file, then renamed over the old one.
@@ -592,5 +695,36 @@ mod tests {
         let rests = |busy| Effort::ALL.map(|e| e.rest(Duration::from_secs(busy)).as_secs());
         assert_eq!(rests(10), [30, 10, 0]);
         assert_eq!(rests(100), [60, 60, 0], "capped");
+    }
+
+    #[test]
+    fn web_search_reads_default_and_custom_engines() {
+        let cfg = from_text(
+            r#"
+search_engine = "kagi"
+
+[[search_engines]]
+name = "Kagi"
+prefix = "k:"
+url = "https://kagi.com/search?q={}"
+
+[[search_engines]]
+name = "Crates"
+prefixes = ["cr:", "crates:"]
+url = "https://crates.io/search?q={}"
+
+[[search_engines]]
+name = "Broken"
+prefix = "bad:"
+url = "https://example.com/no-placeholder"
+"#,
+        )
+        .unwrap();
+        let ws = cfg.web_search();
+        assert_eq!(ws.default_engine.as_deref(), Some("kagi"));
+        assert_eq!(ws.engines.len(), 2);
+        assert_eq!(ws.engines[0].name, "Kagi");
+        assert_eq!(ws.engines[0].prefixes, ["k:"]);
+        assert_eq!(ws.engines[1].prefixes, ["cr:", "crates:"]);
     }
 }

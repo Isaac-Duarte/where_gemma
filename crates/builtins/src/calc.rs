@@ -21,8 +21,8 @@ impl Provider for Calculator {
         "Calculator"
     }
 
-    fn prefixes(&self) -> &[&str] {
-        &["=", "calc:"]
+    fn prefixes(&self) -> Vec<&str> {
+        vec!["=", ":calc"]
     }
 
     fn query(&self, query: &str, scoped: bool) -> Vec<Item> {

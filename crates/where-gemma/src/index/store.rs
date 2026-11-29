@@ -133,34 +133,36 @@ pub enum Scope {
 
 /// What a query may start with to narrow it; each scope's own name comes first.
 const PREFIXES: [(&str, Scope); 19] = [
-    ("code:", Scope::Code),
-    ("images:", Scope::Images),
-    ("image:", Scope::Images),
-    ("audio:", Scope::Audio),
-    ("video:", Scope::Video),
-    ("videos:", Scope::Video),
-    ("programs:", Scope::Programs),
-    ("program:", Scope::Programs),
-    ("apps:", Scope::Programs),
-    ("app:", Scope::Programs),
-    ("clipboard:", Scope::Clipboard),
-    ("clip:", Scope::Clipboard),
-    ("c:", Scope::Code),
-    ("i:", Scope::Images),
-    ("a:", Scope::Audio),
-    ("v:", Scope::Video),
-    ("p:", Scope::Programs),
-    ("cb:", Scope::Clipboard),
-    ("recent:", Scope::Recent),
+    (":code", Scope::Code),
+    (":images", Scope::Images),
+    (":image", Scope::Images),
+    (":audio", Scope::Audio),
+    (":video", Scope::Video),
+    (":videos", Scope::Video),
+    (":programs", Scope::Programs),
+    (":program", Scope::Programs),
+    (":apps", Scope::Programs),
+    (":app", Scope::Programs),
+    (":clipboard", Scope::Clipboard),
+    (":clip", Scope::Clipboard),
+    (":c", Scope::Code),
+    (":i", Scope::Images),
+    (":a", Scope::Audio),
+    (":v", Scope::Video),
+    (":p", Scope::Programs),
+    (":cb", Scope::Clipboard),
+    (":recent", Scope::Recent),
 ];
 
 impl Scope {
     /// The scope a query starts with, and the words after it.
     pub fn split(typed: &str) -> Option<(Self, &str)> {
         let typed = typed.trim_start();
-        PREFIXES
-            .iter()
-            .find_map(|(prefix, scope)| Some((*scope, typed.strip_prefix(prefix)?.trim_start())))
+        PREFIXES.iter().find_map(|(prefix, scope)| {
+            let rest = typed.strip_prefix(prefix)?;
+            (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                .then(|| (*scope, rest.trim_start()))
+        })
     }
 
     /// What a query of this scope starts with: nothing, for every file.
@@ -2167,9 +2169,9 @@ mod tests {
 
     #[test]
     fn prefixes_name_their_scope_only_at_the_start() {
-        assert_eq!(Scope::split("code:"), Some((Scope::Code, "")));
+        assert_eq!(Scope::split(":code"), Some((Scope::Code, "")));
         assert_eq!(
-            Scope::split(" code: retry loop"),
+            Scope::split(" :code retry loop"),
             Some((Scope::Code, "retry loop"))
         );
         for (scope, words) in [
@@ -2181,23 +2183,23 @@ mod tests {
             (Scope::Clipboard, "clipboard clip cb"),
         ] {
             for word in words.split(' ') {
-                let typed = format!("{word}:dog");
+                let typed = format!(":{word} dog");
                 assert_eq!(Scope::split(&typed), Some((scope, "dog")), "{word}");
             }
             assert_eq!(Scope::split(scope.prefix()), Some((scope, "")));
         }
         assert_eq!(Scope::Files.prefix(), "");
         // What `prefix` writes back is the full name, whichever was typed.
-        assert_eq!(Scope::Images.prefix(), "images:");
+        assert_eq!(Scope::Images.prefix(), ":images");
         for plain in [
             "code",
-            "the photo: of",
-            "photography: tips",
-            "Video: x",
+            ":codedog",
+            "the :photo of",
+            ":Video x",
             ":",
             "p",
             "a : b",
-            "plan a: walk",
+            "plan :a walk",
             "pv: x",
             // Only words.
             "photo: dog",
