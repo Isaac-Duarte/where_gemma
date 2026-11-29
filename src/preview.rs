@@ -1,7 +1,8 @@
 //! The evidence for a result: why it matched, where, and the right-hand pane showing it.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
@@ -212,6 +213,30 @@ pub fn details(path: &Path, loc: &str) -> Details {
     }
 }
 
+/// The picture at `path`, upright and fitted within `edge` device pixels a side. Blocks.
+/// Never hand gpui the original: it uploads the texture on the UI thread, for hundreds of
+/// milliseconds where the GPU backend converts pixels on the CPU, and again in every window.
+pub fn thumbnail(path: &Path, edge: u32) -> Option<Arc<RenderImage>> {
+    use image::{DynamicImage, ImageDecoder as _};
+    let reader = image::ImageReader::open(path).ok()?;
+    let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    // The first frame only: an animation would redraw the launcher for as long as it shows.
+    let mut picture = DynamicImage::from_decoder(decoder).ok()?;
+    picture.apply_orientation(orientation);
+    if picture.width().max(picture.height()) > edge {
+        picture = picture.thumbnail(edge, edge);
+    }
+    let mut pixels = picture.into_rgba8();
+    // gpui's textures are BGRA.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+}
+
 /// Date, place in the file, size and what kind of thing it is.
 fn meta(hit: &Hit, details: Option<&Details>, now: i64) -> String {
     let (path, loc) = (hit.path.as_path(), hit.loc.as_str());
@@ -337,7 +362,7 @@ fn marked(text: String, words: &[String], p: Palette) -> StyledText {
 pub struct Shown<'a> {
     pub hit: &'a Hit,
     /// The picture, page or frame, once rendered.
-    pub image: Option<PathBuf>,
+    pub image: Option<Arc<RenderImage>>,
     pub details: Option<&'a Details>,
     pub source: Source,
     pub query: &'a str,
@@ -413,7 +438,7 @@ pub fn pane(s: Shown, p: Palette) -> Div {
         Kind::Code | Kind::Lines => body.child(lines(s.hit, &words, kind == Kind::Code, p)),
         Kind::Doc => body.child(column(s.hit, &words, p)),
         Kind::Pdf => match s.image {
-            Some(image) => body.child(picture(image, kind, p)).children(
+            Some(image) => body.child(picture(image)).children(
                 passage(s.hit).filter(|t| !t.trim().is_empty()).map(|text| {
                     div()
                         .flex_none()
@@ -427,14 +452,14 @@ pub fn pane(s: Shown, p: Palette) -> Div {
             None => body.child(column(s.hit, &words, p)),
         },
         Kind::Image => body.child(match s.image {
-            Some(image) => picture(image, kind, p),
+            Some(image) => picture(image),
             None => placard(kind, None, p),
         }),
         Kind::Audio | Kind::Video => {
             let at = time(&s.hit.path, &s.hit.loc);
             let len = s.details.and_then(|d| d.facts.secs);
             body.child(match s.image {
-                Some(frame) => picture(frame, kind, p),
+                Some(frame) => picture(frame),
                 None => placard(kind, at.map(extract::mmss), p),
             })
             .children(len.map(|len| position(kind, at, len, p)))
@@ -518,15 +543,14 @@ fn column(hit: &Hit, words: &[String], p: Palette) -> Div {
 }
 
 /// The image, page or frame, whole. An image gpui can't decode shows its type instead.
-fn picture(path: PathBuf, kind: Kind, p: Palette) -> Div {
+fn picture(image: Arc<RenderImage>) -> Div {
     // Absolute, so a tall picture's own size can't stretch the pane.
     div().relative().flex_1().min_h_0().child(
-        img(path)
+        img(image)
             .absolute()
             .size_full()
             .object_fit(ObjectFit::Contain)
-            .rounded(px(RADIUS_ROW))
-            .with_fallback(move || placard(kind, None, p).size_full().into_any_element()),
+            .rounded(px(RADIUS_ROW)),
     )
 }
 
@@ -598,8 +622,26 @@ mod tests {
     // Not `super::*`: the gpui glob would shadow `#[test]`.
     use super::{
         Facts, Hit, Source, excerpt, human_size, location, marks, numbered, paragraphs, short_date,
-        why, words,
+        thumbnail, why, words,
     };
+
+    #[test]
+    fn previews_are_fitted_never_enlarged_and_bgra() {
+        let dir = std::env::temp_dir().join(format!("wg-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("red.png");
+        image::RgbImage::from_pixel(200, 100, image::Rgb([255, 0, 0]))
+            .save(&file)
+            .unwrap();
+        for (edge, fitted) in [(50, [50, 25]), (500, [200, 100])] {
+            let picture = thumbnail(&file, edge).unwrap();
+            let size = picture.size(0);
+            assert_eq!([size.width.0, size.height.0], fitted);
+            assert_eq!(picture.as_bytes(0).unwrap()[..4], [0, 0, 255, 255]);
+        }
+        assert!(thumbnail(&dir.join("gone.png"), 50).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use std::path::Path;
 
     fn hit(path: &str, loc: &str, text: &str) -> Hit {

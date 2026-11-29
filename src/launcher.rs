@@ -44,6 +44,8 @@ const BAR_H: f32 = 60.;
 const FULL_H: f32 = 560.;
 const FOOT_H: f32 = 44.;
 const LIST_W: f32 = 340.;
+/// The preview's picture is no wider or taller than this.
+const PICTURE: f32 = PANEL_W - LIST_W - 40.;
 const ROW_H: f32 = 50.;
 const MISSING_H: f32 = 320.;
 /// Folders listed on the first-run panel before "and n more".
@@ -54,14 +56,25 @@ const PAD: f32 = 20.;
 
 /// Repaints the view when the indexing status changes, until the task is dropped.
 pub fn watch_status<V: 'static>(core: Arc<Core>, cx: &mut Context<V>) -> Task<()> {
+    watch(cx, move |_| (core.status_line(), core.schedule_note()))
+}
+
+/// The notice, whether this is the first run, and the counts and time left where shown.
+type Drawn = (Option<Notice>, bool, Option<(usize, usize, Option<String>)>);
+
+/// Looks every second and repaints only when what `drawn` says the view draws has changed.
+fn watch<V: 'static, T: PartialEq + 'static>(
+    cx: &mut Context<V>,
+    drawn: impl Fn(&V) -> T + 'static,
+) -> Task<()> {
     cx.spawn(async move |this, cx| {
-        let mut last = Default::default();
+        let mut last = None;
         loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            let changed = this.update(cx, |_, cx| {
-                let line = (core.status_line(), core.schedule_note());
-                if line != last {
-                    last = line;
+            let changed = this.update(cx, |view, cx| {
+                let now = Some(drawn(view));
+                if now != last {
+                    last = now;
                     cx.notify();
                 }
             });
@@ -365,12 +378,12 @@ pub struct Launcher {
     height: f32,
     scroll: ScrollHandle,
     /// Preview image per (path, loc): absent = not asked yet, `None` = rendering.
-    thumbs: HashMap<Key, Option<Option<PathBuf>>>,
+    thumbs: HashMap<Key, Option<Option<Arc<RenderImage>>>>,
     /// Enter's verb and the file's facts, likewise.
     details: HashMap<Key, Option<Details>>,
     /// What the preview pane shows: the selected hit, or the one before it while the
     /// selected hit's image is still on the way.
-    shown: Option<(Hit, Source, Option<PathBuf>)>,
+    shown: Option<(Hit, Source, Option<Arc<RenderImage>>)>,
     _subs: [Subscription; 2],
     _ticker: Task<()>,
 }
@@ -403,7 +416,7 @@ impl Launcher {
                 close(window, cx);
             }
         });
-        let _ticker = watch_status(core.clone(), cx);
+        let _ticker = watch(cx, Self::indexing_drawn);
         let height = panel_height(idle_body(&core));
         // A resize asked for before the surface's first configure is lost (`find` with the
         // missing-model panel up, say): ask once more, never in a loop.
@@ -450,6 +463,18 @@ impl Launcher {
             _subs: [typed, blur],
             _ticker,
         }
+    }
+
+    /// Everything of the indexing state that the launcher draws. The counts and time left
+    /// move every second, so they count only where a panel shows them.
+    fn indexing_drawn(&self) -> Drawn {
+        let control = &self.core.control;
+        let first_run = control.first_run();
+        let counts = (first_run || self.hits.is_empty()).then(|| {
+            let s = control.status();
+            (s.done, s.total, s.eta.map(crate::time_left))
+        });
+        (self.notice(), first_run, counts)
     }
 
     fn value(&self, cx: &App) -> String {
@@ -901,7 +926,7 @@ impl Launcher {
 
     /// Finds or renders the selected hit's preview image, and reads its details, off the UI
     /// thread.
-    fn request(&mut self, cx: &mut Context<Self>) {
+    fn request(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(hit) = self.hits.get(self.selected) else {
             return;
         };
@@ -909,9 +934,11 @@ impl Launcher {
         if !self.thumbs.contains_key(&key) {
             self.thumbs.insert(key.clone(), None);
             let (path, loc) = key.clone();
-            let image = cx
-                .background_executor()
-                .spawn(async move { crate::extract::preview_image(&path, &loc) });
+            let edge = (PICTURE * window.scale_factor()).ceil() as u32;
+            let image = cx.background_executor().spawn(async move {
+                let file = crate::extract::preview_image(&path, &loc)?;
+                preview::thumbnail(&file, edge)
+            });
             let key = key.clone();
             cx.spawn(async move |this, cx| {
                 let image = image.await;
@@ -949,23 +976,16 @@ impl Launcher {
     }
 
     /// Moves the preview to the selected hit once its image is rendered and decoded.
-    fn update_preview(&mut self, window: &mut Window, cx: &mut App) {
+    fn update_preview(&mut self) {
         let Some(hit) = self.hits.get(self.selected) else {
             self.shown = None;
             return;
         };
         let key = (hit.path.clone(), hit.loc.clone());
         let thumb = self.thumbs.get(&key).cloned().flatten();
-        let ready = match &thumb {
-            Some(Some(path)) => window
-                .use_asset::<ImgResourceLoader>(&Resource::Path(path.as_path().into()), cx)
-                .is_some(),
-            Some(None) => true,
-            None => false,
-        };
         let source = self.source(self.selected);
-        if ready {
-            self.shown = Some((hit.clone(), source, thumb.flatten()));
+        if let Some(image) = thumb {
+            self.shown = Some((hit.clone(), source, image));
         } else if self.shown.is_none() {
             self.shown = Some((hit.clone(), source, None));
         }
@@ -1620,8 +1640,8 @@ impl Render for Launcher {
         self.expanded = body == Body::Results;
         self.fit_height(body, window);
         self.sync_placeholder(window, cx);
-        self.request(cx);
-        self.update_preview(window, cx);
+        self.request(window, cx);
+        self.update_preview();
 
         v_flex()
             .key_context(CONTEXT)

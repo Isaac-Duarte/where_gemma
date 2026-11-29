@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use rusqlite::{Connection, Statement, params};
@@ -84,6 +85,8 @@ struct Mem {
 pub struct Store {
     path: PathBuf,
     mem: RwLock<Mem>,
+    /// `mem`'s length, read on the UI thread, which must not wait for the lock.
+    count: AtomicUsize,
 }
 
 impl Store {
@@ -91,6 +94,7 @@ impl Store {
         let store = Self {
             path: path.to_path_buf(),
             mem: RwLock::default(),
+            count: AtomicUsize::new(0),
         };
         let conn = store.conn()?;
         conn.execute_batch(SCHEMA)?;
@@ -111,6 +115,7 @@ impl Store {
         }
         drop(rows);
         drop(stmt);
+        store.count.store(mem.ids.len(), Ordering::Relaxed);
         *store.mem.write().unwrap() = mem;
         Ok(store)
     }
@@ -124,7 +129,7 @@ impl Store {
     }
 
     pub fn chunk_count(&self) -> usize {
-        self.mem.read().unwrap().ids.len()
+        self.count.load(Ordering::Relaxed)
     }
 
     /// (mtime, size) of every indexed file.
@@ -183,13 +188,16 @@ impl Store {
             mem.code.push(code);
             mem.vecs.extend(v);
         }
+        self.count.store(mem.ids.len(), Ordering::Relaxed);
         Ok(())
     }
 
     /// Removes a file, or everything under a directory.
     pub fn remove(&self, conn: &Connection, path: &Path) -> Result<()> {
         let removed = self.remove_rows(conn, path)?;
-        self.mem.write().unwrap().forget(&removed);
+        let mut mem = self.mem.write().unwrap();
+        mem.forget(&removed);
+        self.count.store(mem.ids.len(), Ordering::Relaxed);
         Ok(())
     }
 
