@@ -1,4 +1,4 @@
-//! Inline query filters (`ext:`/`type:`, `in:`, `last:`, `after:`, `before:`).
+//! Inline query filters (`ext:`/`type:`, `in:`, `-ext:`/`-type:`, `-in:`, `last:`, `after:`, `before:`).
 
 use std::path::Path;
 
@@ -6,6 +6,8 @@ use std::path::Path;
 pub struct Filter {
     pub exts: Vec<String>,
     pub paths: Vec<String>,
+    pub not_exts: Vec<String>,
+    pub not_paths: Vec<String>,
     pub after: Option<i64>,
     pub before: Option<i64>,
 }
@@ -14,23 +16,43 @@ impl Filter {
     pub fn is_empty(&self) -> bool {
         self.exts.is_empty()
             && self.paths.is_empty()
+            && self.not_exts.is_empty()
+            && self.not_paths.is_empty()
             && self.after.is_none()
             && self.before.is_none()
     }
 
     pub fn matches(&self, path: &Path, mtime: i64) -> bool {
-        if !self.exts.is_empty() {
+        if !self.exts.is_empty() || !self.not_exts.is_empty() {
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase);
-            if !ext.is_some_and(|e| self.exts.iter().any(|want| want == &e)) {
+            if !self.exts.is_empty()
+                && !ext
+                    .as_ref()
+                    .is_some_and(|e| self.exts.iter().any(|want| want == e))
+            {
+                return false;
+            }
+            if !self.not_exts.is_empty()
+                && ext
+                    .as_ref()
+                    .is_some_and(|e| self.not_exts.iter().any(|bad| bad == e))
+            {
                 return false;
             }
         }
-        if !self.paths.is_empty() {
+        if !self.paths.is_empty() || !self.not_paths.is_empty() {
             let lower = path.to_string_lossy().to_lowercase();
             if !self.paths.iter().all(|sub| lower.contains(sub.as_str())) {
+                return false;
+            }
+            if self
+                .not_paths
+                .iter()
+                .any(|sub| lower.contains(sub.as_str()))
+            {
                 return false;
             }
         }
@@ -84,37 +106,60 @@ fn scan(input: &str, now_secs: i64) -> (Filter, String, bool) {
 }
 
 fn is_filter_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("ext")
-        || key.eq_ignore_ascii_case("type")
-        || key.eq_ignore_ascii_case("in")
-        || key.eq_ignore_ascii_case("last")
-        || key.eq_ignore_ascii_case("after")
-        || key.eq_ignore_ascii_case("before")
+    if let Some(neg) = key.strip_prefix('-') {
+        neg.eq_ignore_ascii_case("ext")
+            || neg.eq_ignore_ascii_case("type")
+            || neg.eq_ignore_ascii_case("in")
+    } else {
+        key.eq_ignore_ascii_case("ext")
+            || key.eq_ignore_ascii_case("type")
+            || key.eq_ignore_ascii_case("in")
+            || key.eq_ignore_ascii_case("last")
+            || key.eq_ignore_ascii_case("after")
+            || key.eq_ignore_ascii_case("before")
+    }
 }
 
 fn apply_filter(filter: &mut Filter, key: &str, val: &str, now_secs: i64) {
-    if key.eq_ignore_ascii_case("ext") || key.eq_ignore_ascii_case("type") {
+    let (neg, k) = match key.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, key),
+    };
+    if k.eq_ignore_ascii_case("ext") || k.eq_ignore_ascii_case("type") {
+        let target = if neg {
+            &mut filter.not_exts
+        } else {
+            &mut filter.exts
+        };
         for ext in val.split(',') {
             let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-            if !ext.is_empty() && !filter.exts.contains(&ext) {
-                filter.exts.push(ext);
+            if !ext.is_empty() && !target.contains(&ext) {
+                target.push(ext);
             }
         }
-    } else if key.eq_ignore_ascii_case("in") {
+    } else if k.eq_ignore_ascii_case("in") {
         let p = val.trim().to_lowercase();
         if !p.is_empty() {
-            filter.paths.push(p);
+            let target = if neg {
+                &mut filter.not_paths
+            } else {
+                &mut filter.paths
+            };
+            if !target.contains(&p) {
+                target.push(p);
+            }
         }
-    } else if key.eq_ignore_ascii_case("last") {
+    } else if !neg && k.eq_ignore_ascii_case("last") {
         if let Some(delta) = parse_last(val) {
             let bound = now_secs.saturating_sub(delta);
             filter.after = Some(filter.after.map_or(bound, |prev| prev.max(bound)));
         }
-    } else if key.eq_ignore_ascii_case("after") {
+    } else if !neg && k.eq_ignore_ascii_case("after") {
         if let Some(ts) = parse_date(val) {
             filter.after = Some(filter.after.map_or(ts, |prev| prev.max(ts)));
         }
-    } else if key.eq_ignore_ascii_case("before")
+    } else if !neg
+        && k.eq_ignore_ascii_case("before")
         && let Some(ts) = parse_date(val)
     {
         filter.before = Some(filter.before.map_or(ts, |prev| prev.min(ts)));
@@ -155,6 +200,10 @@ fn split_tokens(input: &str) -> Vec<&str> {
         out.push(&input[start..i]);
     }
     out
+}
+
+pub fn is_valid_last(s: &str) -> bool {
+    parse_last(s).is_some()
 }
 
 fn parse_last(s: &str) -> Option<i64> {
@@ -309,5 +358,38 @@ mod tests {
             parse_date("2023-01-01").unwrap()
         ));
         assert!(!f.matches(Path::new("/home/u/Docs/2025/a.md"), d_2025_01));
+    }
+
+    #[test]
+    fn negative_filters_exclude_extensions_and_paths_without_polluting_words() {
+        let (f, words) = parse(
+            r#"invoice -EXT:.csv,tmp -type:bak -in:"My Archive" -foo:bar -last:7d"#,
+            1_000,
+        );
+        assert_eq!(f.not_exts, ["csv", "tmp", "bak"]);
+        assert_eq!(f.not_paths, ["my archive"]);
+        assert_eq!(words, "invoice -foo:bar -last:7d");
+        assert!(has_filter_syntax("invoice -ext:"));
+        assert!(!has_filter_syntax("invoice -foo:bar"));
+
+        assert!(f.matches(Path::new("/home/u/Invoices/a.pdf"), 10));
+        assert!(f.matches(Path::new("/home/u/Invoices/README"), 10));
+        assert!(!f.matches(Path::new("/home/u/Invoices/a.csv"), 10));
+        assert!(!f.matches(Path::new("/home/u/My Archive/a.pdf"), 10));
+
+        // Combined positive and negative filters.
+        let (combo, _) = parse("ext:pdf,csv -ext:csv in:docs -in:archive", 0);
+        assert!(combo.matches(Path::new("/docs/new.pdf"), 0));
+        assert!(!combo.matches(Path::new("/docs/table.csv"), 0));
+        assert!(!combo.matches(Path::new("/docs/archive/old.pdf"), 0));
+
+        // Incomplete negative filters still strip cleanly.
+        let (incomplete, words) = parse("budget -ext: -in:\"Ar", 0);
+        assert_eq!(words, "budget");
+        assert_eq!(incomplete.not_paths, ["ar"]);
+        assert!(incomplete.not_exts.is_empty());
+
+        assert!(is_valid_last("7d"));
+        assert!(!is_valid_last("7"));
     }
 }

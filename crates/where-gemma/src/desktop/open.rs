@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use image::ImageDecoder as _;
@@ -293,6 +294,113 @@ pub fn launch(argv: &[impl AsRef<OsStr>]) -> Result<()> {
     launch_as(argv, None, None)
 }
 
+/// Starts `argv` inside working directory `dir`, adopted into its own systemd scope.
+pub fn launch_in(argv: &[impl AsRef<OsStr>], dir: Option<&Path>) -> Result<()> {
+    launch_as(argv, None, dir)
+}
+
+fn editor_display_name(name: &str) -> Option<&'static str> {
+    match name {
+        "zed" | "zeditor" | "zed-editor" => Some("Zed"),
+        "code" | "code-oss" => Some("VS Code"),
+        "codium" | "vscodium" => Some("VSCodium"),
+        "cursor" => Some("Cursor"),
+        "windsurf" => Some("Windsurf"),
+        "kate" => Some("Kate"),
+        "subl" | "sublime_text" => Some("Sublime Text"),
+        "fleet" => Some("Fleet"),
+        "idea" | "intellij-idea-community" | "intellij-idea-ultimate" => Some("IntelliJ IDEA"),
+        "rustrover" => Some("RustRover"),
+        "clion" => Some("CLion"),
+        _ => None,
+    }
+}
+
+/// Builds `(display_name, argv)` to open directory `dir` in an editor from its desktop id and `Exec=` line.
+fn editor_argv(id: &str, exec: &str, dir: &Path) -> Option<(String, Vec<String>)> {
+    let args = split_exec(exec);
+    let basename = |s: &str| s.rsplit('/').next().unwrap_or(s).to_ascii_lowercase();
+    let flatpak = basename(args.first()?) == "flatpak";
+    let program = if flatpak {
+        args.iter().find_map(|a| a.strip_prefix("--command="))?
+    } else {
+        &args[0]
+    };
+    let id = id.strip_suffix(".desktop").unwrap_or(id);
+    let names = [basename(program), basename(id.rsplit('.').next()?)];
+    let label = names.iter().find_map(|n| editor_display_name(n))?;
+
+    let target = dir.to_string_lossy().into_owned();
+    let field = args
+        .iter()
+        .position(|a| matches!(a.as_str(), "%f" | "%F" | "%u" | "%U"));
+    let mut out = Vec::with_capacity(args.len() + 1);
+    for (i, arg) in args.iter().enumerate() {
+        match arg.as_str() {
+            _ if Some(i) == field => out.push(target.clone()),
+            "@@" | "@@u" if flatpak => out.push("@@".into()),
+            "%%" => out.push("%".into()),
+            a if a.len() == 2 && a.starts_with('%') => {}
+            a => out.push(a.to_string()),
+        }
+    }
+    if field.is_none() {
+        out.push(target);
+    }
+    Some((label.to_string(), out))
+}
+
+/// Returns the preferred project editor `(name, argv_builder)`, checking `text/plain` default,
+/// `$VISUAL` / `$EDITOR`, installed binaries on `$PATH`, and common Flatpak/desktop entries.
+pub fn project_editor() -> Option<(String, where_gemma_builtins::repo::ArgvBuilder)> {
+    let probe = Path::new(".");
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(id) = default_app("text/plain")
+        && let Some(exec) = exec_line(&id)
+    {
+        candidates.push((id, exec));
+    }
+    for var in ["VISUAL", "EDITOR"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let exec = format!("{trimmed} %f");
+                if let Some(bin) = split_exec(&exec).first()
+                    && extract::on_path(bin)
+                {
+                    candidates.push((String::new(), exec));
+                }
+            }
+        }
+    }
+    for bin in ["zed", "zeditor", "code", "codium", "cursor", "kate"] {
+        if extract::on_path(bin) {
+            candidates.push((String::new(), format!("{bin} %f")));
+        }
+    }
+    for id in [
+        "dev.zed.Zed.desktop",
+        "com.visualstudio.code.desktop",
+        "com.vscodium.codium.desktop",
+        "org.kde.kate.desktop",
+    ] {
+        if let Some(exec) = exec_line(id) {
+            candidates.push((id.to_string(), exec));
+        }
+    }
+    for (id, exec) in candidates {
+        if let Some((name, _)) = editor_argv(&id, &exec, probe) {
+            let builder = Arc::new(move |dir: &Path| {
+                editor_argv(&id, &exec, dir)
+                    .map(|(_, argv)| argv)
+                    .unwrap_or_default()
+            });
+            return Some((name, builder));
+        }
+    }
+    None
+}
+
 /// `launch`, naming the scope after the app's id (which the desktop reads back from it) and
 /// starting in `dir`.
 pub(super) fn launch_as(
@@ -397,11 +505,13 @@ pub fn reveal(path: &Path) -> Result<()> {
     ]))
 }
 
-/// Copies an image file to the Wayland clipboard as PNG using `wl-copy`.
-pub fn copy_image(path: &Path) -> Result<()> {
-    let bytes = png_bytes(path)?;
+fn uri_list(path: &Path) -> String {
+    format!("{}\r\n", file_uri(path))
+}
+
+fn wl_copy(mime: &str, bytes: &[u8], missing: &str) -> Result<()> {
     let mut child = Command::new("wl-copy")
-        .args(["--type", "image/png"])
+        .args(["--type", mime])
         .stdin(Stdio::piped())
         // `wl-copy` forks a background server inheriting stdout/stderr, so keep both null
         // or `wait()` hangs until another app replaces the clipboard.
@@ -410,17 +520,39 @@ pub fn copy_image(path: &Path) -> Result<()> {
         .spawn()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                anyhow::anyhow!("wl-copy is needed to copy images (Ctrl+Shift+C copies the path)")
+                anyhow::anyhow!("{missing}")
             } else {
                 anyhow::Error::new(e).context("starting wl-copy")
             }
         })?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&bytes)?;
+        stdin.write_all(bytes)?;
     }
     let status = child.wait()?;
     anyhow::ensure!(status.success(), "wl-copy failed");
     Ok(())
+}
+
+/// Copies an image file to the Wayland clipboard as PNG using `wl-copy`.
+pub fn copy_image(path: &Path) -> Result<()> {
+    let bytes = png_bytes(path)?;
+    wl_copy(
+        "image/png",
+        &bytes,
+        "wl-copy is needed to copy images (Ctrl+Shift+C copies the path)",
+    )
+}
+
+/// Copies a file's URI to the Wayland clipboard as `text/uri-list` using `wl-copy`.
+pub fn copy_file(path: &Path) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    anyhow::ensure!(path.exists(), "{name} is no longer there");
+    wl_copy(
+        "text/uri-list",
+        uri_list(&path).as_bytes(),
+        "wl-copy is needed to copy files (Ctrl+Shift+C copies the path)",
+    )
 }
 
 fn png_bytes(path: &Path) -> Result<Vec<u8>> {
@@ -698,5 +830,57 @@ mod tests {
         assert!(converted.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn uri_list_formats_crlf_and_escapes_special_chars() {
+        assert_eq!(
+            super::uri_list(Path::new("/home/u/My Docs/report #1.pdf")),
+            "file:///home/u/My%20Docs/report%20%231.pdf\r\n"
+        );
+    }
+
+    #[test]
+    fn editor_argv_builds_native_and_flatpak_dir_launches() {
+        let dir = Path::new("/home/u/code/my repo");
+        assert_eq!(
+            super::editor_argv("dev.zed.Zed.desktop", "/usr/bin/zed %U", dir),
+            Some((
+                "Zed".into(),
+                vec!["/usr/bin/zed".into(), "/home/u/code/my repo".into()]
+            ))
+        );
+        assert_eq!(
+            super::editor_argv(
+                "com.visualstudio.code.desktop",
+                "/usr/bin/flatpak run --branch=stable --command=code --file-forwarding com.visualstudio.code @@u %F @@",
+                dir
+            ),
+            Some((
+                "VS Code".into(),
+                vec![
+                    "/usr/bin/flatpak".into(),
+                    "run".into(),
+                    "--branch=stable".into(),
+                    "--command=code".into(),
+                    "--file-forwarding".into(),
+                    "com.visualstudio.code".into(),
+                    "@@".into(),
+                    "/home/u/code/my repo".into(),
+                    "@@".into(),
+                ]
+            ))
+        );
+        assert_eq!(
+            super::editor_argv("", "/usr/bin/cursor", dir),
+            Some((
+                "Cursor".into(),
+                vec!["/usr/bin/cursor".into(), "/home/u/code/my repo".into()]
+            ))
+        );
+        assert_eq!(
+            super::editor_argv("org.kde.kwrite.desktop", "kwrite %U", dir),
+            None
+        );
     }
 }

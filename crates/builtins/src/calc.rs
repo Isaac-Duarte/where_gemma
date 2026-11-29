@@ -49,6 +49,7 @@ impl Provider for Calculator {
                     text: format!("{raw} = {answer}"),
                 },
             }),
+            extra_actions: Vec::new(),
         }]
     }
 }

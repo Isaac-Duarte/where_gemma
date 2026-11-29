@@ -15,7 +15,7 @@ use crate::app::Core;
 use crate::config::{self, Settings};
 use crate::desktop::apps::{self, App as Program};
 use crate::index::filter;
-use crate::index::store::{Hit, Scope};
+use crate::index::store::{FilterFacets, Hit, Scope};
 use crate::plugins::PluginHit;
 use crate::ui::notice::{Notice, notice};
 use crate::ui::preview::{self, Details, Source, file_name};
@@ -23,6 +23,7 @@ use crate::ui::settings_window;
 use crate::ui::theme;
 use where_gemma_plugin::Action;
 
+mod actions;
 mod catalog;
 mod commands;
 mod draw;
@@ -41,6 +42,9 @@ actions!(
         SelectPrev,
         TileLeft,
         TileRight,
+        PrevMatch,
+        NextMatch,
+        ToggleActions,
         Close,
         FindSimilar,
         StepBack,
@@ -105,6 +109,16 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("up", SelectPrev, Some(CONTEXT)),
         KeyBinding::new("ctrl-n", SelectNext, Some(CONTEXT)),
         KeyBinding::new("ctrl-p", SelectPrev, Some(CONTEXT)),
+        KeyBinding::new("alt-left", PrevMatch, Some(FIELD)),
+        KeyBinding::new("alt-left", PrevMatch, Some(CONTEXT)),
+        KeyBinding::new("ctrl-[", PrevMatch, Some(FIELD)),
+        KeyBinding::new("ctrl-[", PrevMatch, Some(CONTEXT)),
+        KeyBinding::new("alt-right", NextMatch, Some(FIELD)),
+        KeyBinding::new("alt-right", NextMatch, Some(CONTEXT)),
+        KeyBinding::new("ctrl-]", NextMatch, Some(FIELD)),
+        KeyBinding::new("ctrl-]", NextMatch, Some(CONTEXT)),
+        KeyBinding::new("ctrl-k", ToggleActions, Some(FIELD)),
+        KeyBinding::new("ctrl-k", ToggleActions, Some(CONTEXT)),
         KeyBinding::new("escape", Close, Some(CONTEXT)),
         KeyBinding::new("tab", FindSimilar, Some(FIELD)),
         KeyBinding::new("backspace", StepBack, Some(FIELD)),
@@ -298,6 +312,8 @@ pub struct Launcher {
     placeholder: String,
     scope: Option<Chip>,
     palette: Option<commands::PaletteState>,
+    facets: FilterFacets,
+    actions_menu: Option<actions::ActionMenu>,
     back: Vec<Step>,
     /// Built-in and external plugin matches, merged at the top of the list.
     builtin_hits: Vec<PluginHit>,
@@ -316,6 +332,7 @@ pub struct Launcher {
     /// The query the current `hits` answer, for highlighting.
     query: String,
     selected: usize,
+    active_match: usize,
     /// The user moved the selection, so it follows that file through new results.
     picked: bool,
     /// They moved it since last typing, so in the grid ← moves it back, not the caret.
@@ -376,9 +393,54 @@ impl Launcher {
         // What was installed or removed since the last look.
         catalog::rescan(cx);
         let plugin_registry = core.plugins.clone();
-        cx.background_executor()
-            .spawn(async move { plugin_registry.reload() })
-            .detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move { plugin_registry.reload() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.plugin_scoped() {
+                    this.search(cx);
+                }
+            });
+        })
+        .detach();
+        let facet_core = core.clone();
+        cx.spawn(async move |this, cx| {
+            let facets = cx
+                .background_executor()
+                .spawn(async move {
+                    let roots = config::get().roots();
+                    facet_core
+                        .store
+                        .conn()
+                        .and_then(|conn| facet_core.store.filter_facets(&conn, &roots))
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.facets = facets;
+                let raw = this.value(cx);
+                let in_val = matches!(
+                    this.palette.as_ref().map(|p| p.mode),
+                    Some(commands::PaletteMode::FilterValue { .. })
+                );
+                if (in_val || this.palette.is_none())
+                    && let Some(pal) = commands::match_palette(
+                        &raw,
+                        this.scope.as_ref(),
+                        &this.core.plugins.list(),
+                        &this.facets,
+                        in_val,
+                    )
+                {
+                    this.palette = Some(pal);
+                    this.clear(cx);
+                    this.selected = 0;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         let scanned = cx.observe_global::<Catalog>(|this, cx| this.list_apps(cx));
         let _ticker = watch(cx, Self::indexing_drawn);
         let height = panel_height(idle_body(&core));
@@ -401,6 +463,8 @@ impl Launcher {
             placeholder: String::new(),
             scope: None,
             palette: None,
+            facets: FilterFacets::default(),
+            actions_menu: None,
             back: Vec::new(),
             builtin_hits: Vec::new(),
             external_hits: Vec::new(),
@@ -413,6 +477,7 @@ impl Launcher {
             by_words: false,
             query: String::new(),
             selected: 0,
+            active_match: 0,
             picked: false,
             stepped: false,
             wanted: None,
@@ -480,6 +545,16 @@ impl Launcher {
     fn hit(&self, ix: usize) -> Option<&Hit> {
         self.hits
             .get(ix.checked_sub(self.plugin_hits.len() + self.apps.len())?)
+    }
+
+    /// The selected file's hit with `active_match` applied (for preview, footer, and Enter).
+    pub(super) fn active_hit(&self, ix: usize) -> Option<Hit> {
+        let hit = self.hit(ix)?;
+        if ix == self.selected {
+            Some(hit.at_match(self.active_match))
+        } else {
+            Some(hit.clone())
+        }
     }
 
     /// What tells a row apart: plugin key, file, or app's desktop entry.
@@ -571,6 +646,15 @@ impl Launcher {
         let moved = ix != self.selected || was.as_deref() != self.path_at(ix);
         self.picked = found.is_some();
         self.selected = ix;
+        if was.as_deref() != self.path_at(ix) {
+            self.active_match = 0;
+        } else if let Some(hit) = self.hit(ix) {
+            if self.active_match >= hit.match_count() {
+                self.active_match = 0;
+            }
+        } else {
+            self.active_match = 0;
+        }
         // Scroll only when the selection moves, so a wheel-scrolled list stays put.
         if moved {
             self.reveal_selected();
@@ -596,6 +680,9 @@ impl Launcher {
     fn pick(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.open_error = None;
         if ix < self.rows() {
+            if self.selected != ix {
+                self.active_match = 0;
+            }
             self.selected = ix;
             self.picked = true;
             self.stepped = true;
@@ -611,8 +698,39 @@ impl Launcher {
         }
     }
 
-    /// ↑ and ↓: the next row of the list, or of the grid.
+    pub(super) fn step_match(&mut self, forward: bool, window: &Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.hit(self.selected) else {
+            return;
+        };
+        let count = hit.match_count();
+        if count <= 1 || self.palette.is_some() || self.actions_menu.is_some() || self.grid_shown()
+        {
+            return;
+        }
+        self.active_match = if forward {
+            (self.active_match + 1) % count
+        } else {
+            (self.active_match + count - 1) % count
+        };
+        self.request(window, cx);
+        self.update_preview();
+        cx.notify();
+    }
+
+    /// ↑ and ↓: the next row of the list, or of the grid, or the open action menu.
     fn vertical(&mut self, down: bool, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.actions_menu {
+            let len = menu.items.len();
+            if len > 0 {
+                menu.selected = if down {
+                    (menu.selected + 1) % len
+                } else {
+                    (menu.selected + len - 1) % len
+                };
+                cx.notify();
+            }
+            return;
+        }
         let ix = match self.grid_shown() {
             true => grid::step(self.names, self.hits.len(), self.selected, down),
             false if down => self.selected + 1,
@@ -668,8 +786,184 @@ impl Launcher {
         .detach();
     }
 
+    fn execute_plugin_action(
+        &mut self,
+        plugin_id: String,
+        item_id: String,
+        secondary: bool,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            Action::Copy { text } => {
+                // Wayland clipboard writes require focus and an input serial, before closing.
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                close(window, cx);
+            }
+            Action::Open { target } => {
+                self.launch_in_bg(window, cx, move || {
+                    crate::desktop::open::launch(&["xdg-open", &target])?;
+                    Ok(None)
+                });
+            }
+            Action::Launch { argv, cwd } => {
+                self.launch_in_bg(window, cx, move || {
+                    crate::desktop::open::launch_in(&argv, cwd.as_deref().map(Path::new))?;
+                    Ok(None)
+                });
+            }
+            Action::Callback => {
+                let core = self.core.clone();
+                self.launch_in_bg(window, cx, move || {
+                    match core.plugins.activate(&plugin_id, &item_id, secondary)? {
+                        Some(Action::Copy { text }) => Ok(Some(text)),
+                        Some(Action::Open { target }) => {
+                            crate::desktop::open::launch(&["xdg-open", &target])?;
+                            Ok(None)
+                        }
+                        Some(Action::Launch { argv, cwd }) => {
+                            crate::desktop::open::launch_in(&argv, cwd.as_deref().map(Path::new))?;
+                            Ok(None)
+                        }
+                        None | Some(Action::Callback) => Ok(None),
+                    }
+                });
+            }
+        }
+    }
+
+    pub(super) fn toggle_actions(&mut self, cx: &mut Context<Self>) {
+        if self.actions_menu.is_some() {
+            self.actions_menu = None;
+            cx.notify();
+            return;
+        }
+        if self.palette.is_some() || self.rows() == 0 {
+            return;
+        }
+        let items = if let Some(ph) = self.plugin_hit(self.selected) {
+            actions::build_plugin_actions(ph)
+        } else if let Some(app) = self.app(self.selected) {
+            actions::build_app_actions(app)
+        } else if let Some(hit) = self.active_hit(self.selected) {
+            let key = (hit.path.clone(), hit.loc.clone());
+            let open_verb = self
+                .details
+                .get(&key)
+                .and_then(Option::as_ref)
+                .map_or_else(|| "Open".to_string(), |d| d.verb.clone());
+            let roots = config::get().roots();
+            actions::build_file_actions(&hit, open_verb, self.core.model_missing, &roots)
+        } else {
+            Vec::new()
+        };
+        if !items.is_empty() {
+            self.actions_menu = Some(actions::ActionMenu { items, selected: 0 });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn run_action_menu(
+        &mut self,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.actions_menu.take() else {
+            return;
+        };
+        let pick = index.unwrap_or(menu.selected);
+        let Some(item) = menu.items.into_iter().nth(pick) else {
+            cx.notify();
+            return;
+        };
+        cx.notify();
+        match item.op {
+            actions::MenuOp::OpenFile { path, loc } => {
+                self.launch_in_bg(window, cx, move || {
+                    crate::desktop::open::open(&path, &loc)?;
+                    Ok(None)
+                });
+            }
+            actions::MenuOp::RevealFile(path) => {
+                self.launch_in_bg(window, cx, move || {
+                    crate::desktop::open::reveal(&path)?;
+                    Ok(None)
+                });
+            }
+            actions::MenuOp::CopyImage(path) => {
+                self.launch_in_bg(window, cx, move || {
+                    crate::desktop::open::copy_image(&path)?;
+                    Ok(None)
+                });
+            }
+            actions::MenuOp::CopyFile(path) => {
+                self.launch_in_bg(window, cx, move || {
+                    crate::desktop::open::copy_file(&path)?;
+                    Ok(None)
+                });
+            }
+            actions::MenuOp::CopyText(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                close(window, cx);
+            }
+            actions::MenuOp::FindSimilar(path) => {
+                self.example(path, window, cx);
+            }
+            actions::MenuOp::ExcludePath(path) => {
+                let core = self.core.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            actions::exclude_from_index(&core, &path)?;
+                            let roots = config::get().roots();
+                            let facets = core
+                                .store
+                                .conn()
+                                .and_then(|c| core.store.filter_facets(&c, &roots))
+                                .unwrap_or_default();
+                            anyhow::Ok(facets)
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |this, _, cx| match res {
+                        Ok(facets) => {
+                            this.facets = facets;
+                            this.search(cx);
+                            cx.notify();
+                        }
+                        Err(e) => {
+                            this.open_error = Some(format!("{e:#}."));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            actions::MenuOp::LaunchApp(app) => {
+                self.launch_in_bg(window, cx, move || {
+                    apps::launch(&app)?;
+                    Ok(None)
+                });
+            }
+            actions::MenuOp::PluginAction {
+                plugin_id,
+                item_id,
+                secondary,
+                action,
+            } => {
+                self.execute_plugin_action(plugin_id, item_id, secondary, action, window, cx);
+            }
+        }
+    }
+
     /// Opens off the UI thread: finding the default app and D-Bus calls can stall.
     fn open_selected(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.actions_menu.is_some() {
+            self.run_action_menu(None, window, cx);
+            return;
+        }
         if self.palette.is_some() {
             self.apply_command(self.selected, window, cx);
             return;
@@ -680,49 +974,13 @@ impl Launcher {
                 false => Some(ph.item.action),
             };
             let Some(action) = action else { return };
-            match action {
-                Action::Copy { text } => {
-                    // Wayland clipboard writes require focus and an input serial, before closing.
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    close(window, cx);
-                }
-                Action::Open { target } => {
-                    self.launch_in_bg(window, cx, move || {
-                        crate::desktop::open::launch(&["xdg-open", &target])?;
-                        Ok(None)
-                    });
-                }
-                Action::Launch { argv } => {
-                    self.launch_in_bg(window, cx, move || {
-                        crate::desktop::open::launch(&argv)?;
-                        Ok(None)
-                    });
-                }
-                Action::Callback => {
-                    let core = self.core.clone();
-                    let (pid, iid) = (ph.plugin_id, ph.item.id);
-                    self.launch_in_bg(window, cx, move || {
-                        match core.plugins.activate(&pid, &iid, reveal)? {
-                            Some(Action::Copy { text }) => Ok(Some(text)),
-                            Some(Action::Open { target }) => {
-                                crate::desktop::open::launch(&["xdg-open", &target])?;
-                                Ok(None)
-                            }
-                            Some(Action::Launch { argv }) => {
-                                crate::desktop::open::launch(&argv)?;
-                                Ok(None)
-                            }
-                            None | Some(Action::Callback) => Ok(None),
-                        }
-                    });
-                }
-            }
+            self.execute_plugin_action(ph.plugin_id, ph.item.id, reveal, action, window, cx);
             return;
         }
         let app = self.app(self.selected).cloned();
         let file = self
-            .hit(self.selected)
-            .map(|hit| (hit.path.clone(), hit.loc.clone()));
+            .active_hit(self.selected)
+            .map(|hit| (hit.path, hit.loc));
         // An app has no folder to show.
         if (app.is_some() && reveal) || (app.is_none() && file.is_none()) {
             return;
@@ -762,14 +1020,18 @@ impl Launcher {
             }
             commands::CommandAction::Filter(tok) => {
                 let next = match mode {
-                    commands::PaletteMode::Leading => tok.to_string(),
+                    commands::PaletteMode::Leading => tok,
                     commands::PaletteMode::Trailing { prefix_end } => {
                         let old = self.value(cx);
                         format!("{}{tok}", old.get(..prefix_end).unwrap_or(""))
                     }
+                    commands::PaletteMode::FilterValue { token_start } => {
+                        let old = self.value(cx);
+                        format!("{}{tok}", old.get(..token_start).unwrap_or(""))
+                    }
                 };
                 self.set_query(next, window, cx);
-                self.search(cx);
+                self.typed(window, cx);
             }
         }
         self.input.update(cx, |input, cx| input.focus(window, cx));
@@ -797,6 +1059,7 @@ impl Launcher {
                 let kept = old.get(..prefix_end).unwrap_or("").trim_end().to_string();
                 self.set_query(kept, window, cx);
             }
+            commands::PaletteMode::FilterValue { .. } => {}
         }
         self.input.update(cx, |input, cx| input.focus(window, cx));
         self.search(cx);
@@ -804,14 +1067,15 @@ impl Launcher {
     }
 
     fn copy_selected(&mut self, path_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.is_some() {
+        if self.palette.is_some() || self.actions_menu.is_some() {
             return;
         }
         if let Some(ph) = self.plugin_hit(self.selected).cloned() {
             let text = match ph.item.action {
                 Action::Copy { text } => text,
                 Action::Open { target } => target,
-                Action::Launch { argv } => argv.join(" "),
+                Action::Launch { cwd: Some(dir), .. } => dir,
+                Action::Launch { argv, .. } => argv.join(" "),
                 Action::Callback => ph.item.title,
             };
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -825,20 +1089,25 @@ impl Launcher {
             close(window, cx);
             return;
         }
-        let Some(hit) = self.hit(self.selected) else {
+        let Some(hit) = self.active_hit(self.selected) else {
             return;
         };
-        let path = hit.path.clone();
-        if !path_only && preview::kind(&path) == preview::Kind::Image {
+        let path = hit.path;
+        if path_only {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                path.to_string_lossy().into_owned(),
+            ));
+            close(window, cx);
+        } else if preview::kind(&path) == preview::Kind::Image {
             self.launch_in_bg(window, cx, move || {
                 crate::desktop::open::copy_image(&path)?;
                 Ok(None)
             });
         } else {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                path.to_string_lossy().into_owned(),
-            ));
-            close(window, cx);
+            self.launch_in_bg(window, cx, move || {
+                crate::desktop::open::copy_file(&path)?;
+                Ok(None)
+            });
         }
     }
 
@@ -987,7 +1256,7 @@ impl Launcher {
     /// Finds or renders the selected hit's preview image, and reads its details, off the UI
     /// thread.
     fn request(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.hit(self.selected) else {
+        let Some(hit) = self.active_hit(self.selected) else {
             return;
         };
         let key = (hit.path.clone(), hit.loc.clone());
@@ -1041,17 +1310,24 @@ impl Launcher {
 
     /// Moves the preview to the selected hit once its image is rendered and decoded.
     fn update_preview(&mut self) {
-        let Some(hit) = self.hit(self.selected).filter(|_| !self.grid_shown()) else {
+        let Some(hit) = self
+            .active_hit(self.selected)
+            .filter(|_| !self.grid_shown())
+        else {
             self.shown = None;
             return;
         };
         let key = (hit.path.clone(), hit.loc.clone());
         let thumb = self.thumbs.get(&key).cloned().flatten();
         let source = self.source(self.selected);
+        let text_only = matches!(
+            preview::kind(&hit.path),
+            preview::Kind::Code | preview::Kind::Lines | preview::Kind::Doc
+        );
         if let Some(image) = thumb {
-            self.shown = Some((hit.clone(), source, image));
-        } else if self.shown.is_none() {
-            self.shown = Some((hit.clone(), source, None));
+            self.shown = Some((hit, source, image));
+        } else if text_only || self.shown.is_none() {
+            self.shown = Some((hit, source, None));
         }
     }
 }

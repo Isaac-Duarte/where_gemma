@@ -75,9 +75,12 @@ Settings pages, power actions and window switching are KRunner things where-gemm
 - **Built-in calculator (`=` / `calc:`):** math, percentages (`18% of 240`),
   hex/binary/octal literals (`0x1a00`, `255 to hex`), and unit conversions (`42 lb to kg`,
   `72 F to C`, `1 GiB to MiB`, `1.5 h to min`) work directly as you type or behind `=` / `calc:`.
-  `Enter` copies the answer; `Ctrl+Enter` copies the full equation. Built-ins live in
-  `crates/builtins/` (`where-gemma-builtins`) and implement the shared `where-gemma-plugin`
-  (`crates/plugin-api/`) protocol.
+  `Enter` copies the answer; `Ctrl+Enter` copies the full equation.
+- **Git repository switcher (`repo:` / `repos:` / `r:`):** lists git repositories and worktrees
+  under your indexed folders with branch, remote, and latest commit. `Enter` opens the repo in
+  your editor; `Ctrl+Enter` opens a terminal there; `Ctrl+K` offers folder, path, and remote URL
+  actions. Built-ins live in `crates/builtins/` (`where-gemma-builtins`) and implement the shared
+  `where-gemma-plugin` (`crates/plugin-api/`) protocol.
 - **External plugins:** drop a directory under `~/.config/where-gemma/plugins/<name>/` with a
   `plugin.toml` (`name`, `prefixes`, optional `unscoped = true`, `mode = "worker"` or `"oneshot"`,
   `exec = [...]`, optional `timeout_ms`) and an executable speaking NDJSON lines over stdio.
@@ -199,6 +202,7 @@ where-gemma search "dentist invoice from last spring"
 where-gemma search "code: retry with exponential backoff"
 where-gemma search "images: dog on a beach"   # up to 200 for images: and video:, else 40
 where-gemma search "p: fire"  # installed apps, without the model or index; "p:" lists them all
+where-gemma search "r: gemma" # git repositories under indexed folders ("r:" lists all)
 where-gemma search "= 1280 * 1.75"  # built-in calculator & unit conversions (or any plugin prefix)
 where-gemma eval [DIR]       # recall@1/@5, MRR over DIR/corpus + DIR/queries.tsv (default evals/)
 ```
@@ -224,14 +228,16 @@ nothing wrong the bar is just the field; while indexing, paused or waiting it sa
 | `↑/↓`, `Ctrl+P/N` | Select; in the grid, by row |
 | `←/→` | In the grid with the caret at the end of the text: next or previous tile (`←` only once you have moved the selection since typing). Otherwise they move the caret |
 | Click | Open; in the grid, select (double-click opens) |
-| `Enter` | Open, at the match when the app can; on an app, launch it |
+| `Enter` | Open, at the match (or stepped match) when the app can; on an app, launch it |
 | `Ctrl+Enter` | Show the file in Dolphin |
-| `Ctrl+C` / `Ctrl+Shift+C` | Copy image (for image files) or file path (`Ctrl+Shift+C` always copies the path) |
+| `Ctrl+K` | Actions menu (*Copy file*, *Copy matched passage*, *Copy path*, *Find similar*, *Exclude from index*) |
+| `Alt+←/→`, `Ctrl+[/]` | Step through top matching pages, lines, or timestamps in the selected file (or click `<` / `>`) |
+| `Ctrl+C` / `Ctrl+Shift+C` | Copy image (for image files) or copy file (`text/uri-list`); `Ctrl+Shift+C` always copies the path |
 | `Ctrl+V` | Paste a clipboard image (or file) to search for visually similar files |
 | `Tab` | Files similar to the selected one (or autofill in the `:` palette) |
 | `:` (or click `:`) | Command & prefix palette with clickable examples; `:` mid-query autofills filters |
-| `ext:`/`type:`, `in:`, `last:`, `after:`, `before:` | Inline filters (e.g. `ext:pdf,md in:"My Notes" last:7d after:2025-01-01`); filter-only queries list newest first without the GPU |
-| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:` | At the start: search only that (becomes a chip) |
+| `ext:`/`type:`, `-ext:`/`-type:`, `in:`, `-in:`, `last:`, `after:`, `before:` | Inline filters and exclusions with live value autofill (e.g. `ext:pdf,md -in:archive last:7d`); filter-only queries list newest first without the GPU |
+| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:`, `repo:` `r:` | At the start: search only that (becomes a chip) |
 | `Backspace` on an empty field | Remove the chip, back to the search before |
 | `Esc` | Dismiss palette, remove the chip, else close |
 

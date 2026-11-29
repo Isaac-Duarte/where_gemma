@@ -6,7 +6,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Chip, LIST_W, Launcher, ROW_H};
-use crate::index::store::Scope;
+use crate::index::filter;
+use crate::index::store::{FilterFacets, Scope};
 use crate::plugins::PluginInfo;
 use crate::ui::launcher::draw::band;
 use crate::ui::theme::{self, Palette, RADIUS_ROW, palette};
@@ -16,6 +17,7 @@ pub(super) enum CommandGroup {
     Scope,
     Filter,
     Plugin,
+    Suggestion,
 }
 
 impl CommandGroup {
@@ -24,6 +26,7 @@ impl CommandGroup {
             Self::Scope => "Scopes",
             Self::Filter => "Filters",
             Self::Plugin => "Plugins",
+            Self::Suggestion => "Suggestions",
         }
     }
 }
@@ -36,7 +39,7 @@ pub(super) enum CommandAction {
         name: String,
         prefix: String,
     },
-    Filter(&'static str),
+    Filter(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +60,7 @@ pub(super) struct Command {
 pub(super) enum PaletteMode {
     Leading,
     Trailing { prefix_end: usize },
+    FilterValue { token_start: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,13 +70,27 @@ pub(super) struct PaletteState {
     pub(super) commands: Vec<Command>,
 }
 
+const LAST_PRESETS: [(&str, &str); 8] = [
+    ("1h", "Modified in the last hour"),
+    ("24h", "Modified in the last 24 hours"),
+    ("3d", "Modified in the last 3 days"),
+    ("7d", "Modified in the last 7 days"),
+    ("14d", "Modified in the last 2 weeks"),
+    ("30d", "Modified in the last 30 days"),
+    ("90d", "Modified in the last 3 months"),
+    ("1y", "Modified in the last year"),
+];
+
 /// Returns `Some(PaletteState)` when the launcher input is in command/autofill mode:
 /// - Leading `:` shows scopes, filters, and plugins (even with 0 matches, so `:zzz` won't search).
 /// - Trailing `:` after whitespace suggests filters (`:la` -> `last:`), falling through when none match.
+/// - Trailing active filter (`ext:`, `in:`, `-ext:`, `-in:`, `last:`) suggests matching values.
 pub(super) fn match_palette(
     input: &str,
     scope: Option<&Chip>,
     plugins: &[PluginInfo],
+    facets: &FilterFacets,
+    was_value_palette: bool,
 ) -> Option<PaletteState> {
     let trimmed = input.trim_start();
     if let Some(rest) = trimmed.strip_prefix(':') {
@@ -96,21 +114,235 @@ pub(super) fn match_palette(
         return None;
     }
 
-    let (ws_idx, ws_ch) = input.char_indices().rfind(|(_, c)| c.is_whitespace())?;
-    let prefix_end = ws_idx + ws_ch.len_utf8();
-    let tail = &input[prefix_end..];
-    let after = tail.strip_prefix(':')?;
-    let q = after.to_lowercase();
-    let all = catalog(plugins, true);
-    let commands = filter_commands(all, &q, true, true);
-    if commands.is_empty() {
-        return None;
+    let (token_start, tail) = trailing_token(input);
+    if let Some(after) = tail.strip_prefix(':') {
+        let q = after.to_lowercase();
+        let all = catalog(plugins, true);
+        let commands = filter_commands(all, &q, true, true);
+        if commands.is_empty() {
+            return None;
+        }
+        return Some(PaletteState {
+            mode: PaletteMode::Trailing {
+                prefix_end: token_start,
+            },
+            filter_text: q,
+            commands,
+        });
     }
-    Some(PaletteState {
-        mode: PaletteMode::Trailing { prefix_end },
-        filter_text: q,
-        commands,
-    })
+
+    match_filter_value(token_start, tail, facets, was_value_palette)
+}
+
+/// Returns `(token_start, tail)` for the trailing token under the caret (assuming end of input).
+/// Returns `(input.len(), "")` if the input ends with whitespace outside quotes.
+fn trailing_token(input: &str) -> (usize, &str) {
+    let mut start = 0;
+    let mut in_token = false;
+    let mut quoted = false;
+    for (idx, ch) in input.char_indices() {
+        if ch == '"' {
+            if !in_token {
+                start = idx;
+                in_token = true;
+            }
+            quoted = !quoted;
+        } else if ch.is_whitespace() && !quoted {
+            in_token = false;
+            start = idx + ch.len_utf8();
+        } else if !in_token {
+            start = idx;
+            in_token = true;
+        }
+    }
+    if in_token {
+        (start, &input[start..])
+    } else {
+        (input.len(), "")
+    }
+}
+
+fn match_filter_value(
+    token_start: usize,
+    tail: &str,
+    facets: &FilterFacets,
+    was_value_palette: bool,
+) -> Option<PaletteState> {
+    let (raw_key, rest) = tail.split_once(':')?;
+    let neg = raw_key.starts_with('-');
+    let bare = raw_key.strip_prefix('-').unwrap_or(raw_key);
+    let key_lower = bare.to_ascii_lowercase();
+
+    if matches!(key_lower.as_str(), "ext" | "type") {
+        let (prev_list, raw_partial) = match rest.rsplit_once(',') {
+            Some((prev, part)) => (format!("{prev},"), part),
+            None => (String::new(), rest),
+        };
+        let partial = raw_partial.trim_start_matches('.').to_lowercase();
+        if !partial.is_empty() && !was_value_palette {
+            return None;
+        }
+        let already: Vec<String> = prev_list
+            .split(',')
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let mut ranked: Vec<(u8, usize, &str, usize)> = facets
+            .exts
+            .iter()
+            .enumerate()
+            .filter(|(_, (ext, _))| !already.contains(ext))
+            .filter_map(|(i, (ext, count))| {
+                let tier = if partial.is_empty() || ext.starts_with(&partial) {
+                    0
+                } else if ext.contains(&partial) {
+                    1
+                } else {
+                    return None;
+                };
+                Some((tier, i, ext.as_str(), *count))
+            })
+            .collect();
+        ranked.sort_by_key(|(tier, i, _, _)| (*tier, *i));
+        let exact_sole = ranked.len() == 1 && !partial.is_empty() && ranked[0].2 == partial;
+        if ranked.is_empty() || exact_sole {
+            return None;
+        }
+        let commands = ranked
+            .into_iter()
+            .take(15)
+            .map(|(_, _, ext, count)| {
+                let token = format!("{raw_key}:{prev_list}{ext}");
+                Command {
+                    id: format!("val:{token}"),
+                    group: CommandGroup::Suggestion,
+                    title: format!(".{ext}"),
+                    prefix: token.clone(),
+                    aliases: Vec::new(),
+                    summary: format!("{count} indexed files"),
+                    detail: format!(
+                        "Prefill {token} (comma-separate values like ext:pdf,md to match multiple types)."
+                    ),
+                    examples: Vec::new(),
+                    icon: IconName::Tag,
+                    action: CommandAction::Filter(format!("{token} ")),
+                }
+            })
+            .collect();
+        return Some(PaletteState {
+            mode: PaletteMode::FilterValue { token_start },
+            filter_text: partial,
+            commands,
+        });
+    }
+
+    if key_lower == "in" {
+        if rest.starts_with('"') && rest.len() > 1 && rest.ends_with('"') {
+            return None;
+        }
+        let partial = rest.strip_prefix('"').unwrap_or(rest).to_lowercase();
+        if !partial.is_empty() && !was_value_palette {
+            return None;
+        }
+        let mut ranked: Vec<(u8, usize, &str, usize)> = facets
+            .folders
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (folder, count))| {
+                let lower = folder.to_lowercase();
+                let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+                let tier = if partial.is_empty()
+                    || lower.starts_with(&partial)
+                    || leaf.starts_with(&partial)
+                {
+                    0
+                } else if lower.contains(&partial) {
+                    1
+                } else {
+                    return None;
+                };
+                Some((tier, i, folder.as_str(), *count))
+            })
+            .collect();
+        ranked.sort_by_key(|(tier, i, _, _)| (*tier, *i));
+        let exact_sole =
+            ranked.len() == 1 && !partial.is_empty() && ranked[0].2.to_lowercase() == partial;
+        if ranked.is_empty() || exact_sole {
+            return None;
+        }
+        let commands = ranked
+            .into_iter()
+            .take(15)
+            .map(|(_, _, folder, count)| {
+                let formatted = if folder.contains(char::is_whitespace) {
+                    format!("\"{folder}\"")
+                } else {
+                    folder.to_string()
+                };
+                let token = format!("{raw_key}:{formatted}");
+                Command {
+                    id: format!("val:{token}"),
+                    group: CommandGroup::Suggestion,
+                    title: folder.to_string(),
+                    prefix: String::new(),
+                    aliases: Vec::new(),
+                    summary: format!("{count} indexed files"),
+                    detail: format!(
+                        "{} files inside {folder}.",
+                        if neg { "Exclude" } else { "Limit to" }
+                    ),
+                    examples: Vec::new(),
+                    icon: if neg { IconName::Ban } else { IconName::Folder },
+                    action: CommandAction::Filter(format!("{token} ")),
+                }
+            })
+            .collect();
+        return Some(PaletteState {
+            mode: PaletteMode::FilterValue { token_start },
+            filter_text: partial,
+            commands,
+        });
+    }
+
+    if !neg && key_lower == "last" {
+        let partial = rest.to_lowercase();
+        if !partial.is_empty() && (!was_value_palette || filter::is_valid_last(&partial)) {
+            return None;
+        }
+        let commands: Vec<Command> = LAST_PRESETS
+            .iter()
+            .filter(|(preset, desc)| {
+                partial.is_empty()
+                    || preset.starts_with(&partial)
+                    || desc.to_lowercase().contains(&partial)
+            })
+            .map(|(preset, desc)| {
+                let token = format!("last:{preset}");
+                Command {
+                    id: format!("val:{token}"),
+                    group: CommandGroup::Suggestion,
+                    title: token.clone(),
+                    prefix: String::new(),
+                    aliases: Vec::new(),
+                    summary: (*desc).to_string(),
+                    detail: format!("{desc} (units: h, d, w, m, y)."),
+                    examples: Vec::new(),
+                    icon: IconName::Clock,
+                    action: CommandAction::Filter(format!("{token} ")),
+                }
+            })
+            .collect();
+        if commands.is_empty() {
+            return None;
+        }
+        return Some(PaletteState {
+            mode: PaletteMode::FilterValue { token_start },
+            filter_text: partial,
+            commands,
+        });
+    }
+
+    None
 }
 
 fn filter_commands(
@@ -141,6 +373,7 @@ fn group_bucket(group: CommandGroup, filters_first: bool) -> u8 {
         (CommandGroup::Scope, false) => 0,
         (CommandGroup::Filter, false) => 1,
         (CommandGroup::Plugin, _) => 2,
+        (CommandGroup::Suggestion, _) => 3,
     }
 }
 
@@ -252,7 +485,19 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
                 ("ext:md,txt notes".into(), "Markdown or text notes".into()),
             ],
             icon: IconName::Tag,
-            action: CommandAction::Filter("ext:"),
+            action: CommandAction::Filter("ext:".into()),
+        },
+        Command {
+            id: "filter:not_ext".into(),
+            group: CommandGroup::Filter,
+            title: "Exclude type".into(),
+            prefix: "-ext:".into(),
+            aliases: vec!["-type:".into()],
+            summary: "Exclude file extensions".into(),
+            detail: "Drop files matching any listed extension (comma-separated).".into(),
+            examples: vec![("invoice -ext:csv".into(), "Invoices excluding CSVs".into())],
+            icon: IconName::Tag,
+            action: CommandAction::Filter("-ext:".into()),
         },
         Command {
             id: "filter:in".into(),
@@ -267,7 +512,19 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
                 ("invoice in:taxes".into(), "Semantic search inside taxes".into()),
             ],
             icon: IconName::Folder,
-            action: CommandAction::Filter("in:"),
+            action: CommandAction::Filter("in:".into()),
+        },
+        Command {
+            id: "filter:not_in".into(),
+            group: CommandGroup::Filter,
+            title: "Exclude folder".into(),
+            prefix: "-in:".into(),
+            aliases: Vec::new(),
+            summary: "Exclude matching path".into(),
+            detail: "Skip files whose path contains the substring. Wrap paths with spaces in quotes.".into(),
+            examples: vec![("invoice -in:archive".into(), "Invoices outside archive folders".into())],
+            icon: IconName::Ban,
+            action: CommandAction::Filter("-in:".into()),
         },
         Command {
             id: "filter:last".into(),
@@ -282,7 +539,7 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
                 ("last:24h ext:rs".into(), "Rust files edited today".into()),
             ],
             icon: IconName::Clock,
-            action: CommandAction::Filter("last:"),
+            action: CommandAction::Filter("last:".into()),
         },
         Command {
             id: "filter:after".into(),
@@ -297,7 +554,7 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
                 ("tax after:2024 before:2025".into(), "Tax files from 2024".into()),
             ],
             icon: IconName::Calendar,
-            action: CommandAction::Filter("after:"),
+            action: CommandAction::Filter("after:".into()),
         },
         Command {
             id: "filter:before".into(),
@@ -309,7 +566,7 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             detail: "Keep files modified before YYYY, YYYY-MM, or YYYY-MM-DD (UTC midnight).".into(),
             examples: vec![("before:2024-01-01 ext:pdf".into(), "Older PDFs before 2024".into())],
             icon: IconName::Calendar,
-            action: CommandAction::Filter("before:"),
+            action: CommandAction::Filter("before:".into()),
         },
     ];
 
@@ -334,6 +591,26 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
                         ("= 255 to hex".into(), "Base conversion".into()),
                     ],
                     icon: IconName::Calculator,
+                    action: CommandAction::Plugin {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        prefix,
+                    },
+                }
+            } else if p.id == "repo" {
+                Command {
+                    id: format!("plugin:{}", p.id),
+                    group: CommandGroup::Plugin,
+                    title: p.name.clone(),
+                    prefix: prefix.clone(),
+                    aliases,
+                    summary: "Switch to a git repository".into(),
+                    detail: "Browse git repositories under your indexed folders. Enter opens the repo in your editor; Ctrl+Enter opens a terminal there.".into(),
+                    examples: vec![
+                        ("r:".into(), "List recent git repositories".into()),
+                        ("repo: where".into(), "Filter repositories by name".into()),
+                    ],
+                    icon: IconName::FolderGit,
                     action: CommandAction::Plugin {
                         id: p.id.clone(),
                         name: p.name.clone(),
@@ -532,7 +809,9 @@ impl Launcher {
                     .text_color(p.ink2)
                     .children(
                         [
-                            ("Ctrl C", "Copy image / path"),
+                            ("Ctrl K", "Actions"),
+                            ("Alt ←/→", "Cycle matches"),
+                            ("Ctrl C", "Copy image / file"),
                             ("Ctrl Shift C", "Copy path"),
                             ("Ctrl V", "Similar to clipboard image"),
                             ("Tab", "Similar files"),
@@ -676,7 +955,7 @@ mod tests {
     use super::{
         CommandAction, CommandGroup, PaletteMode, PaletteState, match_palette, palette_child_index,
     };
-    use crate::index::store::Scope;
+    use crate::index::store::{FilterFacets, Scope};
     use crate::plugins::PluginInfo;
     use crate::ui::launcher::Chip;
 
@@ -690,6 +969,13 @@ mod tests {
                 builtin: true,
             },
             PluginInfo {
+                id: "repo".into(),
+                name: "Repositories".into(),
+                prefixes: vec!["repo:".into(), "repos:".into(), "r:".into()],
+                unscoped: false,
+                builtin: true,
+            },
+            PluginInfo {
                 id: "quick-uuid".into(),
                 name: "Quick UUID".into(),
                 prefixes: vec!["uuid:".into()],
@@ -699,37 +985,59 @@ mod tests {
         ]
     }
 
+    fn facets() -> FilterFacets {
+        FilterFacets {
+            folders: vec![
+                ("Documents".into(), 20),
+                ("My Notes".into(), 12),
+                ("code/personal/where_gemma".into(), 8),
+            ],
+            exts: vec![("pdf".into(), 15), ("png".into(), 9), ("md".into(), 6)],
+        }
+    }
+
     #[test]
     fn leading_colon_lists_scopes_filters_and_plugins_and_handles_misses() {
-        let pal = match_palette(":", None, &plugins()).unwrap();
+        let f = FilterFacets::default();
+        let pal = match_palette(":", None, &plugins(), &f, false).unwrap();
         assert_eq!(pal.mode, PaletteMode::Leading);
         assert!(pal.commands.iter().any(|c| c.id == "scope:code"));
         assert!(pal.commands.iter().any(|c| c.id == "filter:ext"));
+        assert!(pal.commands.iter().any(|c| c.id == "filter:not_ext"));
+        assert!(pal.commands.iter().any(|c| c.id == "filter:not_in"));
         assert!(pal.commands.iter().any(|c| c.id == "plugin:calc"));
+        assert!(pal.commands.iter().any(|c| c.id == "plugin:repo"));
         assert!(pal.commands.iter().any(|c| c.id == "plugin:quick-uuid"));
 
         // Non-matching `:zzz` stays in Leading mode with 0 commands instead of searching files.
-        let miss = match_palette(":zzz", None, &plugins()).unwrap();
+        let miss = match_palette(":zzz", None, &plugins(), &f, false).unwrap();
         assert_eq!(miss.mode, PaletteMode::Leading);
         assert!(miss.commands.is_empty());
     }
 
     #[test]
     fn leading_colon_ranks_prefixes_and_puts_filters_first_when_scoped() {
-        let unscoped = match_palette(":", None, &plugins()).unwrap();
+        let f = FilterFacets::default();
+        let unscoped = match_palette(":", None, &plugins(), &f, false).unwrap();
         assert_eq!(unscoped.commands[0].group, CommandGroup::Scope);
 
-        let scoped = match_palette(":", Some(&Chip::Only(Scope::Code)), &plugins()).unwrap();
+        let scoped =
+            match_palette(":", Some(&Chip::Only(Scope::Code)), &plugins(), &f, false).unwrap();
         assert_eq!(scoped.commands[0].group, CommandGroup::Filter);
 
-        let ext = match_palette(":ex", None, &plugins()).unwrap();
+        let ext = match_palette(":ex", None, &plugins(), &f, false).unwrap();
         assert_eq!(ext.commands[0].prefix, "ext:");
-        assert_eq!(ext.commands[0].action, CommandAction::Filter("ext:"));
+        assert_eq!(ext.commands[0].action, CommandAction::Filter("ext:".into()));
+
+        let neg = match_palette(":-in", None, &plugins(), &f, false).unwrap();
+        assert_eq!(neg.commands[0].prefix, "-in:");
+        assert_eq!(neg.commands[0].action, CommandAction::Filter("-in:".into()));
     }
 
     #[test]
     fn trailing_colon_autofills_filters_only_and_falls_through_on_non_filters() {
-        let pal = match_palette("invoice :la", None, &plugins()).unwrap();
+        let f = FilterFacets::default();
+        let pal = match_palette("invoice :la", None, &plugins(), &f, false).unwrap();
         assert_eq!(
             pal.mode,
             PaletteMode::Trailing {
@@ -739,17 +1047,30 @@ mod tests {
         assert_eq!(pal.commands.len(), 1);
         assert_eq!(pal.commands[0].prefix, "last:");
 
-        let bare = match_palette("invoice :", Some(&Chip::Only(Scope::Code)), &plugins()).unwrap();
+        let bare = match_palette(
+            "invoice :",
+            Some(&Chip::Only(Scope::Code)),
+            &plugins(),
+            &f,
+            false,
+        )
+        .unwrap();
         assert!(
             bare.commands
                 .iter()
                 .all(|c| c.group == CommandGroup::Filter)
         );
-        assert_eq!(bare.commands.len(), 5);
+        assert_eq!(bare.commands.len(), 7);
 
         // Literal `:` tokens that don't match a filter fall through to normal search.
         assert_eq!(
-            match_palette(":hover", Some(&Chip::Only(Scope::Code)), &plugins()),
+            match_palette(
+                ":hover",
+                Some(&Chip::Only(Scope::Code)),
+                &plugins(),
+                &f,
+                false
+            ),
             Some(PaletteState {
                 mode: PaletteMode::Leading,
                 filter_text: "hover".into(),
@@ -757,14 +1078,93 @@ mod tests {
             })
         );
         assert_eq!(
-            match_palette("css :hover", Some(&Chip::Only(Scope::Code)), &plugins()),
+            match_palette(
+                "css :hover",
+                Some(&Chip::Only(Scope::Code)),
+                &plugins(),
+                &f,
+                false
+            ),
             None
         );
         // Programs/plugin scopes don't offer file filters on trailing `:`.
         assert_eq!(
-            match_palette("term :ex", Some(&Chip::Only(Scope::Programs)), &plugins()),
+            match_palette(
+                "term :ex",
+                Some(&Chip::Only(Scope::Programs)),
+                &plugins(),
+                &f,
+                false
+            ),
             None
         );
+    }
+
+    #[test]
+    fn filter_value_autofill_handles_ext_in_negations_quotes_and_last() {
+        let f = facets();
+        // Opening `ext:` suggests extensions sorted by count.
+        let pal = match_palette("invoice ext:", None, &plugins(), &f, false).unwrap();
+        assert_eq!(
+            pal.mode,
+            PaletteMode::FilterValue {
+                token_start: "invoice ".len()
+            }
+        );
+        assert_eq!(pal.commands[0].group, CommandGroup::Suggestion);
+        assert_eq!(
+            pal.commands[0].action,
+            CommandAction::Filter("ext:pdf ".into())
+        );
+
+        // While already in value palette, typing `p` filters to pdf/png; finishing `pdf` closes.
+        let narrowed = match_palette("invoice ext:p", None, &plugins(), &f, true).unwrap();
+        assert_eq!(narrowed.commands.len(), 2);
+        assert_eq!(
+            match_palette("invoice ext:pdf", None, &plugins(), &f, true),
+            None
+        );
+        // Pre-filled example or `find` does not re-open on partial values.
+        assert_eq!(
+            match_palette("invoice ext:p", None, &plugins(), &f, false),
+            None
+        );
+
+        // Comma chaining opens fresh suggestions excluding already picked types.
+        let chained = match_palette("ext:pdf,", None, &plugins(), &f, false).unwrap();
+        assert_eq!(chained.commands.len(), 2);
+        assert_eq!(
+            chained.commands[0].action,
+            CommandAction::Filter("ext:pdf,png ".into())
+        );
+
+        // `-in:` quotes folders containing spaces and supports mid-quote typing.
+        let neg_in = match_palette("invoice -in:\"My ", None, &plugins(), &f, true).unwrap();
+        assert_eq!(
+            neg_in.mode,
+            PaletteMode::FilterValue {
+                token_start: "invoice ".len()
+            }
+        );
+        assert_eq!(
+            neg_in.commands[0].action,
+            CommandAction::Filter("-in:\"My Notes\" ".into())
+        );
+        // Closing quote dismisses the suggestions.
+        assert_eq!(
+            match_palette("invoice -in:\"My Notes\"", None, &plugins(), &f, true),
+            None
+        );
+
+        // `last:` offers presets while incomplete and closes once a valid duration is typed.
+        let last_open = match_palette("last:", None, &plugins(), &f, false).unwrap();
+        assert_eq!(last_open.commands[0].title, "last:1h");
+        let last_sub = match_palette("last:7", None, &plugins(), &f, true).unwrap();
+        assert_eq!(
+            last_sub.commands[0].action,
+            CommandAction::Filter("last:7d ".into())
+        );
+        assert_eq!(match_palette("last:7d", None, &plugins(), &f, true), None);
     }
 
     #[test]

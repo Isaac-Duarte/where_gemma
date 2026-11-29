@@ -21,6 +21,7 @@ impl Launcher {
     ) -> AnyElement {
         let bundled = match icon {
             "calculator" => Some(IconName::Calculator),
+            "folder-git" => Some(IconName::FolderGit),
             "terminal" => Some(IconName::Terminal),
             "command" => Some(IconName::Command),
             "puzzle" => Some(IconName::Puzzle),

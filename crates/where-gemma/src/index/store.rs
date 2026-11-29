@@ -29,6 +29,8 @@ const CHUNK_SQL: &str = "SELECT f.path, c.loc, c.text, c.vec, f.code, f.mtime FR
 /// Best chunks this close are copies of one document (measured: copies ~0.99,
 /// related-but-different files ~0.81-0.85, unrelated files <0.77).
 const DUPLICATE_COS: f32 = 0.95;
+/// Top matching locations kept per file for stepping in the preview pane.
+const MAX_MATCHES: usize = 5;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -133,6 +135,19 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Match {
+    pub loc: String,
+    pub text: String,
+    pub score: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterFacets {
+    pub folders: Vec<(String, usize)>,
+    pub exts: Vec<(String, usize)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub path: PathBuf,
@@ -143,6 +158,24 @@ pub struct Hit {
     pub mtime: i64,
     /// Lower-ranked files whose best chunk is a near-copy of this one's.
     pub similar: Vec<PathBuf>,
+    /// Top matching locations in this file (best first); empty when there is only one unranked hit.
+    pub matches: Vec<Match>,
+}
+
+impl Hit {
+    pub fn match_count(&self) -> usize {
+        self.matches.len().max(1)
+    }
+
+    pub fn at_match(&self, idx: usize) -> Self {
+        let mut out = self.clone();
+        if let Some(m) = self.matches.get(idx) {
+            out.loc = m.loc.clone();
+            out.text = m.text.clone();
+            out.score = m.score;
+        }
+        out
+    }
 }
 
 /// What `quick` found, one hit per file.
@@ -324,20 +357,44 @@ impl Store {
         k: usize,
     ) -> Result<Quick> {
         let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
-        let mut seen = HashSet::new();
         let within = self.allowed_ids(conn, scope, filter)?;
-        let mut words: Vec<Hit> = fts(conn, query, true, within.as_ref())?
+        let mut pos_by_path: HashMap<PathBuf, usize> = HashMap::new();
+        let mut words: Vec<Hit> = Vec::new();
+        for c in fts(conn, query, true, within.as_ref())?
             .into_iter()
             .filter_map(|id| chunk(&mut stmt, id))
             .filter(|c| {
                 scope.holds(Scope::of(&c.hit.path, c.code))
                     && filter.matches(&c.hit.path, c.hit.mtime)
             })
-            .map(|c| c.hit)
             // A picture's or recording's text is only its name, which `named` matches itself.
-            .filter(|h| h.path.file_name() != Some(h.text.as_ref()))
-            .filter(|h| seen.insert(h.path.clone()))
-            .collect();
+            .filter(|c| c.hit.path.file_name() != Some(c.hit.text.as_ref()))
+        {
+            let hit = c.hit;
+            if let Some(&idx) = pos_by_path.get(&hit.path) {
+                let existing = &mut words[idx];
+                if extract::modality(&existing.path) != Some(Modality::Image)
+                    && existing.matches.len() < MAX_MATCHES
+                    && !existing.matches.iter().any(|m| m.loc == hit.loc)
+                {
+                    existing.matches.push(Match {
+                        loc: hit.loc,
+                        text: hit.text,
+                        score: hit.score,
+                    });
+                }
+            } else {
+                let idx = words.len();
+                let mut first_hit = hit;
+                first_hit.matches.push(Match {
+                    loc: first_hit.loc.clone(),
+                    text: first_hit.text.clone(),
+                    score: first_hit.score,
+                });
+                pos_by_path.insert(first_hit.path.clone(), idx);
+                words.push(first_hit);
+            }
+        }
         let mut first =
             conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
         let names = named(conn, query, scope, filter)?
@@ -345,7 +402,15 @@ impl Store {
             .take(k)
             .filter_map(|(file, path)| {
                 if let Some(i) = words.iter().position(|h| h.path == path) {
-                    return Some(words.remove(i));
+                    let removed = words.remove(i);
+                    for (j, idx) in pos_by_path.iter_mut() {
+                        let _ = j;
+                        if *idx > i {
+                            *idx -= 1;
+                        }
+                    }
+                    pos_by_path.remove(&path);
+                    return Some(removed);
                 }
                 let id = first.query_row([file], |r| r.get(0)).ok()?;
                 let mut hit = chunk(&mut stmt, id)?.hit;
@@ -355,6 +420,50 @@ impl Store {
             .collect();
         words.truncate(k);
         Ok(Quick { names, words })
+    }
+
+    /// Collects common folders and extensions present in the index for value autofill.
+    pub fn filter_facets(&self, conn: &Connection, roots: &[PathBuf]) -> Result<FilterFacets> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        let mut ext_counts: HashMap<String, usize> = HashMap::new();
+        let mut dir_counts: HashMap<String, usize> = HashMap::new();
+        let mut stmt = conn.prepare_cached("SELECT path FROM files")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let raw: String = r.get(0)?;
+            let path = Path::new(&raw);
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                let ext = ext.to_ascii_lowercase();
+                if (1..=12).contains(&ext.len()) {
+                    *ext_counts.entry(ext).or_default() += 1;
+                }
+            }
+            if let Some(parent) = path.parent() {
+                let comps = relative_dir_components(parent, home.as_deref(), roots);
+                if let Some(c0) = comps.first() {
+                    *dir_counts.entry(c0.clone()).or_default() += 1;
+                }
+                if comps.len() >= 2 {
+                    *dir_counts
+                        .entry(format!("{}/{}", comps[0], comps[1]))
+                        .or_default() += 1;
+                }
+                if comps.len() == 3 {
+                    *dir_counts
+                        .entry(format!("{}/{}/{}", comps[0], comps[1], comps[2]))
+                        .or_default() += 1;
+                }
+            }
+        }
+        let mut exts: Vec<(String, usize)> = ext_counts.into_iter().collect();
+        exts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        exts.truncate(40);
+        let mut folders: Vec<(String, usize)> = dir_counts.into_iter().collect();
+        folders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        folders.truncate(80);
+        Ok(FilterFacets { folders, exts })
     }
 
     /// Files matching `scope` and `filter`, newest first, without invoking the model.
@@ -488,9 +597,19 @@ impl Store {
             name_hits.insert(path);
         }
 
-        let mut best: HashMap<PathBuf, (Hit, Vec<f32>)> = HashMap::new();
+        struct Candidate {
+            hit: Hit,
+            best_vec: Vec<f32>,
+            matches: Vec<Match>,
+        }
+
+        let mut best: HashMap<PathBuf, Candidate> = HashMap::new();
+        let mut seen_ids = HashSet::new();
         let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
         for id in ids {
+            if !seen_ids.insert(id) {
+                continue;
+            }
             let Some(Chunk {
                 mut hit,
                 vec,
@@ -514,11 +633,57 @@ impl Store {
             }
             let vec = from_blob(&vec);
             hit.score = dot(query_vec, &vec) + boost;
-            if best.get(&hit.path).is_none_or(|(h, _)| hit.score > h.score) {
-                best.insert(hit.path.clone(), (hit, vec));
+            let is_image = extract::modality(&hit.path) == Some(Modality::Image);
+            match best.get_mut(&hit.path) {
+                Some(cand) => {
+                    record_match(
+                        &mut cand.matches,
+                        &hit.path,
+                        hit.loc.clone(),
+                        hit.text.clone(),
+                        hit.score,
+                        is_image,
+                    );
+                    if hit.score > cand.hit.score {
+                        cand.hit.score = hit.score;
+                        cand.best_vec = vec;
+                    }
+                }
+                None => {
+                    let mut matches = Vec::new();
+                    record_match(
+                        &mut matches,
+                        &hit.path,
+                        hit.loc.clone(),
+                        hit.text.clone(),
+                        hit.score,
+                        is_image,
+                    );
+                    best.insert(
+                        hit.path.clone(),
+                        Candidate {
+                            hit,
+                            best_vec: vec,
+                            matches,
+                        },
+                    );
+                }
             }
         }
-        let mut ranked: Vec<(Hit, Vec<f32>)> = best.into_values().collect();
+        let mut ranked: Vec<(Hit, Vec<f32>)> = best
+            .into_values()
+            .map(|mut cand| {
+                cand.matches.sort_by(|a, b| b.score.total_cmp(&a.score));
+                cand.matches.truncate(MAX_MATCHES);
+                if let Some(top) = cand.matches.first() {
+                    cand.hit.loc = top.loc.clone();
+                    cand.hit.text = top.text.clone();
+                    cand.hit.score = top.score;
+                }
+                cand.hit.matches = cand.matches;
+                (cand.hit, cand.best_vec)
+            })
+            .collect();
         ranked.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
         let mut hits: Vec<(Hit, Vec<f32>)> = Vec::new();
         for (hit, vec) in ranked {
@@ -533,6 +698,84 @@ impl Store {
         }
         Ok(hits.into_iter().map(|(hit, _)| hit).collect())
     }
+}
+
+fn record_match(
+    matches: &mut Vec<Match>,
+    path: &Path,
+    loc: String,
+    text: String,
+    score: f32,
+    single_only: bool,
+) {
+    if single_only {
+        if let Some(first) = matches.first_mut() {
+            if score > first.score {
+                *first = Match { loc, text, score };
+            }
+        } else {
+            matches.push(Match { loc, text, score });
+        }
+        return;
+    }
+    let is_real = |t: &str| !t.trim().is_empty() && path.file_name() != Some(t.as_ref());
+    if let Some(existing) = matches.iter_mut().find(|m| m.loc == loc) {
+        let keep_new_text = match (is_real(&text), is_real(&existing.text)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => score > existing.score,
+        };
+        if keep_new_text {
+            existing.text = text;
+        }
+        if score > existing.score {
+            existing.score = score;
+        }
+    } else {
+        matches.push(Match { loc, text, score });
+    }
+}
+
+fn relative_dir_components(parent: &Path, home: Option<&Path>, roots: &[PathBuf]) -> Vec<String> {
+    use std::path::Component;
+    if let Some(h) = home
+        && parent.starts_with(h)
+        && let Ok(rel) = parent.strip_prefix(h)
+    {
+        return rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+    }
+    if let Some(root) = roots
+        .iter()
+        .filter(|r| parent.starts_with(r))
+        .max_by_key(|r| r.as_os_str().len())
+        && let Ok(rel) = parent.strip_prefix(root)
+    {
+        let mut out = Vec::new();
+        if let Some(name) = root.file_name() {
+            let name = name.to_string_lossy();
+            if !name.is_empty() {
+                out.push(name.into_owned());
+            }
+        }
+        out.extend(rel.components().filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        }));
+        return out;
+    }
+    parent
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Mem {
@@ -574,6 +817,7 @@ fn chunk(stmt: &mut Statement, id: i64) -> Option<Chunk> {
                 score: 0.0,
                 mtime: r.get(5)?,
                 similar: Vec::new(),
+                matches: Vec::new(),
             },
             vec: r.get(3)?,
             code: r.get(4)?,
@@ -1131,6 +1375,130 @@ mod tests {
             ]
         );
         assert!(ordered.iter().all(|h| h.loc.is_empty()));
+
+        // Negative inline filters work in search, quick, and filtered.
+        let (neg, _) = crate::index::filter::parse("ext:pdf -in:docs", 1_000);
+        let neg_hits = store
+            .search(&conn, &unit(0), "invoice", Scope::Files, &neg, None, 10)
+            .unwrap();
+        // Both /downloads/ PDFs share `weak`, so `dentist_old` folds into `similar`.
+        assert_eq!(neg_hits.len(), 1);
+        assert!(neg_hits[0].path.to_string_lossy().contains("/downloads/"));
+        assert_eq!(neg_hits[0].similar.len(), 1);
+        assert!(
+            neg_hits[0].similar[0]
+                .to_string_lossy()
+                .contains("/downloads/")
+        );
+        let neg_quick = store
+            .quick(&conn, "dentist", Scope::Files, &neg, 10)
+            .unwrap();
+        assert_eq!(neg_quick.names.len(), 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn search_and_quick_collect_multiple_matches_and_facets() {
+        let dir = std::env::temp_dir().join(format!("wg-multi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let _ = std::fs::remove_file(&db);
+        let store = Store::open(&db).unwrap();
+        let mut conn = store.conn().unwrap();
+        let stamp = Stamp {
+            mtime: 100,
+            size: 1,
+            mods: 0,
+        };
+
+        // PDF with 6 distinct pages plus a rendered-page duplicate on p3 (whose text is filename).
+        let mut pdf_pieces = Vec::new();
+        let mut pdf_vecs = Vec::new();
+        for p in 1..=6 {
+            let mut vec = vec![0.0; DIMS];
+            vec[0] = (10 - p) as f32 / 10.0;
+            vec[1] = 0.2;
+            pdf_pieces.push(Piece {
+                loc: format!("p{p}"),
+                text: format!("invoice detail on page {p}"),
+                media: None,
+            });
+            pdf_vecs.push(vec);
+        }
+        // Page-image chunk at p3 with higher similarity and filename-only text.
+        pdf_pieces.push(Piece {
+            loc: "p3".into(),
+            text: "report.pdf".into(),
+            media: None,
+        });
+        pdf_vecs.push(unit(0));
+
+        let pdf_path = dir.join("Docs/Taxes/report.pdf");
+        store
+            .put(&mut conn, &pdf_path, stamp, false, &pdf_pieces, &pdf_vecs)
+            .unwrap();
+
+        // Image should only ever keep 1 match even if both image & EXIF chunks match
+        // (orthogonal dimension above DUPLICATE_COS keeps it separate from report.pdf).
+        let mut img_vec = vec![0.0; DIMS];
+        img_vec[0] = 0.8;
+        img_vec[5] = 0.6;
+        let jpg_path = dir.join("Photos/photo.jpg");
+        store
+            .put(
+                &mut conn,
+                &jpg_path,
+                stamp,
+                false,
+                &[
+                    Piece {
+                        loc: "image".into(),
+                        text: "photo.jpg".into(),
+                        media: None,
+                    },
+                    Piece {
+                        loc: "info".into(),
+                        text: "Camera beach invoice".into(),
+                        media: None,
+                    },
+                ],
+                &[img_vec, unit(2)],
+            )
+            .unwrap();
+
+        let none = Filter::default();
+        let hits = store
+            .search(&conn, &unit(0), "invoice", Scope::Files, &none, None, 10)
+            .unwrap();
+        let pdf_hit = hits.iter().find(|h| h.path == pdf_path).unwrap();
+        assert_eq!(pdf_hit.match_count(), MAX_MATCHES);
+        assert_eq!(pdf_hit.loc, "p3");
+        // Merged p3 prefers extracted page text over filename-only text while keeping best score.
+        assert_eq!(pdf_hit.text, "invoice detail on page 3");
+        assert_eq!(pdf_hit.at_match(1).loc, "p1");
+        assert_eq!(pdf_hit.at_match(4).loc, "p5");
+
+        let img_hit = hits.iter().find(|h| h.path == jpg_path).unwrap();
+        assert_eq!(img_hit.match_count(), 1);
+
+        let quick = store
+            .quick(&conn, "invoice", Scope::Files, &none, 10)
+            .unwrap();
+        let q_pdf = quick.words.iter().find(|h| h.path == pdf_path).unwrap();
+        assert_eq!(q_pdf.match_count(), MAX_MATCHES);
+
+        let facets = store
+            .filter_facets(&conn, std::slice::from_ref(&dir))
+            .unwrap();
+        assert!(facets.exts.iter().any(|(e, n)| e == "pdf" && *n == 1));
+        assert!(facets.exts.iter().any(|(e, n)| e == "jpg" && *n == 1));
+        assert!(
+            facets
+                .folders
+                .iter()
+                .any(|(f, _)| f.ends_with("/Docs/Taxes"))
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

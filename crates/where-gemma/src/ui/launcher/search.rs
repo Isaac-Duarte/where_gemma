@@ -110,10 +110,20 @@ impl Launcher {
     /// The field changed.
     pub(super) fn typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_error = None;
+        self.actions_menu = None;
         self.stepped = false;
         let value = self.value(cx);
-        self.palette =
-            commands::match_palette(&value, self.scope.as_ref(), &self.core.plugins.list());
+        let was_value_palette = matches!(
+            self.palette.as_ref().map(|p| p.mode),
+            Some(commands::PaletteMode::FilterValue { .. })
+        );
+        self.palette = commands::match_palette(
+            &value,
+            self.scope.as_ref(),
+            &self.core.plugins.list(),
+            &self.facets,
+            was_value_palette,
+        );
         if self.palette.is_some() {
             self.clear(cx);
             self.selected = 0;
@@ -394,6 +404,8 @@ impl Launcher {
         self.plugin_gen += 1;
         (self.answered, self.listed) = (self.generation, self.generation);
         self.next = None;
+        self.actions_menu = None;
+        self.active_match = 0;
         self.builtin_hits.clear();
         self.external_hits.clear();
         self.plugin_hits.clear();
@@ -569,6 +581,7 @@ mod tests {
             score: 0.,
             mtime: 0,
             similar: Vec::new(),
+            matches: Vec::new(),
         }
     }
 

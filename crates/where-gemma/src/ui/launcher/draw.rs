@@ -14,8 +14,8 @@ use super::commands::CommandAction;
 use super::search::Trouble;
 use super::{
     BAR_H, Body, CONTEXT, Chip, Close, CopyPath, CopySelected, FIRST_RUN_FOLDERS, FOOT_H,
-    FindSimilar, LIST_W, Launcher, ROW_H, SelectNext, SelectPrev, StepBack, TileLeft, TileRight,
-    close,
+    FindSimilar, LIST_W, Launcher, NextMatch, PrevMatch, ROW_H, SelectNext, SelectPrev, StepBack,
+    TileLeft, TileRight, ToggleActions, close,
 };
 use crate::config;
 use crate::config::power::Mode;
@@ -339,6 +339,12 @@ impl Launcher {
         let selected = ix == self.selected;
         let meta = if selected { p.select_ink2 } else { p.ink3 };
         let folder = hit.path.parent().map(tilde).unwrap_or_default();
+        let active_loc = if selected {
+            self.active_hit(ix).map(|h| h.loc)
+        } else {
+            None
+        };
+        let loc_str = active_loc.as_deref().unwrap_or(&hit.loc);
         h_flex()
             .id(ix)
             .role(Role::ListBoxOption)
@@ -401,7 +407,7 @@ impl Launcher {
                             .child(folder),
                     ),
             )
-            .children(preview::location(&hit.path, &hit.loc).map(|loc| {
+            .children(preview::location(&hit.path, loc_str).map(|loc| {
                 div()
                     .flex_none()
                     .max_w(px(90.))
@@ -490,7 +496,7 @@ impl Launcher {
             .h(px(FOOT_H))
             .flex_none()
             .px_3p5()
-            .gap_4()
+            .gap_3()
             .items_center()
             .border_t_1()
             .border_color(p.line)
@@ -571,9 +577,9 @@ impl Launcher {
         }
         let plugin = self.plugin_hit(self.selected);
         let app = self.app(self.selected);
-        let selected = self.hit(self.selected);
+        let selected = self.active_hit(self.selected);
         // The list's preview pane names the selected file; the grid has only this.
-        let named = selected.filter(|_| self.grid_shown()).map(|hit| {
+        let named = selected.as_ref().filter(|_| self.grid_shown()).map(|hit| {
             h_flex()
                 .flex_1()
                 .min_w_0()
@@ -609,17 +615,18 @@ impl Launcher {
             false => "Launch".to_string(),
         });
         let verb = plugin_verb.or(launch).or_else(|| {
-            let hit = selected?;
+            let hit = selected.as_ref()?;
             let key = (hit.path.clone(), hit.loc.clone());
             let details = self.details.get(&key).and_then(Option::as_ref);
             Some(details.map_or_else(|| "Open".to_string(), |d| d.verb.clone()))
         });
         let plugin_secondary =
             plugin.and_then(|ph| ph.item.secondary.as_ref().map(|s| s.verb.clone()));
-        let copy_verb = selected.map(|hit| match preview::kind(&hit.path) {
+        let copy_verb = selected.as_ref().map(|hit| match preview::kind(&hit.path) {
             preview::Kind::Image => "Copy image",
-            _ => "Copy path",
+            _ => "Copy file",
         });
+        let has_selection = plugin.is_some() || app.is_some() || selected.is_some();
         bar.child(left)
             .children(verb.map(|verb| {
                 key("↵", verb)
@@ -633,6 +640,19 @@ impl Launcher {
                     .when(!self.core.model_missing, |bar| {
                         bar.child(key("Tab", "Similar".into()))
                     })
+            })
+            .when(has_selection, |bar| {
+                bar.child(
+                    div()
+                        .id("actions-hint")
+                        .role(Role::Button)
+                        .aria_label("Open actions menu")
+                        .flex_none()
+                        .rounded(px(4.))
+                        .hover(move |el| el.bg(p.chip).text_color(p.ink))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_actions(cx)))
+                        .child(key("Ctrl K", "Actions".into())),
+                )
             })
     }
 
@@ -656,6 +676,49 @@ impl Launcher {
                         .map_or(0, |d| d.as_secs() as i64);
                     let file = shown.as_ref().map(|(hit, source, image)| {
                         let key = (hit.path.clone(), hit.loc.clone());
+                        let count = hit.match_count();
+                        let current = self.active_match.min(count.saturating_sub(1)) + 1;
+                        let stepper = (count > 1).then(|| {
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(12.))
+                                .text_color(p.ink3)
+                                .child(
+                                    div()
+                                        .id("prev-match")
+                                        .role(Role::Button)
+                                        .aria_label("Previous match in file")
+                                        .p_0p5()
+                                        .rounded(px(4.))
+                                        .hover(move |el| el.bg(p.chip).text_color(p.ink))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.step_match(false, window, cx);
+                                        }))
+                                        .child(theme::icon(IconName::ChevronLeft).size(px(13.))),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO)
+                                        .text_size(px(11.))
+                                        .child(format!("{current}/{count}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("next-match")
+                                        .role(Role::Button)
+                                        .aria_label("Next match in file")
+                                        .p_0p5()
+                                        .rounded(px(4.))
+                                        .hover(move |el| el.bg(p.chip).text_color(p.ink))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.step_match(true, window, cx);
+                                        }))
+                                        .child(theme::icon(IconName::ChevronRight).size(px(13.))),
+                                )
+                                .into_any_element()
+                        });
                         preview::pane(
                             preview::Shown {
                                 hit,
@@ -664,6 +727,7 @@ impl Launcher {
                                 source: source.clone(),
                                 query: &self.query,
                                 now,
+                                stepper,
                             },
                             p,
                         )
@@ -686,6 +750,7 @@ impl Launcher {
             }
         };
         v_flex()
+            .relative()
             .flex_1()
             .min_h_0()
             .children(self.trouble.as_ref().map(|t| self.banner(t, cx)))
@@ -697,6 +762,7 @@ impl Launcher {
                     || self.notice().is_some_and(|n| !n.chip.is_empty()),
                 |results| results.child(self.footer(cx)),
             )
+            .children(self.actions_overlay(cx))
     }
 
     fn first_run(&self, cx: &mut Context<Self>) -> Div {
@@ -893,8 +959,18 @@ impl Render for Launcher {
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.vertical(false, cx)))
             .on_action(cx.listener(|this, _: &TileLeft, _, cx| this.sideways(false, cx)))
             .on_action(cx.listener(|this, _: &TileRight, _, cx| this.sideways(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &PrevMatch, window, cx| this.step_match(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NextMatch, window, cx| this.step_match(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleActions, _, cx| this.toggle_actions(cx)))
             .on_action(cx.listener(|this, _: &Close, window, cx| {
-                if this.palette.is_some() {
+                if this.actions_menu.is_some() {
+                    this.actions_menu = None;
+                    cx.notify();
+                } else if this.palette.is_some() {
                     this.dismiss_palette(window, cx);
                 } else if this.scope.is_some() {
                     this.step_back(window, cx);
@@ -903,6 +979,9 @@ impl Render for Launcher {
                 }
             }))
             .on_action(cx.listener(|this, _: &FindSimilar, window, cx| {
+                if this.actions_menu.is_some() {
+                    return;
+                }
                 if this.palette.is_some() {
                     this.apply_command(this.selected, window, cx);
                     return;

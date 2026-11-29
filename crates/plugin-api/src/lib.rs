@@ -58,6 +58,8 @@ pub struct Item {
     pub action: Action,
     #[serde(default)]
     pub secondary: Option<SecondaryAction>,
+    #[serde(default)]
+    pub extra_actions: Vec<SecondaryAction>,
 }
 
 /// Content rendered in the launcher's right-hand preview pane.
@@ -80,9 +82,17 @@ pub enum Preview {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
-    Copy { text: String },
-    Open { target: String },
-    Launch { argv: Vec<String> },
+    Copy {
+        text: String,
+    },
+    Open {
+        target: String,
+    },
+    Launch {
+        argv: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     Callback,
 }
 
@@ -117,6 +127,8 @@ pub trait Provider: Send + Sync {
     fn activate(&self, _id: &str, _secondary: bool) -> Result<Option<Action>, String> {
         Ok(None)
     }
+    /// Called before displaying or reloading providers (e.g. when the launcher opens).
+    fn refresh(&self) {}
 }
 
 /// Runs a persistent NDJSON stdio worker loop over stdin/stdout for `provider`.
@@ -210,6 +222,7 @@ mod tests {
                     verb: "Run callback".into(),
                     action: Action::Callback,
                 }),
+                extra_actions: Vec::new(),
             }]
         }
         fn activate(&self, id: &str, secondary: bool) -> Result<Option<Action>, String> {
@@ -261,13 +274,37 @@ mod tests {
                         text: "1 + 2 = 3".into(),
                     },
                 }),
+                extra_actions: Vec::new(),
             }],
         };
         let line = serde_json::to_string(&resp).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), resp);
         assert_eq!(Action::Callback.default_verb(), "Run");
         assert_eq!(Action::Open { target: "x".into() }.default_verb(), "Open");
-        assert_eq!(Action::Launch { argv: vec![] }.default_verb(), "Launch");
+        assert_eq!(
+            Action::Launch {
+                argv: vec![],
+                cwd: None,
+            }
+            .default_verb(),
+            "Launch"
+        );
+
+        // External JSON plugins written before `extra_actions` / `cwd` still deserialize cleanly.
+        let legacy = r#"{"type":"results","id":9,"items":[{"id":"x","title":"X","action":{"kind":"launch","argv":["zed","."]}}]}"#;
+        let parsed: Response = serde_json::from_str(legacy).unwrap();
+        let Response::Results { id, items } = parsed else {
+            panic!("expected results");
+        };
+        assert_eq!(id, 9);
+        assert!(items[0].extra_actions.is_empty());
+        assert_eq!(
+            items[0].action,
+            Action::Launch {
+                argv: vec!["zed".into(), ".".into()],
+                cwd: None,
+            }
+        );
     }
 
     #[test]

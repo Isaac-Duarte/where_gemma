@@ -142,7 +142,7 @@ fn marks(text: &str, words: &[String]) -> Vec<Range<usize>> {
 }
 
 /// The hit's own text, unless it only stands for a picture or recording.
-fn passage(hit: &Hit) -> Option<&str> {
+pub fn passage(hit: &Hit) -> Option<&str> {
     (hit.path.file_name() != Some(hit.text.as_ref())).then_some(hit.text.as_str())
 }
 
@@ -367,6 +367,7 @@ pub struct Shown<'a> {
     pub source: Source,
     pub query: &'a str,
     pub now: i64,
+    pub stepper: Option<AnyElement>,
 }
 
 pub fn pane(s: Shown, p: Palette) -> Div {
@@ -415,17 +416,26 @@ pub fn pane(s: Shown, p: Palette) -> Div {
         .child(
             h_flex()
                 .mt_1()
-                .gap_1p5()
+                .gap_2()
                 .items_center()
-                .text_size(px(12.))
-                .text_color(p.ink2)
-                .child(div().flex_none().size(px(8.)).rounded(px(2.)).bg(p.marker))
+                .justify_between()
                 .child(
-                    div()
+                    h_flex()
                         .min_w_0()
-                        .truncate()
-                        .child(why(&s.source, s.hit, s.query)),
-                ),
+                        .flex_1()
+                        .gap_1p5()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(p.ink2)
+                        .child(div().flex_none().size(px(8.)).rounded(px(2.)).bg(p.marker))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(why(&s.source, s.hit, s.query)),
+                        ),
+                )
+                .children(s.stepper),
         );
     let body = v_flex()
         .flex_1()
@@ -652,6 +662,7 @@ mod tests {
             score: 0.,
             mtime: 0,
             similar: Vec::new(),
+            matches: Vec::new(),
         }
     }
 

@@ -390,14 +390,18 @@ fn command(app: &App) -> Vec<String> {
     argv
 }
 
-/// The terminal KDE is set to use, with the flag that takes a command.
-fn terminal() -> Vec<String> {
+fn resolved_terminal() -> Vec<String> {
     let chosen = kde_setting("General", "TerminalApplication").map(|t| open::split_exec(&t));
-    let mut argv = chosen.filter(|t| !t.is_empty()).unwrap_or_else(|| {
+    chosen.filter(|t| !t.is_empty()).unwrap_or_else(|| {
         let known = ["konsole", "xdg-terminal-exec"];
         let installed = known.into_iter().find(|t| extract::on_path(t));
         vec![installed.unwrap_or(known[0]).to_string()]
-    });
+    })
+}
+
+/// The terminal KDE is set to use, with the flag that takes a command.
+fn terminal() -> Vec<String> {
+    let mut argv = resolved_terminal();
     let name = argv[0].rsplit('/').next().unwrap_or_default();
     let flag = match name {
         "ptyxis" | "gnome-terminal" => "--",
@@ -405,6 +409,36 @@ fn terminal() -> Vec<String> {
     };
     argv.push(flag.to_string());
     argv
+}
+
+fn terminal_dir_argv(base: &[String], dir: &Path) -> Vec<String> {
+    let mut argv = base.to_vec();
+    let Some(first) = argv.first() else {
+        return argv;
+    };
+    let name = first
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let d = dir.to_string_lossy().into_owned();
+    match name.as_str() {
+        "konsole" => argv.extend(["--workdir".into(), d]),
+        "kitty" => argv.extend(["--directory".into(), d]),
+        "alacritty" | "foot" => argv.extend(["--working-directory".into(), d]),
+        "ghostty" | "ptyxis" => argv.push(format!("--working-directory={d}")),
+        "wezterm" => argv.extend(["start".into(), "--cwd".into(), d]),
+        _ => {}
+    }
+    argv
+}
+
+/// Returns `(argv, Some(dir))` to open the user's terminal inside `dir`.
+pub fn terminal_in_dir(dir: &Path) -> (Vec<String>, Option<String>) {
+    (
+        terminal_dir_argv(&resolved_terminal(), dir),
+        Some(dir.to_string_lossy().into_owned()),
+    )
 }
 
 /// Asks a `DBusActivatable` app to start, which the session bus does in a unit of its own.
@@ -639,5 +673,26 @@ mod tests {
         assert_eq!(found("  ", false), (String::new(), false));
         let (every, good) = find(&apps, "", true);
         assert_eq!((every.len(), good), (apps.len(), true));
+    }
+
+    #[test]
+    fn terminal_dir_argv_uses_known_workdir_flags() {
+        let dir = Path::new("/home/u/my repo");
+        assert_eq!(
+            super::terminal_dir_argv(&["konsole".into()], dir),
+            ["konsole", "--workdir", "/home/u/my repo"]
+        );
+        assert_eq!(
+            super::terminal_dir_argv(&["/usr/bin/ptyxis".into()], dir),
+            ["/usr/bin/ptyxis", "--working-directory=/home/u/my repo"]
+        );
+        assert_eq!(
+            super::terminal_dir_argv(&["wezterm".into()], dir),
+            ["wezterm", "start", "--cwd", "/home/u/my repo"]
+        );
+        assert_eq!(
+            super::terminal_dir_argv(&["xdg-terminal-exec".into()], dir),
+            ["xdg-terminal-exec"]
+        );
     }
 }

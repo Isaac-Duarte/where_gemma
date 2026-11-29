@@ -122,12 +122,23 @@ pub struct Registry {
 
 impl Registry {
     pub fn new() -> Self {
-        Self::from_dir(crate::config::config_dir().join("plugins"))
+        let env = where_gemma_builtins::RepoEnv {
+            roots: crate::config::get().roots(),
+            excluded: Some(Arc::new(|p| crate::config::get().excluded(p, true))),
+            editor: crate::desktop::open::project_editor(),
+            terminal: Some(Arc::new(crate::desktop::apps::terminal_in_dir)),
+        };
+        Self::with_dir_and_env(crate::config::config_dir().join("plugins"), env)
     }
 
+    #[cfg(test)]
     pub fn from_dir(dir: PathBuf) -> Self {
+        Self::with_dir_and_env(dir, where_gemma_builtins::RepoEnv::default())
+    }
+
+    fn with_dir_and_env(dir: PathBuf, repo_env: where_gemma_builtins::RepoEnv) -> Self {
         let reg = Self {
-            builtins: where_gemma_builtins::all(),
+            builtins: where_gemma_builtins::all(repo_env),
             external: RwLock::new(Vec::new()),
             dir,
         };
@@ -137,6 +148,9 @@ impl Registry {
 
     /// Scans `<config>/plugins/*/plugin.toml`, keeping unchanged workers alive.
     pub fn reload(&self) {
+        for b in &self.builtins {
+            b.refresh();
+        }
         let mut taken_prefixes: HashSet<String> = self
             .builtins
             .iter()
