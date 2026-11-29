@@ -129,6 +129,10 @@ pub trait Provider: Send + Sync {
     }
     /// Called before displaying or reloading providers (e.g. when the launcher opens).
     fn refresh(&self) {}
+    /// Too costly or private to load unasked: `refresh` waits until its prefix is used.
+    fn on_demand(&self) -> bool {
+        false
+    }
 }
 
 /// Runs a persistent NDJSON stdio worker loop over stdin/stdout for `provider`.

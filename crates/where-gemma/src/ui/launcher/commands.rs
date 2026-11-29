@@ -14,6 +14,7 @@ use crate::ui::theme::{self, Palette, RADIUS_ROW, palette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CommandGroup {
+    Saved,
     Scope,
     Filter,
     Plugin,
@@ -23,6 +24,7 @@ pub(super) enum CommandGroup {
 impl CommandGroup {
     pub(super) fn title(self) -> &'static str {
         match self {
+            Self::Saved => "Saved searches",
             Self::Scope => "Scopes",
             Self::Filter => "Filters",
             Self::Plugin => "Plugins",
@@ -40,6 +42,8 @@ pub(super) enum CommandAction {
         prefix: String,
     },
     Filter(String),
+    /// A pinned query, put back in the field.
+    Saved(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,6 +388,35 @@ fn match_filter_value(
     None
 }
 
+/// Adds the pinned queries to the leading palette: first while nothing narrows it, so they are
+/// a keystroke away; after the commands once it does, so `:ext` still means the filter.
+pub(super) fn add_saved(pal: &mut PaletteState, saved: &[String]) {
+    if pal.mode != PaletteMode::Leading {
+        return;
+    }
+    let found = saved
+        .iter()
+        .filter(|q| q.to_lowercase().contains(&pal.filter_text))
+        .map(|query| Command {
+            id: format!("saved:{query}"),
+            group: CommandGroup::Saved,
+            title: query.clone(),
+            prefix: String::new(),
+            aliases: Vec::new(),
+            summary: "Saved search".into(),
+            detail: "Enter puts this search back in the field. Ctrl+K unpins it.".into(),
+            examples: Vec::new(),
+            icon: IconName::Pin,
+            action: CommandAction::Saved(query.clone()),
+        });
+    let at = match pal.filter_text.is_empty() {
+        true => 0,
+        false => pal.commands.len(),
+    };
+    let found: Vec<Command> = found.collect();
+    pal.commands.splice(at..at, found);
+}
+
 fn filter_commands(
     all: Vec<Command>,
     q: &str,
@@ -420,7 +453,8 @@ fn group_bucket(group: CommandGroup, filters_first: bool) -> u8 {
         (CommandGroup::Scope, false) => 0,
         (CommandGroup::Filter, false) => 1,
         (CommandGroup::Plugin, _) => 2,
-        (CommandGroup::Suggestion, _) => 3,
+        // Neither is in the catalog this ranks.
+        (CommandGroup::Suggestion | CommandGroup::Saved, _) => 3,
     }
 }
 
@@ -508,7 +542,7 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             prefix: "programs:".into(),
             aliases: vec!["program:".into(), "apps:".into(), "app:".into(), "p:".into()],
             summary: "Browse & launch installed apps".into(),
-            detail: "Lists desktop applications matching by name, generic name, keywords, or comment.".into(),
+            detail: "Lists desktop applications matching by name, generic name, keywords, or comment. Without a prefix, System Settings pages and lock, sleep, restart, shut down and log out are found too.".into(),
             examples: vec![
                 ("p:".into(), "List all installed programs".into()),
                 ("p: browser".into(), "Filter apps by keyword".into()),
@@ -531,6 +565,22 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             ],
             icon: IconName::Clipboard,
             action: CommandAction::Scope(Scope::Clipboard),
+        },
+        Command {
+            id: "scope:recent".into(),
+            group: CommandGroup::Scope,
+            title: "Recent files".into(),
+            prefix: "recent:".into(),
+            aliases: Vec::new(),
+            summary: "Lately opened or modified files".into(),
+            detail: "Files by when you last opened them from here or changed them, newest first. Words narrow by name and text; filters work too.".into(),
+            examples: vec![
+                ("recent:".into(), "Everything, newest first".into()),
+                ("recent: ext:pdf".into(), "Recent PDFs".into()),
+                ("recent: invoice".into(), "Recent files saying invoice".into()),
+            ],
+            icon: IconName::Clock,
+            action: CommandAction::Scope(Scope::Recent),
         },
     ];
 
@@ -654,6 +704,26 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
                         ("= 255 to hex".into(), "Base conversion".into()),
                     ],
                     icon: IconName::Calculator,
+                    action: CommandAction::Plugin {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        prefix,
+                    },
+                }
+            } else if p.id == "bm" {
+                Command {
+                    id: format!("plugin:{}", p.id),
+                    group: CommandGroup::Plugin,
+                    title: "Bookmarks & history".into(),
+                    prefix: prefix.clone(),
+                    aliases,
+                    summary: "Search browser bookmarks & history".into(),
+                    detail: "Reads local Firefox, Zen and Chromium-family profiles without changing them, bookmarks first. Enter opens the page; Ctrl+Enter copies its URL.".into(),
+                    examples: vec![
+                        ("bm:".into(), "List bookmarks".into()),
+                        ("bm: docs".into(), "Search titles and URLs".into()),
+                    ],
+                    icon: IconName::Bookmark,
                     action: CommandAction::Plugin {
                         id: p.id.clone(),
                         name: p.name.clone(),
@@ -872,7 +942,9 @@ impl Launcher {
                     .text_color(p.ink2)
                     .children(
                         [
-                            ("Ctrl K", "Actions"),
+                            ("↑", "Recent searches"),
+                            ("Ctrl K", "Actions, pin search"),
+                            ("Space", "Play audio / video"),
                             ("Alt ←/→", "Cycle matches"),
                             ("Ctrl C", "Copy image / file"),
                             ("Ctrl Shift C", "Copy path"),

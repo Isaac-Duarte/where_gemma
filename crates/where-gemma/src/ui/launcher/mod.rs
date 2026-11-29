@@ -14,7 +14,8 @@ use gpui_kit::*;
 use crate::app::Core;
 use crate::clipboard::{ClipHit, ClipKind};
 use crate::config::{self, Settings};
-use crate::desktop::apps::{self, App as Program};
+use crate::desktop::apps::{self, App as Program, Kind};
+use crate::history;
 use crate::index::filter;
 use crate::index::store::{FilterFacets, Hit, Scope};
 use crate::plugins::PluginHit;
@@ -25,6 +26,7 @@ use crate::ui::theme;
 use where_gemma_plugin::Action;
 
 mod actions;
+mod audition;
 mod catalog;
 mod clipboard;
 mod commands;
@@ -51,7 +53,9 @@ actions!(
         FindSimilar,
         StepBack,
         CopySelected,
-        CopyPath
+        CopyPath,
+        PlayAudio,
+        TogglePlayback
     ]
 );
 const CONTEXT: &str = "Launcher";
@@ -130,7 +134,18 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-c", CopySelected, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-c", CopyPath, Some(FIELD)),
         KeyBinding::new("ctrl-shift-c", CopyPath, Some(CONTEXT)),
+        KeyBinding::new("space", PlayAudio, Some(FIELD)),
+        KeyBinding::new("ctrl-space", TogglePlayback, Some(FIELD)),
+        KeyBinding::new("ctrl-space", TogglePlayback, Some(CONTEXT)),
     ]);
+    // A launcher the compositor closed must not stay alive, playing.
+    cx.on_window_closed(|cx, id| {
+        let open = cx.try_global::<OpenLauncher>().and_then(|o| o.0.as_ref());
+        if open.is_some_and(|(handle, _)| handle.window_id() == id) {
+            cx.set_global(OpenLauncher(None));
+        }
+    })
+    .detach();
 }
 
 #[derive(Clone)]
@@ -343,6 +358,12 @@ pub struct Launcher {
     stepped: bool,
     /// The file to select once it is listed, after a step back.
     wanted: Option<PathBuf>,
+    /// Which recent query ↑ last put in the field.
+    recall: Option<usize>,
+    /// The sound of the selected recording or video, while it plays.
+    audition: Option<audition::Audition>,
+    /// A plugin is still reading what it answers from.
+    loading: bool,
     /// Counts searches asked for; `answered` and `listed` are the newest one the model has
     /// answered and the one `hits` came from.
     generation: u64,
@@ -486,6 +507,9 @@ impl Launcher {
             picked: false,
             stepped: false,
             wanted: None,
+            recall: None,
+            audition: None,
+            loading: false,
             generation: 0,
             answered: 0,
             listed: 0,
@@ -610,6 +634,33 @@ impl Launcher {
 
     pub(super) fn clipboard(&self) -> bool {
         self.scope == Some(Chip::Only(Scope::Clipboard))
+    }
+
+    fn recent(&self) -> bool {
+        self.scope == Some(Chip::Only(Scope::Recent))
+    }
+
+    /// Has an on-demand plugin read what changed, off the UI thread, then asks it again.
+    fn load_plugin(&mut self, id: String, cx: &mut Context<Self>) {
+        let registry = self.core.plugins.clone();
+        self.loading = true;
+        cx.spawn(async move |this, cx| {
+            let asked = id.clone();
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { registry.load(&asked) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                let scoped =
+                    matches!(&this.scope, Some(Chip::Plugin { id: now, .. }) if *now == id);
+                if loaded && scoped && this.palette.is_none() {
+                    this.search(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn plugin_scoped(&self) -> bool {
@@ -737,8 +788,57 @@ impl Launcher {
         cx.notify();
     }
 
+    /// What the field and chip ask for, as it could be typed again; `None` with nothing typed
+    /// or for a search by example.
+    fn full_query(&self, cx: &App) -> Option<String> {
+        let words = self.value(cx);
+        let words = words.trim();
+        let prefix = match &self.scope {
+            None => "",
+            Some(Chip::Only(only)) => only.prefix(),
+            Some(Chip::Plugin { prefix, .. }) => prefix,
+            Some(Chip::Similar(_) | Chip::SimilarImage { .. }) => return None,
+        };
+        (!words.is_empty()).then(|| format!("{prefix} {words}").trim_start().to_string())
+    }
+
+    /// Keeps the query a result was activated from, for ↑.
+    fn remember(&self, cx: &App) {
+        // ↑ then Enter must not repeat a power action.
+        let app = self.app(self.selected);
+        if app.is_some_and(|app| app.kind == Kind::Session) {
+            return;
+        }
+        if let Some(query) = self.full_query(cx) {
+            history::searched(&query);
+        }
+    }
+
+    /// ↑ on an empty bar brings back the last query; again, with the selection still at the
+    /// top and the text untouched, the one before. Says whether the key was used.
+    fn recall_older(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let empty = self.scope.is_none() && self.palette.is_none() && self.value(cx).is_empty();
+        let at_top = !self.stepped || self.selected == 0;
+        if !empty && (self.recall.is_none() || !at_top) {
+            return false;
+        }
+        let recent = history::load().recent;
+        let next = match self.recall {
+            Some(at) if !empty && recent.get(at) == self.full_query(cx).as_ref() => at + 1,
+            _ if empty => 0,
+            _ => return false,
+        };
+        // At the oldest the key does nothing.
+        if let Some(query) = recent.get(next) {
+            self.clear(cx);
+            self.prefill_example(query.clone(), window, cx);
+            self.recall = Some(next);
+        }
+        !recent.is_empty()
+    }
+
     /// ↑ and ↓: the next row of the list, or of the grid, or the open action menu.
-    fn vertical(&mut self, down: bool, cx: &mut Context<Self>) {
+    fn vertical(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = &mut self.actions_menu {
             let len = menu.items.len();
             if len > 0 {
@@ -751,6 +851,11 @@ impl Launcher {
             }
             return;
         }
+        if !down && self.recall_older(window, cx) {
+            return;
+        }
+        // Even at an end of the list, the arrows say the selection is what's being worked.
+        self.stepped |= self.rows() > 0;
         let ix = match self.grid_shown() {
             true => grid::step(self.names, self.hits.len(), self.selected, down),
             false if down => self.selected + 1,
@@ -859,10 +964,17 @@ impl Launcher {
             cx.notify();
             return;
         }
-        if self.palette.is_some() || self.rows() == 0 {
+        if let Some(pal) = &self.palette {
+            // A saved search is the one command with something to do besides use it.
+            let saved = pal.commands.get(self.selected).map(|cmd| &cmd.action);
+            if let Some(commands::CommandAction::Saved(query)) = saved {
+                let items = vec![actions::pin_search(query.clone(), true)];
+                self.actions_menu = Some(actions::ActionMenu { items, selected: 0 });
+                cx.notify();
+            }
             return;
         }
-        let items = if let Some(ph) = self.plugin_hit(self.selected) {
+        let mut items = if let Some(ph) = self.plugin_hit(self.selected) {
             actions::build_plugin_actions(ph)
         } else if let Some(app) = self.app(self.selected) {
             actions::build_app_actions(app)
@@ -880,6 +992,10 @@ impl Launcher {
         } else {
             Vec::new()
         };
+        if let Some(query) = self.full_query(cx) {
+            let pinned = history::load().saved.contains(&query);
+            items.push(actions::pin_search(query, pinned));
+        }
         if !items.is_empty() {
             self.actions_menu = Some(actions::ActionMenu { items, selected: 0 });
             cx.notify();
@@ -901,12 +1017,23 @@ impl Launcher {
             return;
         };
         cx.notify();
+        if item.op.activates() {
+            self.remember(cx);
+            self.audition = None;
+        }
         match item.op {
             actions::MenuOp::OpenFile { path, loc } => {
                 self.launch_in_bg(window, cx, move || {
                     crate::desktop::open::open(&path, &loc)?;
+                    history::opened(&path);
                     Ok(None)
                 });
+            }
+            actions::MenuOp::ToggleSaved(query) => {
+                history::toggle_saved(&query);
+                if self.palette.is_some() {
+                    self.typed(window, cx);
+                }
             }
             actions::MenuOp::RevealFile(path) => {
                 self.launch_in_bg(window, cx, move || {
@@ -1060,6 +1187,7 @@ impl Launcher {
                 false => Some(ph.item.action),
             };
             let Some(action) = action else { return };
+            self.remember(cx);
             self.execute_plugin_action(ph.plugin_id, ph.item.id, reveal, action, window, cx);
             return;
         }
@@ -1072,6 +1200,7 @@ impl Launcher {
                     Ok(())
                 });
             } else {
+                self.remember(cx);
                 self.copy_clip_and_close(clip, window, cx);
             }
             return;
@@ -1084,11 +1213,17 @@ impl Launcher {
         if (app.is_some() && reveal) || (app.is_none() && file.is_none()) {
             return;
         }
+        self.remember(cx);
+        // The player takes over.
+        self.audition = None;
         self.launch_in_bg(window, cx, move || {
             match (app, file) {
                 (Some(app), _) => apps::launch(&app)?,
                 (None, Some((path, _))) if reveal => crate::desktop::open::reveal(&path)?,
-                (None, Some((path, loc))) => crate::desktop::open::open(&path, &loc)?,
+                (None, Some((path, loc))) => {
+                    crate::desktop::open::open(&path, &loc)?;
+                    history::opened(&path);
+                }
                 (None, None) => {}
             }
             Ok(None)
@@ -1112,6 +1247,7 @@ impl Launcher {
                 self.search(cx);
             }
             commands::CommandAction::Plugin { id, name, prefix } => {
+                self.load_plugin(id.clone(), cx);
                 self.scope = Some(Chip::Plugin { id, name, prefix });
                 self.set_query(String::new(), window, cx);
                 self.clear(cx);
@@ -1131,6 +1267,10 @@ impl Launcher {
                 };
                 self.set_query(next, window, cx);
                 self.typed(window, cx);
+            }
+            commands::CommandAction::Saved(query) => {
+                self.clear(cx);
+                self.prefill_example(query, window, cx);
             }
         }
         self.input.update(cx, |input, cx| input.focus(window, cx));
@@ -1166,9 +1306,10 @@ impl Launcher {
     }
 
     fn copy_selected(&mut self, path_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.is_some() || self.actions_menu.is_some() {
+        if self.palette.is_some() || self.actions_menu.is_some() || self.rows() == 0 {
             return;
         }
+        self.remember(cx);
         if let Some(ph) = self.plugin_hit(self.selected).cloned() {
             let text = match ph.item.action {
                 Action::Copy { text } => text,
@@ -1182,6 +1323,10 @@ impl Launcher {
             return;
         }
         if let Some(app) = self.app(self.selected) {
+            // A session action has no file to name.
+            if app.kind == Kind::Session {
+                return;
+            }
             cx.write_to_clipboard(ClipboardItem::new_string(
                 app.file.to_string_lossy().into_owned(),
             ));
@@ -1292,6 +1437,7 @@ impl Launcher {
             || (self.palette.is_none()
                 && !self.programs()
                 && !self.clipboard()
+                && !self.recent()
                 && !self.plugin_scoped()
                 && self.rows() == 0
                 && !self.searching()
@@ -1347,9 +1493,10 @@ impl Launcher {
             Some(Chip::Only(Scope::Video)) => "Describe the video".to_string(),
             Some(Chip::Only(Scope::Programs)) => "Type a program's name".to_string(),
             Some(Chip::Only(Scope::Clipboard)) => "Search copied text & images".to_string(),
+            Some(Chip::Only(Scope::Recent)) => "Filter recent files".to_string(),
             Some(Chip::Plugin { name, .. }) => format!("Search {name}"),
             _ if !self.core.model_missing => {
-                "Search files, apps, or type : for commands".to_string()
+                "Search files, apps, settings, or type : for commands".to_string()
             }
             _ if self.core.store.chunk_count() > 0 => "Search file names".to_string(),
             _ => "Add the model to start searching".to_string(),
@@ -1439,6 +1586,7 @@ impl Launcher {
         match &self.scope {
             Some(Chip::Similar(example)) => Source::Like(file_name(example)),
             Some(Chip::SimilarImage { .. }) => Source::Like("clipboard image".into()),
+            Some(Chip::Only(Scope::Recent)) => Source::Recent,
             _ if ix < self.names => Source::Name,
             _ if self.by_words => Source::Words,
             _ => Source::Meaning,

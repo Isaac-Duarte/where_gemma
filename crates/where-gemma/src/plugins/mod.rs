@@ -128,17 +128,29 @@ impl Registry {
             editor: crate::desktop::open::project_editor(),
             terminal: Some(Arc::new(crate::desktop::apps::terminal_in_dir)),
         };
-        Self::with_dir_and_env(crate::config::config_dir().join("plugins"), env)
+        Self::with_dir_and_env(
+            crate::config::config_dir().join("plugins"),
+            env,
+            where_gemma_builtins::BrowserEnv::current(),
+        )
     }
 
     #[cfg(test)]
     pub fn from_dir(dir: PathBuf) -> Self {
-        Self::with_dir_and_env(dir, where_gemma_builtins::RepoEnv::default())
+        Self::with_dir_and_env(
+            dir,
+            where_gemma_builtins::RepoEnv::default(),
+            where_gemma_builtins::BrowserEnv::default(),
+        )
     }
 
-    fn with_dir_and_env(dir: PathBuf, repo_env: where_gemma_builtins::RepoEnv) -> Self {
+    fn with_dir_and_env(
+        dir: PathBuf,
+        repo_env: where_gemma_builtins::RepoEnv,
+        browser_env: where_gemma_builtins::BrowserEnv,
+    ) -> Self {
         let reg = Self {
-            builtins: where_gemma_builtins::all(repo_env),
+            builtins: where_gemma_builtins::all(repo_env, browser_env),
             external: RwLock::new(Vec::new()),
             dir,
         };
@@ -148,7 +160,7 @@ impl Registry {
 
     /// Scans `<config>/plugins/*/plugin.toml`, keeping unchanged workers alive.
     pub fn reload(&self) {
-        for b in &self.builtins {
+        for b in self.builtins.iter().filter(|b| !b.on_demand()) {
             b.refresh();
         }
         let mut taken_prefixes: HashSet<String> = self
@@ -191,6 +203,13 @@ impl Registry {
             }
         }
         *self.external.write().unwrap() = loaded;
+    }
+
+    /// Loads the built-in `id` if it waits for its prefix to be used; says whether it did.
+    /// Blocks on reading files, so never call on the UI thread.
+    pub fn load(&self, id: &str) -> bool {
+        let found = self.builtins.iter().find(|b| b.id() == id && b.on_demand());
+        found.inspect(|b| b.refresh()).is_some()
     }
 
     pub fn has_external(&self) -> bool {

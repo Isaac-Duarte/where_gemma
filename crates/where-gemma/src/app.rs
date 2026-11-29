@@ -10,6 +10,7 @@ use anyhow::{Context as _, Result};
 use crate::clipboard::{self, ClipHit, ClipboardStore};
 use crate::config::power::Mode;
 use crate::config::{self, data_dir, schedule};
+use crate::history;
 use crate::index::control::Control;
 use crate::index::embed::{self, Embedder};
 use crate::index::extract;
@@ -187,6 +188,9 @@ impl Core {
 
     pub fn search(&self, query: &str) -> Result<Vec<Hit>> {
         let (scope, filter, q) = parse_query(query);
+        if scope == Scope::Recent {
+            return self.recent(&q, &filter);
+        }
         if q.is_empty() {
             if filter.is_empty() {
                 return Ok(Vec::new());
@@ -209,6 +213,13 @@ impl Core {
             None,
             results(scope),
         )
+    }
+
+    /// `recent:`: newest first by opening or change, never by meaning.
+    fn recent(&self, words: &str, filter: &Filter) -> Result<Vec<Hit>> {
+        let opened = history::load().opened;
+        self.store
+            .recent(&self.store.conn()?, words, filter, &opened, RESULTS)
     }
 
     /// Search by example: the file's first piece, embedded as a document.

@@ -154,6 +154,8 @@ pub enum Source {
     Meaning,
     /// Search by example, from the file of this name.
     Like(String),
+    /// Listed by time, under `recent:`.
+    Recent,
 }
 
 /// The line under the preview's title.
@@ -168,6 +170,8 @@ pub fn why(source: &Source, hit: &Hit, query: &str) -> String {
         Source::Name => format!("Name contains “{said}”"),
         Source::Words if in_text => format!("Text contains “{said}”"),
         Source::Words => format!("Name contains “{said}”"),
+        Source::Recent if in_text => format!("Recent, and its text contains “{said}”"),
+        Source::Recent => "Recently opened or modified".into(),
         Source::Like(example) => match (kind(path), at) {
             (Kind::Video, Some(t)) => format!("Moment at {t} is like {example}"),
             (Kind::Video | Kind::Image, _) => format!("Looks like {example}"),
@@ -368,6 +372,8 @@ pub struct Shown<'a> {
     pub query: &'a str,
     pub now: i64,
     pub stepper: Option<AnyElement>,
+    /// How to hear a recording, under it.
+    pub audition: Option<AnyElement>,
 }
 
 pub fn pane(s: Shown, p: Palette) -> Div {
@@ -473,6 +479,7 @@ pub fn pane(s: Shown, p: Palette) -> Div {
                 None => placard(kind, at.map(extract::mmss), p),
             })
             .children(len.map(|len| position(kind, at, len, p)))
+            .children(s.audition)
         }
     };
     v_flex()

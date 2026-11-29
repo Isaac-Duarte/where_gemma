@@ -275,7 +275,7 @@ fn stdout(cmd: &mut Command) -> Option<String> {
 }
 
 /// Runs a short-lived helper, turning a non-zero exit into its first line of stderr.
-fn run(cmd: &mut Command) -> Result<()> {
+pub(super) fn run(cmd: &mut Command) -> Result<()> {
     let name = cmd.get_program().to_string_lossy().into_owned();
     let out = cmd.output().with_context(|| name.clone())?;
     let err = String::from_utf8_lossy(&out.stderr);

@@ -10,15 +10,17 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::audition;
 use super::commands::CommandAction;
 use super::search::Trouble;
 use super::{
     BAR_H, Body, CONTEXT, Chip, Close, CopyPath, CopySelected, FIRST_RUN_FOLDERS, FOOT_H,
-    FindSimilar, LIST_W, Launcher, NextMatch, PrevMatch, ROW_H, SelectNext, SelectPrev, StepBack,
-    TileLeft, TileRight, ToggleActions, close,
+    FindSimilar, LIST_W, Launcher, NextMatch, PlayAudio, PrevMatch, ROW_H, SelectNext, SelectPrev,
+    StepBack, TileLeft, TileRight, ToggleActions, TogglePlayback, close,
 };
 use crate::config;
 use crate::config::power::Mode;
+use crate::desktop::apps::Kind;
 use crate::desktop::tray;
 use crate::index::store::{Hit, Scope};
 use crate::ui::notice::{Click, Notice, Tone};
@@ -37,6 +39,7 @@ impl Launcher {
                 Chip::Only(Scope::Video) => "Video".to_string(),
                 Chip::Only(Scope::Programs) => "Programs".to_string(),
                 Chip::Only(Scope::Clipboard) => "Clipboard".to_string(),
+                Chip::Only(Scope::Recent) => "Recent".to_string(),
                 Chip::Only(Scope::Files) => "Files".to_string(),
                 Chip::Plugin { name, .. } => name.clone(),
                 Chip::Similar(path) => format!("Similar to {}", file_name(path)),
@@ -98,7 +101,7 @@ impl Launcher {
                     Styled::h(
                         Input::new(&self.input)
                             .appearance(false)
-                            .aria_label("Search your apps and files")
+                            .aria_label("Search your apps, settings and files")
                             .on_paste(move |item, window, cx| {
                                 launcher
                                     .update(cx, |this, cx| this.handle_paste(item, window, cx))
@@ -269,6 +272,7 @@ impl Launcher {
     pub(super) fn rest_title(&self) -> &'static str {
         match self.scope {
             Some(Chip::Similar(_) | Chip::SimilarImage { .. }) => "Similar files",
+            Some(Chip::Only(Scope::Recent)) => "Newest first",
             _ if self.query.is_empty() && !self.by_words => "Filtered",
             _ if self.by_words => "Words",
             Some(Chip::Only(Scope::Code)) => "Meaning · code",
@@ -304,7 +308,11 @@ impl Launcher {
             rows.push(self.plugin_row(ix, cx).into_any_element());
         }
         if !self.apps.is_empty() {
-            let title = if self.programs() { "Programs" } else { "Apps" };
+            let title = match () {
+                _ if self.programs() => "Programs",
+                _ if self.apps.iter().all(|a| a.kind != Kind::App) => "System",
+                _ => "Apps",
+            };
             rows.push(band(title, "", p).into_any_element());
         }
         for i in 0..self.apps.len() {
@@ -446,6 +454,7 @@ impl Launcher {
             _ => None,
         };
         let line = match () {
+            _ if self.recent() => "No recent file matches".to_string(),
             _ if programs => "No program has that name".to_string(),
             _ if clipboard => {
                 if self.query.trim().is_empty() {
@@ -454,6 +463,7 @@ impl Launcher {
                     "No clipboard entry matches".to_string()
                 }
             }
+            _ if plugin_name.is_some() && self.loading => "Reading…".to_string(),
             _ if plugin_name.is_some() => {
                 format!("No results from {}", plugin_name.unwrap_or_default())
             }
@@ -583,8 +593,13 @@ impl Launcher {
                 CommandAction::Filter(_) => "Prefill",
                 _ => "Use",
             });
+            let saved = pal
+                .commands
+                .get(self.selected)
+                .is_some_and(|cmd| matches!(cmd.action, CommandAction::Saved(_)));
             return bar
                 .child(div().flex_1().min_w_0().children(status))
+                .when(saved, |bar| bar.child(key("Ctrl K", "Unpin".into())))
                 .children(enter_verb.map(|verb| {
                     key("↵", verb.into())
                         .text_color(p.ink)
@@ -599,6 +614,12 @@ impl Launcher {
         let app = self.app(self.selected);
         let clip = self.clip_hit(self.selected);
         let selected = self.active_hit(self.selected);
+        // The grid has no preview pane to offer it in.
+        let play = self.audible().filter(|_| self.grid_shown()).map(|hit| {
+            let playing = self.playing(&hit);
+            let verb = if playing { "Stop" } else { "Play" };
+            key(self.play_key(), verb.into())
+        });
         // The list's preview pane names the selected file; the grid has only this.
         let named = selected.as_ref().filter(|_| self.grid_shown()).map(|hit| {
             h_flex()
@@ -631,10 +652,7 @@ impl Launcher {
             true => ph.item.action.default_verb().to_string(),
             false => ph.item.verb.clone(),
         });
-        let launch = app.map(|app| match app.terminal {
-            true => "Launch in terminal".to_string(),
-            false => "Launch".to_string(),
-        });
+        let launch = app.map(|app| app.verb());
         let clip_verb = clip.map(|_| "Copy".to_string());
         let verb = plugin_verb.or(launch).or(clip_verb).or_else(|| {
             let hit = selected.as_ref()?;
@@ -657,6 +675,7 @@ impl Launcher {
         let has_selection =
             plugin.is_some() || app.is_some() || clip.is_some() || selected.is_some();
         bar.child(left)
+            .children(play)
             .children(verb.map(|verb| {
                 key("↵", verb)
                     .text_color(p.ink)
@@ -688,6 +707,55 @@ impl Launcher {
                         .child(key("Ctrl K", "Actions".into())),
                 )
             })
+    }
+
+    fn playing(&self, hit: &Hit) -> bool {
+        self.audition
+            .as_ref()
+            .is_some_and(|a| a.key.0 == hit.path && a.key.1 == hit.loc)
+    }
+
+    /// The key that toggles playback now: Space types until the selection has been moved.
+    fn play_key(&self) -> &'static str {
+        match self.stepped {
+            true => "Space",
+            false => "Ctrl Space",
+        }
+    }
+
+    /// Under a recording's preview: how to hear it, or that it is playing.
+    fn audition_bar(&self, hit: &Hit, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !matches!(
+            preview::kind(&hit.path),
+            preview::Kind::Audio | preview::Kind::Video
+        ) {
+            return None;
+        }
+        let p = palette(cx);
+        let playing = self.playing(hit);
+        let from = crate::index::extract::mmss(audition::start_of(hit));
+        let (icon, says) = match playing {
+            true => (IconName::Square, format!("Playing from {from}")),
+            false => (IconName::Play, format!("Listen from {from}")),
+        };
+        let bar = h_flex()
+            .id("audition")
+            .role(Role::Button)
+            .aria_label(if playing { "Stop playback" } else { "Play" })
+            .flex_none()
+            .px_2p5()
+            .py_1p5()
+            .gap_2()
+            .items_center()
+            .rounded(px(RADIUS_ROW))
+            .bg(if playing { p.marker } else { p.chip })
+            .text_color(if playing { p.marker_ink } else { p.ink2 })
+            .text_size(px(12.))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_audition(cx)))
+            .child(theme::icon(icon).size(px(13.)).flex_none())
+            .child(div().flex_1().min_w_0().truncate().child(says))
+            .child(theme::keycap(self.play_key(), p));
+        Some(bar.into_any_element())
     }
 
     fn results(&self, cx: &mut Context<Self>) -> Div {
@@ -753,8 +821,10 @@ impl Launcher {
                                 )
                                 .into_any_element()
                         });
+                        let audition = self.audition_bar(hit, cx);
                         preview::pane(
                             preview::Shown {
+                                audition,
                                 hit,
                                 image: image.clone(),
                                 details: self.details.get(&key).and_then(Option::as_ref),
@@ -991,11 +1061,24 @@ impl Render for Launcher {
         self.request(window, cx);
         self.request_tiles(window, cx);
         self.update_preview();
+        self.sync_audition();
 
         v_flex()
             .key_context(CONTEXT)
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.vertical(true, cx)))
-            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.vertical(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &SelectNext, window, cx| this.vertical(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectPrev, window, cx| this.vertical(false, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PlayAudio, _, cx| {
+                // Otherwise it is a space in the query.
+                match this.stepped && this.audible().is_some() {
+                    true => this.toggle_audition(cx),
+                    false => cx.propagate(),
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TogglePlayback, _, cx| this.toggle_audition(cx)))
             .on_action(cx.listener(|this, _: &TileLeft, _, cx| this.sideways(false, cx)))
             .on_action(cx.listener(|this, _: &TileRight, _, cx| this.sideways(true, cx)))
             .on_action(

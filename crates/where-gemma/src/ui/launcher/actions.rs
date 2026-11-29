@@ -13,7 +13,7 @@ use super::{FOOT_H, Launcher};
 use crate::app::Core;
 use crate::clipboard::{ClipHit, ClipKind};
 use crate::config::{self, Settings};
-use crate::desktop::apps::App as Program;
+use crate::desktop::apps::{App as Program, Kind};
 use crate::index::store::Hit;
 use crate::plugins::PluginHit;
 use crate::ui::preview;
@@ -42,6 +42,23 @@ pub(super) enum MenuOp {
     TogglePinClip(i64),
     DeleteClip(i64),
     ClearClips,
+    /// Pins the query, or unpins it.
+    ToggleSaved(String),
+}
+
+impl MenuOp {
+    /// Uses a result, as opposed to managing it: what makes its query worth recalling.
+    pub(super) fn activates(&self) -> bool {
+        !matches!(
+            self,
+            Self::FindSimilar(_)
+                | Self::ExcludePath(_)
+                | Self::TogglePinClip(_)
+                | Self::DeleteClip(_)
+                | Self::ClearClips
+                | Self::ToggleSaved(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -203,24 +220,22 @@ pub(super) fn build_plugin_actions(hit: &PluginHit) -> Vec<MenuItem> {
 }
 
 pub(super) fn build_app_actions(app: &Arc<Program>) -> Vec<MenuItem> {
-    vec![
-        MenuItem {
-            label: if app.terminal {
-                "Launch in terminal".into()
-            } else {
-                "Launch".into()
-            },
-            hint: "↵",
-            icon: IconName::ExternalLink,
-            op: MenuOp::LaunchApp(app.clone()),
-        },
-        MenuItem {
+    let mut items = vec![MenuItem {
+        label: app.verb(),
+        hint: "↵",
+        icon: IconName::ExternalLink,
+        op: MenuOp::LaunchApp(app.clone()),
+    }];
+    // A session action has no file.
+    if app.kind != Kind::Session {
+        items.push(MenuItem {
             label: "Copy desktop file path".into(),
             hint: "Ctrl C",
             icon: IconName::Clipboard,
             op: MenuOp::CopyText(app.file.to_string_lossy().into_owned()),
-        },
-    ]
+        });
+    }
+    items
 }
 
 pub(super) fn build_clipboard_actions(clip: &ClipHit, model_missing: bool) -> Vec<MenuItem> {
@@ -266,6 +281,19 @@ pub(super) fn build_clipboard_actions(clip: &ClipHit, model_missing: bool) -> Ve
         op: MenuOp::ClearClips,
     });
     items
+}
+
+pub(super) fn pin_search(query: String, pinned: bool) -> MenuItem {
+    MenuItem {
+        label: if pinned { "Unpin search" } else { "Pin search" }.into(),
+        hint: "",
+        icon: if pinned {
+            IconName::PinOff
+        } else {
+            IconName::Pin
+        },
+        op: MenuOp::ToggleSaved(query),
+    }
 }
 
 fn action_icon(action: &Action) -> IconName {

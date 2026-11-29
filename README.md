@@ -1,6 +1,7 @@
 # where-gemma
 
-Find files on Aurora Linux by describing them, and start apps by name. A GPUI ([gpui-kit](https://crates.io/crates/gpui-kit))
+Find files on Aurora Linux by describing them, and start apps, settings pages and session actions
+by name. A GPUI ([gpui-kit](https://crates.io/crates/gpui-kit))
 launcher over a local index embedded with **EmbeddingGemma 2**, running in-process on
 [aurora-lily](https://github.com/aurora-silicon/aurora-lily)'s Vulkan kernels. Inspired by
 [DigUp](https://github.com/ARahim3/DigUp). Linux on Apple Silicon (aarch64) only for now.
@@ -38,6 +39,11 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   containing every query word (FTS5) get a small boost, as do files whose name has words starting
   with every query word. Best chunk per file wins. Name matches need no model, so they are listed
   first; keyword matches stand in for meaning matches when the model can't be used.
+- **Files you use** win near-ties in the launcher. A file opened from it gets up to 0.02 added to
+  its meaning score, halving every 14 days (the keyword boost is 0.08, the name boost 0.15, and
+  `eval`'s best match leads the next by about 0.1), so nothing passes a match more than 0.02 better.
+  Among name matches it can pass a name at most one character shorter. `search` and `eval` ignore
+  what you have opened, and so do the word matches listed without the model.
 - **Code** lives in its own index: source files and everything inside a git repository (READMEs,
   configs and images too). Start the query with `code:` (or `c:`).
 - **One kind of media**: start the query with `images:` (`image:`, `i:`), `audio:` (`a:`) or
@@ -48,6 +54,23 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   (`0600` permissions, skipping password-manager / sensitive entries, private keys, and file URIs),
   and embeds them locally (images on AC power) for semantic lookup. Set `clipboard_history = false`
   to disable, or run `where-gemma clipboard clear` to wipe saved entries.
+- **Recent files (`recent:`):** indexed files by when you last opened them from the launcher or
+  changed them, newest first. Words after it narrow by name (the start of a word) or text (all in
+  one passage), matched as words rather than meaning, and the inline filters work
+  (`recent: ext:pdf in:Taxes`; dates filter by modification time). Code files show only once opened
+  from here. Files opened elsewhere count only when that changes them.
+- **Search history and saved searches:** `↑` on an empty bar brings back the last query a result
+  was used from; `↑` again, while the selection is still at the top and the text unchanged, the one
+  before (the newest 50 are kept). `Ctrl+K` → **Pin search** saves the query in the field; pinned
+  ones head the `:` palette, `Enter` puts one back in the field, and `Ctrl+K` → **Unpin search**
+  removes it. These, and when files were opened, are in
+  `~/.local/share/where-gemma/searches.toml` (`0600`).
+- **Listening before opening:** on an audio or video result, `Space` plays the sound from the
+  matched time (no window, with `ffplay`) once you have moved the selection with the arrows or a
+  click since last typing; until then `Space` types a space. `Ctrl+Space`, or a click on the bar
+  under the preview, always toggles. Playback stops when you toggle it, select something else, edit
+  the query or close the launcher. If `Ctrl+Space` is also what opens the launcher (see
+  **Shortcut**), the desktop takes it first: use `Space` or the click.
 - **Model**: the model loads when the launcher opens (or the indexer needs it), the projector on the first image or audio; both are
   dropped to free GPU memory 3 minutes after a search, or 30 s after the indexer is done. The
   journal logs each load and unload. If the GPU can't hold the model, indexing waits (1 min,
@@ -73,10 +96,36 @@ you start from here come first among equal matches (counted in
   in a systemd scope of their own, so restarting where-gemma doesn't close them. Terminal apps open
   in KDE's default terminal (Konsole unless you chose another).
 
-Settings pages, power actions and window switching are KRunner things where-gemma does not do.
+## Settings and session actions
+
+They are typed like an app's name, share the three rows above the files with apps (an app comes
+first among equal matches), and need at least three letters. `Enter` means one by default only when
+its name starts with what you typed: a later word ("time" for **Date & Time**, "down" for **Shut
+Down**) or a keyword lists it and leaves the selection on the first file. They have no prefix, and
+`programs:` lists apps only.
+
+- **System Settings pages:** the installed modules KDE offers to search
+  (`X-KDE-AliasFor=systemsettings` desktop entries), with names in your language and the keywords
+  and description from each module's plugin ("wifi", "resolution", "microphone"). All the words of
+  a query must be in the name and one keyword. Phone-only and X11-only modules are left out.
+  `Enter` opens the page.
+- **Session actions:** **Lock** and **Sleep** (also "suspend") happen at once. **Restart**
+  ("reboot"), **Shut Down** ("shutdown", "power off") and **Log Out** ("logout", "sign out") only
+  open KDE's own prompt, which asks before anything happens. There is no hibernate. What you typed
+  for one is not kept in the search history, so `↑` can't bring it back under `Enter`.
+
+Window switching is a KRunner thing where-gemma does not do.
 
 ## Plugins
 
+- **Browser bookmarks and history (`bm:` / `bookmarks:`):** searches the titles and addresses in
+  your local Firefox, Zen, LibreWolf, Waterfox, Chrome, Chromium, Brave, Edge, Vivaldi and Helium
+  profiles, Flatpaks included. Every word must appear; bookmarks come before history, newest first.
+  `Enter` opens the page in your default browser; `Ctrl+Enter` or `Ctrl+K` copies the URL. Nothing
+  is read until you use `bm:`, and a browser's own files are never opened by SQLite or changed:
+  each database (with its log) is copied into a private directory under `$XDG_RUNTIME_DIR`, read
+  and deleted, and what was read stays in memory until the source changes. History is the newest
+  20,000 pages of each profile.
 - **Built-in calculator (`=` / `calc:`):** math, percentages (`18% of 240`),
   hex/binary/octal literals (`0x1a00`, `255 to hex`), and unit conversions (`42 lb to kg`,
   `72 F to C`, `1 GiB to MiB`, `1.5 h to min`) work directly as you type or behind `=` / `calc:`.
@@ -209,6 +258,8 @@ where-gemma search "code: retry with exponential backoff"
 where-gemma search "images: dog on a beach"   # up to 200 for images: and video:, else 40
 where-gemma search "p: fire"  # installed apps, without the model or index; "p:" lists them all
 where-gemma search "r: gemma" # git repositories under indexed folders ("r:" lists all)
+where-gemma search "recent: ext:pdf" # files lately opened or changed, newest first
+where-gemma search "bm: rust" # browser bookmarks and history
 where-gemma search "cb: screenshot of receipt" # search saved clipboard text & images ("cb:" lists recent)
 where-gemma clipboard clear  # wipe saved clipboard history
 where-gemma search "= 1280 * 1.75"  # built-in calculator & unit conversions (or any plugin prefix)
@@ -222,7 +273,8 @@ prompt all tie), so for tuning, write a `queries.tsv` over your own files and po
 `evals/media.sh` is the media check (KDE wallpapers plus generated audio, video and PDFs; needs
 `ffmpeg`, `magick`, `espeak-ng`): 17/17 queries at rank 1, including four search-by-example ones.
 
-**Launcher:** matching apps come first (see [Apps](#apps)), then file-name matches under **Names** (at most three) and stay where they
+**Launcher:** matching apps, settings pages and session actions come first (see [Apps](#apps) and
+[Settings and session actions](#settings-and-session-actions)), then file-name matches under **Names** (at most three) and stay where they
 are; meaning matches fill in under them. The right pane shows why the selected file matched, and the
 footer says what `Enter` will do with it. `images:` and `video:` show a **grid** of thumbnails
 instead (up to 200, video tiles with the matched moment and its time), and the footer names the
@@ -234,18 +286,20 @@ nothing wrong the bar is just the field; while indexing, paused or waiting it sa
 | Key | Does |
 |---|---|
 | `↑/↓`, `Ctrl+P/N` | Select; in the grid, by row |
+| `↑` on an empty bar | Recall recent searches, newest first |
+| `Space` / `Ctrl+Space` | On audio or video: play from the match, or stop (`Space` once the selection was moved) |
 | `←/→` | In the grid with the caret at the end of the text: next or previous tile (`←` only once you have moved the selection since typing). Otherwise they move the caret |
 | Click | Open; in the grid, select (double-click opens) |
 | `Enter` | Open, at the match (or stepped match) when the app can; on an app, launch it |
 | `Ctrl+Enter` | Show the file in Dolphin |
-| `Ctrl+K` | Actions menu (*Copy file*, *Copy matched passage*, *Copy path*, *Find similar*, *Exclude from index*) |
+| `Ctrl+K` | Actions menu (*Copy file*, *Copy matched passage*, *Copy path*, *Find similar*, *Exclude from index*, *Pin search*) |
 | `Alt+←/→`, `Ctrl+[/]` | Step through top matching pages, lines, or timestamps in the selected file (or click `<` / `>`) |
 | `Ctrl+C` / `Ctrl+Shift+C` | Copy image (for image files) or copy file (`text/uri-list`); `Ctrl+Shift+C` always copies the path |
 | `Ctrl+V` | Paste a clipboard image (or file) to search for visually similar files |
 | `Tab` | Files similar to the selected one (or autofill in the `:` palette) |
 | `:` (or click `:`) | Command & prefix palette with clickable examples; `:` mid-query autofills filters |
 | `ext:`/`type:`, `-ext:`/`-type:`, `in:`, `-in:`, `last:`, `after:`, `before:` | Inline filters and exclusions with live value autofill (e.g. `ext:pdf,md -in:archive last:7d`); filter-only queries list newest first without the GPU |
-| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:`, `cb:` `clip:`, `repo:` `r:` | At the start: search only that (becomes a chip) |
+| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:`, `cb:` `clip:`, `recent:`, `repo:` `r:`, `bm:` | At the start: search only that (becomes a chip) |
 | `Backspace` on an empty field | Remove the chip, back to the search before |
 | `Esc` | Dismiss palette, remove the chip, else close |
 
@@ -286,8 +340,9 @@ a toolbox:
 toolbox run -c gpui-kit-build bash -lc 'GLSLC=/run/host/usr/bin/glslc cargo build --release'
 ```
 
-Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `unzip`,
-`xdg-open`, `xdg-mime`, `gio`, `busctl`, `dbus-send`, `wl-copy`, `wl-paste` (wl-clipboard), `konsole` (terminal apps).
+Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `ffplay`, `unzip`,
+`xdg-open`, `xdg-mime`, `gio`, `busctl`, `dbus-send`, `wl-copy`, `wl-paste` (wl-clipboard), `konsole` (terminal apps),
+`systemsettings` and `kcmshell6` (settings pages).
 
 ## Not yet
 

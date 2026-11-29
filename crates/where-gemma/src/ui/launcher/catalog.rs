@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Launcher, ROW_H};
-use crate::desktop::apps::{self, App as Program};
+use crate::desktop::apps::{self, App as Program, Kind};
 use crate::desktop::icons::Theme;
 use crate::ui::preview;
 use crate::ui::theme::{self, Palette, RADIUS_ROW, palette};
@@ -55,7 +55,7 @@ fn load(old: &Catalog, svg: &SvgRenderer) -> Catalog {
     let theme = Theme::current(ICON_PX as i32);
     let mut icons = HashMap::new();
     for app in &apps {
-        if app.icon.is_empty() || icons.contains_key(&app.icon) {
+        if app.kind == Kind::Session || app.icon.is_empty() || icons.contains_key(&app.icon) {
             continue;
         }
         // The same image again, so its texture is reused too.
@@ -89,6 +89,16 @@ fn decode(path: &Path, svg: &SvgRenderer) -> Option<Arc<RenderImage>> {
 
 impl Launcher {
     fn app_icon(&self, app: &Program, edge: f32, color: Hsla, cx: &gpui_kit::App) -> AnyElement {
+        // The themes' power icons are dark line drawings, lost on a dark panel; ours take
+        // the text's colour.
+        let glyph = match (app.kind, app.icon.as_str()) {
+            (Kind::Session, "lock") => IconName::Lock,
+            (Kind::Session, "sleep") => IconName::Moon,
+            (Kind::Session, "restart") => IconName::RotateCw,
+            (Kind::Session, "shut-down") => IconName::Power,
+            (Kind::Session, _) => IconName::LogOut,
+            _ => IconName::AppWindow,
+        };
         let image = cx
             .try_global::<Catalog>()
             .and_then(|c| c.icons.get(&app.icon));
@@ -98,7 +108,7 @@ impl Launcher {
                 .size(px(edge))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
-            None => theme::icon(IconName::AppWindow)
+            None => theme::icon(glyph)
                 .flex_none()
                 .size(px(edge))
                 .text_color(color)

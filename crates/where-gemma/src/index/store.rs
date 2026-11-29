@@ -1,7 +1,7 @@
 //! One SQLite file: files, chunks (full 768-d vectors) and an FTS5 keyword
 //! index. A 256-d copy of every vector lives in RAM for the first-stage scan.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -72,10 +72,12 @@ pub enum Scope {
     Programs,
     /// Wayland clipboard history: stored in its own SQLite database.
     Clipboard,
+    /// Files lately opened or modified, newest first.
+    Recent,
 }
 
 /// What a query may start with to narrow it; each scope's own name comes first.
-const PREFIXES: [(&str, Scope); 18] = [
+const PREFIXES: [(&str, Scope); 19] = [
     ("code:", Scope::Code),
     ("images:", Scope::Images),
     ("image:", Scope::Images),
@@ -94,6 +96,7 @@ const PREFIXES: [(&str, Scope); 18] = [
     ("v:", Scope::Video),
     ("p:", Scope::Programs),
     ("cb:", Scope::Clipboard),
+    ("recent:", Scope::Recent),
 ];
 
 impl Scope {
@@ -505,6 +508,79 @@ impl Store {
             }
         }
         Ok(hits)
+    }
+
+    /// Files by when they were last opened from here or modified, newest first; without the
+    /// model. Of the code index, only files that were opened. Every word of `words` must start
+    /// a word of the name, or all of them be in one passage.
+    pub fn recent(
+        &self,
+        conn: &Connection,
+        words: &str,
+        filter: &Filter,
+        opened: &BTreeMap<String, i64>,
+        k: usize,
+    ) -> Result<Vec<Hit>> {
+        let terms: Vec<String> = words
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        // Each file's first passage with all the words.
+        let mut passages: HashMap<i64, i64> = HashMap::new();
+        if !terms.is_empty() {
+            let all: Vec<String> = terms.iter().map(|w| format!("\"{w}\"*")).collect();
+            let mut stmt = conn.prepare_cached(
+                "SELECT c.file_id, MIN(c.id) FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
+                 WHERE chunks_fts MATCH ?1 GROUP BY c.file_id",
+            )?;
+            let rows = stmt.query_map([all.join(" ")], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            passages = rows.collect::<rusqlite::Result<_>>()?;
+        }
+        let mut files = conn.prepare_cached("SELECT id, path, mtime, code FROM files")?;
+        let mut rows = files.query([])?;
+        let mut found = Vec::new();
+        while let Some(r) = rows.next()? {
+            let file: i64 = r.get(0)?;
+            let raw: String = r.get(1)?;
+            let mtime: i64 = r.get(2)?;
+            let path = Path::new(&raw);
+            let used = opened.get(&raw).copied();
+            if (used.is_none() && Scope::of(path, r.get(3)?) == Scope::Code)
+                || !filter.matches(path, mtime)
+            {
+                continue;
+            }
+            let name = path.file_name().unwrap_or_default();
+            let name = name.to_string_lossy().to_lowercase();
+            let named = terms.iter().all(|t| {
+                name.split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w.starts_with(t.as_str()))
+            });
+            let passage = passages.get(&file).copied();
+            if named || passage.is_some() {
+                found.push((used.unwrap_or(0).max(mtime), file, passage));
+            }
+        }
+        found.sort_by_key(|(when, file, _)| (std::cmp::Reverse(*when), *file));
+        let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
+        let mut first =
+            conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
+        Ok(found
+            .into_iter()
+            .filter_map(|(_, file, passage)| {
+                let id = match passage {
+                    Some(id) => id,
+                    None => first.query_row([file], |r| r.get(0)).ok()?,
+                };
+                let mut hit = chunk(&mut stmt, id)?.hit;
+                if passage.is_none() {
+                    hit.loc.clear();
+                }
+                Some(hit)
+            })
+            .take(k)
+            .collect())
     }
 
     /// Chunk ids eligible under `scope` and `filter`. `None` means only `scope.holds` applies.
@@ -1507,5 +1583,76 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recent_orders_by_open_or_change_and_keeps_words_and_filters() {
+        let dir = std::env::temp_dir().join(format!("wg-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        let mut conn = store.conn().unwrap();
+        for (i, (path, mtime, text)) in [
+            ("/d/old-invoice.pdf", 10, "dentist"),
+            ("/d/notes.md", 30, "the dentist invoice"),
+            ("/d/photo.txt", 20, "a beach"),
+            ("/d/main.rs", 40, "fn invoice() {}"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stamp = Stamp {
+                mtime,
+                size: 1,
+                mods: 0,
+            };
+            let piece = Piece {
+                loc: "L3".into(),
+                text: text.into(),
+                media: None,
+            };
+            let code = path.ends_with(".rs");
+            store
+                .put(
+                    &mut conn,
+                    Path::new(path),
+                    stamp,
+                    code,
+                    &[piece],
+                    &[unit(i)],
+                )
+                .unwrap();
+        }
+        let recent = |words: &str, filter: &str, opened: &[(&str, i64)]| {
+            let (filter, _) = crate::index::filter::parse(filter, 100);
+            let opened = opened.iter().map(|(p, t)| (p.to_string(), *t)).collect();
+            store
+                .recent(&conn, words, &filter, &opened, 10)
+                .unwrap()
+                .into_iter()
+                .map(|h| format!("{}@{}", h.path.display(), h.loc))
+                .collect::<Vec<_>>()
+        };
+        // Code stays out until it is opened; opening lifts the oldest file to the top.
+        assert_eq!(
+            recent("", "", &[]),
+            ["/d/notes.md@", "/d/photo.txt@", "/d/old-invoice.pdf@"]
+        );
+        assert_eq!(
+            recent("", "", &[("/d/old-invoice.pdf", 50), ("/d/main.rs", 45)]),
+            [
+                "/d/old-invoice.pdf@",
+                "/d/main.rs@",
+                "/d/notes.md@",
+                "/d/photo.txt@"
+            ]
+        );
+        // By name, or by a passage (which is then shown); filters narrow.
+        assert_eq!(
+            recent("invoice", "", &[]),
+            ["/d/notes.md@L3", "/d/old-invoice.pdf@"]
+        );
+        assert_eq!(recent("invoice", "ext:pdf", &[]), ["/d/old-invoice.pdf@"]);
+        assert!(recent("zzz", "", &[]).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

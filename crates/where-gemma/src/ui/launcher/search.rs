@@ -57,6 +57,13 @@ fn without_model(quick: Quick) -> Found {
     }
 }
 
+/// The name and word matches, names in use first among near-equals.
+fn quick(core: &Core, query: &str) -> Quick {
+    let mut quick = core.quick(query).unwrap_or_default();
+    crate::history::load().favor_names(&mut quick.names);
+    quick
+}
+
 /// Why meaning results are missing.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Trouble {
@@ -71,6 +78,15 @@ impl Trouble {
     fn missing_model() -> Self {
         Self {
             headline: "The model file is missing. Showing name and word matches only.".into(),
+            detail: String::new(),
+            waiting: false,
+        }
+    }
+
+    /// Nothing else to show, so the error is the headline.
+    fn plain(e: &anyhow::Error) -> Self {
+        Self {
+            headline: format!("{e:#}"),
             detail: String::new(),
             waiting: false,
         }
@@ -119,6 +135,8 @@ impl Launcher {
         self.open_error = None;
         self.actions_menu = None;
         self.stepped = false;
+        // Sound stops with the query it was found by.
+        self.audition = None;
         let value = self.value(cx);
         let was_value_palette = matches!(
             self.palette.as_ref().map(|p| p.mode),
@@ -131,7 +149,8 @@ impl Launcher {
             &self.facets,
             was_value_palette,
         );
-        if self.palette.is_some() {
+        if let Some(pal) = &mut self.palette {
+            commands::add_saved(pal, &crate::history::load().saved);
             self.clear(cx);
             self.selected = 0;
             return;
@@ -151,6 +170,9 @@ impl Launcher {
             };
             if self.scope.as_ref() != Some(&chip) {
                 self.clear(cx);
+                if let Chip::Plugin { id, .. } = &chip {
+                    self.load_plugin(id.clone(), cx);
+                }
             }
             (self.scope, self.back) = (Some(chip), Vec::new());
             self.set_query(rest.to_string(), window, cx);
@@ -194,8 +216,14 @@ impl Launcher {
             Some(Chip::Plugin { id, .. }) => Some(id.clone()),
             _ => None,
         };
-        // With nothing typed, only the programs, clipboard, and plugin scopes have something to list.
-        if query.is_empty() && !self.programs() && !self.clipboard() && plugin_scope.is_none() {
+        // With nothing typed, only the programs, clipboard, recent and plugin scopes have something
+        // to list.
+        if query.is_empty()
+            && !self.programs()
+            && !self.clipboard()
+            && !self.recent()
+            && plugin_scope.is_none()
+        {
             return self.clear(cx);
         }
         self.list_plugins_sync(&query);
@@ -294,29 +322,48 @@ impl Launcher {
             _ => query.clone(),
         };
         let (_, filter, stripped) = crate::app::parse_query(&full);
+        // Lists by time, with or without words, and never needs the model.
+        if self.recent() {
+            let search = Box::new(move |core: &Core| match core.search(&full) {
+                Ok(rest) => Ok(Found {
+                    rest,
+                    ..Found::default()
+                }),
+                Err(e) => Err(Box::new((Trouble::plain(&e), Some(Found::default())))),
+            });
+            self.run(cx, stripped, None, search);
+            return;
+        }
         if stripped.is_empty() && filter.is_empty() {
             return self.clear(cx);
         }
         let q = full.clone();
+        // Filters alone list newest first, which use must not reorder.
+        let ranked = !stripped.is_empty();
         let search = Box::new(move |core: &Core| {
             if core.model_missing {
-                let quick = core.quick(&q).unwrap_or_default();
                 return Err(Box::new((
                     Trouble::missing_model(),
-                    Some(without_model(quick)),
+                    Some(without_model(quick(core, &q))),
                 )));
             }
             // Side by side: reading every file name mustn't delay the model's answer.
             let (quick, found) = std::thread::scope(|s| {
                 let found = s.spawn(|| core.search(&q));
-                (core.quick(&q).unwrap_or_default(), found.join())
+                (quick(core, &q), found.join())
             });
             match found.unwrap_or_else(|_| Err(anyhow::anyhow!("the search stopped"))) {
-                Ok(rest) => Ok(Found {
-                    names: quick.names,
-                    rest,
-                    ..Found::default()
-                }),
+                Ok(mut rest) => {
+                    // Here and not in `Core::search`, so `eval` never sees the user's history.
+                    if ranked {
+                        crate::history::load().favor(&mut rest);
+                    }
+                    Ok(Found {
+                        names: quick.names,
+                        rest,
+                        ..Found::default()
+                    })
+                }
                 Err(e) => Err(Box::new((Trouble::search(&e), Some(without_model(quick))))),
             }
         });
@@ -351,7 +398,11 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let target_scope = match &self.scope {
-            Some(Chip::Only(s)) if !matches!(*s, Scope::Programs | Scope::Clipboard) => *s,
+            Some(Chip::Only(s))
+                if !matches!(*s, Scope::Programs | Scope::Clipboard | Scope::Recent) =>
+            {
+                *s
+            }
             Some(Chip::SimilarImage { scope, .. }) => *scope,
             _ => Scope::Files,
         };
@@ -523,7 +574,7 @@ impl Launcher {
                                 }
                             } else {
                                 Found {
-                                    names: core.quick(&typed).unwrap_or_default().names,
+                                    names: quick(&core, &typed).names,
                                     ..Found::default()
                                 }
                             }

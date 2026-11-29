@@ -25,6 +25,8 @@ impl Launcher {
             "terminal" => Some(IconName::Terminal),
             "command" => Some(IconName::Command),
             "puzzle" => Some(IconName::Puzzle),
+            "bookmark" => Some(IconName::Bookmark),
+            "globe" => Some(IconName::Globe),
             _ => None,
         };
         if let Some(name) = bundled {

@@ -1,5 +1,8 @@
 //! Installed applications: their desktop entries (Desktop Entry Specification, parsed here as
 //! only one group and a dozen keys matter), matching them by name as you type, and starting one.
+//! KDE's settings modules and the session actions are listed and started the same way.
+
+mod system;
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -8,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use crate::config::data_dir;
 use crate::desktop::{data_dirs, home, kde_setting, open};
@@ -17,14 +20,27 @@ use crate::index::extract;
 /// Unscoped, only this many apps sit above the files.
 const FEW: usize = 3;
 
+/// What an entry is; among equal matches they are listed in this order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    #[default]
+    App,
+    /// A page of KDE's System Settings.
+    Settings,
+    /// Lock, sleep, restart, shut down, log out.
+    Session,
+}
+
 #[derive(Debug, Default)]
 pub struct App {
+    pub kind: Kind,
     /// The desktop file id: its path under `applications/`, with `-` for `/`.
     pub id: String,
     pub file: PathBuf,
     pub name: String,
     pub generic: String,
     pub comment: String,
+    /// For a session action, its other names, which count as names.
     keywords: Vec<String>,
     /// `Exec=` with the string escapes undone, quoting still on. Empty if only D-Bus starts it.
     exec: String,
@@ -165,6 +181,10 @@ fn parse(text: &str, id: String, file: PathBuf, session: &Session) -> Option<App
             .copied()
     };
     let yes = |key: &str| keys.get(key) == Some(&"true");
+    // KDE's menu hides these, but its search offers them. One that wants a file (the VPN
+    // importer) is a file handler, not a page.
+    let settings = keys.get("X-KDE-AliasFor") == Some(&"systemsettings")
+        && !keys.get("Exec").is_some_and(|e| e.contains('%'));
 
     let only = keys.get("OnlyShowIn").map(|v| list(v));
     let not = keys.get("NotShowIn").map(|v| list(v)).unwrap_or_default();
@@ -177,7 +197,10 @@ fn parse(text: &str, id: String, file: PathBuf, session: &Session) -> Option<App
         }
     });
     if keys.get("Type") != Some(&"Application")
-        || yes("NoDisplay")
+        || (yes("NoDisplay") && !settings)
+        || keys
+            .get("X-KDE-OnlyShowOnQtPlatforms")
+            .is_some_and(|p| !p.contains("wayland"))
         || yes("Hidden")
         || !shown.unwrap_or(only.is_none())
         || get("TryExec").is_some_and(|t| !t.is_empty() && !runnable(&t))
@@ -190,10 +213,17 @@ fn parse(text: &str, id: String, file: PathBuf, session: &Session) -> Option<App
         return None;
     }
     Some(App {
+        kind: match settings {
+            true => Kind::Settings,
+            false => Kind::App,
+        },
         id,
         file,
         name: unescape(localized("Name")?),
-        generic: localized("GenericName").map(unescape).unwrap_or_default(),
+        generic: match settings {
+            true => "System Settings".into(),
+            false => localized("GenericName").map(unescape).unwrap_or_default(),
+        },
         comment: localized("Comment").map(unescape).unwrap_or_default(),
         keywords: localized("Keywords").map(list).unwrap_or_default(),
         exec,
@@ -237,9 +267,13 @@ fn entries(dirs: &[PathBuf], session: &Session) -> Vec<App> {
     apps
 }
 
-/// Every installed app, alphabetically. Reads hundreds of files: never on the UI thread.
+/// Every installed app and settings page, alphabetically, and the session actions. Reads
+/// hundreds of files: never on the UI thread.
 pub fn scan() -> Vec<Arc<App>> {
-    let mut apps = entries(&data_dirs(), &Session::current());
+    let session = Session::current();
+    let mut apps = entries(&data_dirs(), &session);
+    system::describe(&mut apps, &session.locales);
+    apps.extend(system::session_actions());
     // Starting where-gemma from where-gemma would only reopen it.
     let own = format!("{}.desktop", crate::app::APP_ID);
     apps.retain(|app| app.id != own);
@@ -276,8 +310,11 @@ fn count_use(id: &str) -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Rank {
     Exact,
-    /// The name, or words of it, start with the query.
+    /// The name, or for an app a word of it, starts with the query.
     Prefix,
+    /// A word of a settings page's or session action's name does: listed, never what Enter
+    /// means, since "time" or "down" are more likely a file.
+    Word,
     /// The generic name or keywords have words that do.
     Keyword,
     /// Inside a word of the name, or in the comment.
@@ -292,47 +329,73 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 /// `query` is trimmed, lowercase and not empty.
 fn rank(app: &App, query: &str) -> Option<Rank> {
     let name = app.name.to_lowercase();
-    if name == query {
+    let other: &[String] = match app.kind {
+        Kind::Session => &app.keywords,
+        _ => &[],
+    };
+    let mut names = std::iter::once(&name).chain(other);
+    if names.clone().any(|n| n == query) {
         return Some(Rank::Exact);
     }
-    if name.starts_with(query) {
+    if names.any(|n| n.starts_with(query)) {
         return Some(Rank::Prefix);
     }
     // Every word of the query starts some word of these.
-    let start = |text: &str| {
+    let start = |texts: &[&str]| {
         let mut asked = words(query).peekable();
-        asked.peek().is_some() && asked.all(|q| words(text).any(|w| w.starts_with(q)))
+        asked.peek().is_some()
+            && asked.all(|q| {
+                let mut all = texts.iter().flat_map(|t| words(t));
+                all.any(|w| w.starts_with(q))
+            })
     };
-    let keys = format!("{name} {} {}", app.generic, app.keywords.join(" ")).to_lowercase();
-    if start(&name) {
-        Some(Rank::Prefix)
-    } else if start(&keys) {
-        Some(Rank::Keyword)
-    } else if name.contains(query) || start(&format!("{keys} {}", app.comment.to_lowercase())) {
-        Some(Rank::Weak)
-    } else {
-        None
+    if start(&[&name]) {
+        return Some(match app.kind {
+            Kind::App => Rank::Prefix,
+            _ => Rank::Word,
+        });
+    }
+    match app.kind {
+        // One keyword at a time: a page has a hundred, and any few words are among them.
+        Kind::Settings => {
+            let mut keys = app.keywords.iter();
+            keys.any(|k| start(&[&name, k])).then_some(Rank::Keyword)
+        }
+        Kind::Session => None,
+        Kind::App => {
+            let keys = format!("{name} {} {}", app.generic, app.keywords.join(" ")).to_lowercase();
+            if start(&[&keys]) {
+                Some(Rank::Keyword)
+            } else if name.contains(query) || start(&[&keys, &app.comment.to_lowercase()]) {
+                Some(Rank::Weak)
+            } else {
+                None
+            }
+        }
     }
 }
 
 /// The apps to list for `query`, and whether the first is a good enough match to be what Enter
-/// means. `all` (the `programs:` scope) lists every match; otherwise a few clear ones, so files
-/// aren't pushed out.
+/// means. `all` (the `programs:` scope) lists every matching app; otherwise a few clear matches,
+/// settings pages and session actions among them, so files aren't pushed out.
 pub fn find(apps: &[Arc<App>], query: &str, all: bool) -> (Vec<Arc<App>>, bool) {
     let query = query.trim().to_lowercase();
+    let listed = |app: &&Arc<App>| !all || app.kind == Kind::App;
     if query.is_empty() {
-        let every = if all { apps.to_vec() } else { Vec::new() };
-        return (every, all);
+        let every = apps.iter().filter(|app| all && listed(app));
+        return (every.cloned().collect(), all);
     }
     let len = query.chars().count();
     let mut found: Vec<(Rank, &Arc<App>)> = apps
         .iter()
+        .filter(listed)
         .filter_map(|app| Some((rank(app, &query)?, app)))
-        .filter(|(rank, _)| {
+        .filter(|(rank, app)| {
             all || match rank {
                 Rank::Exact => true,
-                Rank::Prefix => len >= 2,
-                Rank::Keyword => len >= 3,
+                // Two letters are too few to put a power action under Enter.
+                Rank::Prefix => len >= if app.kind == Kind::App { 2 } else { 3 },
+                Rank::Word | Rank::Keyword => len >= 3,
                 Rank::Weak => false,
             }
         })
@@ -341,7 +404,7 @@ pub fn find(apps: &[Arc<App>], query: &str, all: bool) -> (Vec<Arc<App>>, bool) 
         let name = app.name.to_lowercase();
         // As for files: the shorter name is the closer match.
         let start = !name.starts_with(&query);
-        (*rank, Reverse(app.uses), start, name.len(), name)
+        (*rank, app.kind, Reverse(app.uses), start, name.len(), name)
     });
     if !all {
         found.truncate(FEW);
@@ -457,9 +520,28 @@ fn activate(id: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Starts the app outside our service and counts it. Blocks, so never on the UI thread.
+impl App {
+    /// What Enter does. `…`: the desktop asks before anything happens.
+    pub fn verb(&self) -> String {
+        match self.kind {
+            Kind::App if self.terminal => "Launch in terminal".into(),
+            Kind::App => "Launch".into(),
+            Kind::Settings => "Open".into(),
+            Kind::Session if system::asks_first(self) => format!("{}…", self.name),
+            Kind::Session => self.name.clone(),
+        }
+    }
+}
+
+/// Starts the app outside our service and counts it. A session action is only a D-Bus call,
+/// waited for so a refusal is reported. Blocks, so never on the UI thread.
 /// Nothing from the entry goes through a shell.
 pub fn launch(app: &App) -> Result<()> {
+    if app.kind == Kind::Session {
+        let argv = command(app);
+        let (program, args) = argv.split_first().context("nothing to run")?;
+        return open::run(Command::new(program).args(args).stdin(Stdio::null()));
+    }
     if app.terminal || !app.dbus || !activate(&app.id) {
         let mut argv = command(app);
         anyhow::ensure!(!argv.is_empty(), "couldn't start {}", app.name);
@@ -673,6 +755,91 @@ mod tests {
         assert_eq!(found("  ", false), (String::new(), false));
         let (every, good) = find(&apps, "", true);
         assert_eq!((every.len(), good), (apps.len(), true));
+    }
+
+    #[test]
+    fn settings_pages_are_kept_though_hidden_from_menus() {
+        let page = "Name=Bluetooth\nNoDisplay=true\nX-KDE-AliasFor=systemsettings";
+        let found = entry(page).unwrap();
+        assert_eq!(
+            (found.kind, found.generic.as_str()),
+            (Kind::Settings, "System Settings")
+        );
+        let x11 = format!("{page}\nX-KDE-OnlyShowOnQtPlatforms=xcb");
+        assert!(entry(&x11).is_none());
+        let wayland = format!("{page}\nX-KDE-OnlyShowOnQtPlatforms=wayland");
+        assert!(entry(&wayland).is_some());
+        assert!(entry("Name=A\nNoDisplay=true\nX-KDE-AliasFor=other").is_none());
+        let handler = format!("{page}\nExec=systemsettings kcm_x --args VPN=%f");
+        assert!(entry(&handler).is_none());
+    }
+
+    #[test]
+    fn settings_and_actions_follow_apps_and_take_enter_only_from_their_start() {
+        let page = |name: &str, keywords: &[&str]| {
+            Arc::new(App {
+                kind: Kind::Settings,
+                name: name.into(),
+                generic: "System Settings".into(),
+                keywords: keywords.iter().map(|k| k.to_string()).collect(),
+                ..App::default()
+            })
+        };
+        let mut apps = vec![
+            app("Discover", "", "", "", 0),
+            app("Disks", "", "", "", 0),
+            page(
+                "Display Configuration",
+                &["monitor", "refresh rate", "hdmi"],
+            ),
+            page("Date & Time", &["clock"]),
+            page("Power Management", &["energy"]),
+        ];
+        apps.extend(system::session_actions().into_iter().map(Arc::new));
+        let found = |q: &str, all: bool| {
+            let (found, good) = find(&apps, q, all);
+            let names: Vec<String> = found.iter().map(|a| a.name.clone()).collect();
+            (names.join(", "), good)
+        };
+        let is = |names: &str, good: bool| (names.to_string(), good);
+        assert_eq!(found("display", false), is("Display Configuration", true));
+        // Apps lead, and two letters list no page or action.
+        assert_eq!(
+            found("dis", false),
+            is("Disks, Discover, Display Configuration", true)
+        );
+        assert_eq!(found("di", false), is("Disks, Discover", true));
+        assert_eq!(found("sl", false), is("", false));
+        assert_eq!(found("lo", false), is("", false));
+        // A later word, or a keyword, lists it but leaves Enter to the files.
+        assert_eq!(found("time", false), is("Date & Time", false));
+        assert_eq!(found("down", false), is("Shut Down", false));
+        assert_eq!(found("hdmi", false), is("Display Configuration", false));
+        assert_eq!(found("display refresh", false).0, "Display Configuration");
+        assert_eq!(found("monitor hdmi", false), is("", false), "two keywords");
+        // Never mid-word, by the subtitle, or among programs.
+        assert_eq!(found("hut", false), is("", false));
+        assert_eq!(found("settings", false), is("", false));
+        assert_eq!(found("display", true), is("", false));
+        assert_eq!(found("", true), is("Discover, Disks", true));
+        for (typed, action) in [
+            ("lock", "Lock"),
+            ("sle", "Sleep"),
+            ("suspend", "Sleep"),
+            ("restart", "Restart"),
+            ("reboot", "Restart"),
+            ("shutdown", "Shut Down"),
+            ("shut d", "Shut Down"),
+            ("logout", "Log Out"),
+            ("log out", "Log Out"),
+        ] {
+            assert_eq!(found(typed, false), is(action, true), "{typed}");
+        }
+        // A settings page comes before an action that matches as well.
+        assert_eq!(
+            found("power", false),
+            is("Power Management, Shut Down", true)
+        );
     }
 
     #[test]

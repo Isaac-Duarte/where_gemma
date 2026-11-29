@@ -6,7 +6,9 @@
 //! `where-gemma similar FILE` open the launcher with files similar to FILE
 //! `where-gemma index`      bring the index up to date once, then exit
 //! `where-gemma search Q`   print results for Q (`code:`, `images:`, `audio:`, `video:` or `c:`, `i:`, `a:`, `v:` narrow it;
-//!                            `programs:` or `p:` lists installed apps; `cb:`/`clip:` searches clipboard history; `=`, `calc:`, `repo:` or plugin prefixes query plugins)
+//!                            `programs:` or `p:` lists installed apps; `cb:`/`clip:` searches clipboard history;
+//!                            `recent:` lists files lately opened or changed; `=`, `calc:`, `repo:`, `bm:` or plugin
+//!                            prefixes query plugins)
 //! `where-gemma clipboard clear` clear saved clipboard history
 //! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
 
@@ -14,6 +16,7 @@ mod app;
 mod clipboard;
 mod config;
 mod desktop;
+mod history;
 mod index;
 mod plugins;
 mod ui;
@@ -107,8 +110,17 @@ fn search(query: &str) -> Result<()> {
         }
         return Ok(());
     }
+    // Neither needs the model.
+    if let Some((Scope::Recent, _)) = Scope::split(query) {
+        let core = Core::open_any(&data_dir().join("index.db"))?;
+        for hit in core.search(query)? {
+            println!("{}", hit.path.display());
+        }
+        return Ok(());
+    }
     let plugins = plugins::Registry::new();
     if let Some((scope, rest)) = plugins.split_prefix(query) {
+        plugins.load(&scope.id);
         let mut hits = plugins.query_builtins(Some(&scope.id), rest);
         hits.extend(plugins.query_external(Some(&scope.id), rest));
         hits.sort_by_key(|h| std::cmp::Reverse(h.item.priority));
