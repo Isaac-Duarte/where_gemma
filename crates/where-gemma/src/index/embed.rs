@@ -156,6 +156,9 @@ fn serve<M>(
     let mut loaded = None;
     let unload = |loaded: &mut Option<M>| {
         if loaded.take().is_some() {
+            // Freed pages between live blocks stay resident until asked for.
+            // SAFETY: takes no pointer.
+            unsafe { libc::malloc_trim(0) };
             eprintln!("where-gemma: model unloaded");
         }
     };

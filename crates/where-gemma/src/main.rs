@@ -43,7 +43,16 @@ fn socket_path() -> PathBuf {
         .join("where-gemma.sock")
 }
 
+/// glibc raises its mmap and trim thresholds to the largest block freed (up to 32 and 64 MB)
+/// and then keeps that much free at the top of each arena, one per busy thread: close to 1 GB
+/// of an idle daemon. Setting a threshold stops that.
+fn pin_malloc_thresholds() {
+    // SAFETY: sets an allocator parameter. 128 KiB is the value glibc starts from.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
+}
+
 fn main() -> Result<()> {
+    pin_malloc_thresholds();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("index") => {
@@ -235,5 +244,19 @@ fn handle(core: Arc<Core>, cmd: Cmd, cx: &mut gpui_kit::App) {
         Cmd::Similar(p) => launcher::similar(core, p, cx),
         Cmd::Menu(x, y) => menu::toggle(core, (x, y), cx),
         Cmd::Quit => cx.quit(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_large_free_does_not_raise_the_malloc_thresholds() {
+        super::pin_malloc_thresholds();
+        // Unpinned, freeing this would keep anything smaller in an arena from then on.
+        drop(std::hint::black_box(vec![1u8; 16 << 20]));
+        let block = std::hint::black_box(vec![1u8; 8 << 20]);
+        // SAFETY: glibc keeps a chunk's size word just before it; bit 1 marks a mapped chunk.
+        let size = unsafe { block.as_ptr().cast::<usize>().sub(1).read() };
+        assert!(size & 2 != 0, "an 8 MiB block came from an arena");
     }
 }
