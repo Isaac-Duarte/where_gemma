@@ -15,17 +15,21 @@ mod extract;
 mod indexer;
 mod launcher;
 mod menu;
+mod notice;
 mod open;
 mod outputs;
 mod power;
+mod preview;
 mod schedule;
 mod settings;
 mod shortcut;
 mod store;
+mod theme;
 mod tray;
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +39,7 @@ use anyhow::{Context as _, Result};
 use embed::Embedder;
 use indexer::Control;
 use power::Mode;
-use store::{Hit, Store};
+use store::{Hit, Quick, Store};
 
 const RESULTS: usize = 40;
 /// Window app id, `.desktop` file and icon name, and the portal's app id.
@@ -78,21 +82,47 @@ pub struct Core {
     pub store: Arc<Store>,
     pub embedder: Embedder,
     pub control: Arc<Control>,
+    /// There was no model file at start: nothing is embedded until a restart finds one.
+    pub model_missing: bool,
+}
+
+/// The model the configuration asks for.
+pub fn model_path() -> PathBuf {
+    config::get().model(&data_dir())
+}
+
+/// What to say when there is no model file.
+fn no_model() -> String {
+    format!(
+        "no model at {} (set `model` in {}, WHERE_GEMMA_MODEL, or link an EmbeddingGemma 2 GGUF there)",
+        model_path().display(),
+        config::path().display()
+    )
+}
+
+/// Starts the app over in this process, to load a model just chosen. Returns only on failure.
+pub fn restart() -> std::io::Error {
+    match std::env::current_exe() {
+        Ok(exe) => std::process::Command::new(exe).arg("daemon").exec(),
+        Err(e) => e,
+    }
 }
 
 impl Core {
+    /// For the command line, which can do nothing without the model.
     fn open(db: &Path) -> Result<Self> {
-        let data = data_dir();
-        std::fs::create_dir_all(db.parent().unwrap_or(&data))?;
-        let model = config::get().model(&data);
-        anyhow::ensure!(
-            model.exists(),
-            "no model at {} (set `model` in {}, WHERE_GEMMA_MODEL, or link an EmbeddingGemma 2 GGUF there)",
-            model.display(),
-            config::path().display()
-        );
+        let core = Self::open_any(db)?;
+        anyhow::ensure!(!core.model_missing, no_model());
+        Ok(core)
+    }
+
+    /// For the app, which can still search names without the model.
+    fn open_any(db: &Path) -> Result<Self> {
+        std::fs::create_dir_all(db.parent().unwrap_or(&data_dir()))?;
+        let model = model_path();
         Ok(Self {
             store: Arc::new(Store::open(db)?),
+            model_missing: !model.exists(),
             embedder: Embedder::spawn(model),
             control: Arc::default(),
         })
@@ -100,6 +130,9 @@ impl Core {
 
     /// One line for the tray and the launcher: the indexing mode, then progress and time left.
     pub fn status_line(&self) -> String {
+        if self.model_missing {
+            return "Model file missing".into();
+        }
         let s = self.control.status();
         if s.waiting && s.mode.runs() {
             return "Waiting for GPU memory".into();
@@ -150,7 +183,7 @@ impl Core {
     }
 
     /// Name and keyword matches, without the model.
-    pub fn quick(&self, query: &str) -> Result<Vec<Hit>> {
+    pub fn quick(&self, query: &str) -> Result<Quick> {
         let (code, q) = parse_query(query);
         let q: String = q.chars().take(2000).collect();
         self.store.quick(&self.store.conn()?, &q, code, RESULTS)
@@ -203,7 +236,7 @@ impl Core {
 }
 
 /// `33796` as `33,796`.
-fn thousands(n: usize) -> String {
+pub fn thousands(n: usize) -> String {
     let mut s = n.to_string();
     for i in (1..=s.len().saturating_sub(3)).rev().step_by(3) {
         s.insert(i, ',');
@@ -212,7 +245,7 @@ fn thousands(n: usize) -> String {
 }
 
 /// Rounded coarsely, so the estimate holds still and doesn't promise more than it knows.
-fn time_left(left: Duration) -> String {
+pub fn time_left(left: Duration) -> String {
     let min = left.as_secs_f64() / 60.;
     if min < 1. {
         "less than a minute left".into()
@@ -233,7 +266,7 @@ pub fn parse_query(query: &str) -> (bool, &str) {
     }
 }
 
-fn data_dir() -> PathBuf {
+pub fn data_dir() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -317,28 +350,32 @@ fn gui(req: Option<Cmd>) -> Result<()> {
         }
     });
 
-    let core = Arc::new(Core::open(&data_dir().join("index.db"))?);
+    let core = Arc::new(Core::open_any(&data_dir().join("index.db"))?);
     core.control.set_effort(config::get().effort());
     core.control.set_limits(config::get().limits());
     core.control.set_schedule(config::get().schedule());
     indexer::keep_time(core.control.clone());
+    core.control.set_first_run(core.store.chunk_count() == 0);
     power::watch(core.control.clone());
-    indexer::start(
-        core.store.clone(),
-        core.embedder.clone(),
-        core.control.clone(),
-    );
+    if core.model_missing {
+        eprintln!("where-gemma: {}", no_model());
+    } else {
+        indexer::start(
+            core.store.clone(),
+            core.embedder.clone(),
+            core.control.clone(),
+        );
+    }
     tray::spawn(core.clone(), tx.clone());
     shortcut::spawn(tx);
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(theme::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             // Stay resident when the launcher closes; Linux defaults to quitting on the last window.
             cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
-            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
-            launcher::style_theme(cx);
+            theme::init(cx);
             launcher::init(cx);
             menu::init(cx);
             if let Some(cmd) = req {

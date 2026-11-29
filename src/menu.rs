@@ -22,10 +22,10 @@ use gpui_kit::*;
 use uuid::Uuid;
 
 use crate::config::{self, Effort};
-use crate::launcher::{self, accent, glass, hairline, muted, text};
 use crate::outputs::{self, Output};
 use crate::power::Mode;
-use crate::{Core, settings, tray};
+use crate::theme::{self, Palette, palette};
+use crate::{Core, launcher, settings, tray};
 
 actions!(tray_menu, [Next, Prev, Close]);
 const CONTEXT: &str = "TrayMenu";
@@ -98,6 +98,7 @@ fn open(core: Arc<Core>, at: (i32, i32), cx: &mut App) -> Result<()> {
     };
     // Not `gpui_kit::open_window`: its Root frames the window and paints it, all screen of it.
     let handle = cx.open_window(options, |window, cx| {
+        theme::follow(window, cx);
         cx.new(|cx| Menu::new(core, left, bottom, window, cx))
     })?;
     cx.set_global(OpenMenu(handle.into()));
@@ -168,7 +169,8 @@ impl Menu {
             tray::refresh();
             cx.notify();
         });
-        row("Effort").child(effort_buttons(self.core.control.shown_effort(), pick))
+        let shown = self.core.control.shown_effort();
+        row("Effort").child(effort_buttons(shown, palette(cx), pick))
     }
 
     /// Pauses that end by themselves; picking one closes the menu, like Pause.
@@ -179,7 +181,7 @@ impl Menu {
             window.remove_window();
         });
         let lengths = [(30, "30 min"), (60, "1 h"), (180, "3 h")];
-        row("Snooze").child(segmented("snooze", lengths, None, pick))
+        row("Snooze").child(segmented("snooze", lengths, None, palette(cx), pick))
     }
 
     fn plugged_in_only(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -211,10 +213,11 @@ pub fn effort_label(effort: Effort) -> &'static str {
 /// Low, Medium and High as one segmented control.
 pub fn effort_buttons(
     selected: Option<Effort>,
+    p: Palette,
     pick: impl Fn(&Effort, &mut Window, &mut App) + 'static,
 ) -> ButtonGroup {
     let choices = Effort::ALL.map(|e| (e, effort_label(e)));
-    segmented("effort", choices, selected, pick)
+    segmented("effort", choices, selected, p, pick)
 }
 
 /// A segmented control over `choices`, each a value and its label.
@@ -222,6 +225,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
     id: &'static str,
     choices: impl IntoIterator<Item = (T, &'static str)>,
     selected: Option<T>,
+    p: Palette,
     pick: impl Fn(&T, &mut Window, &mut App) + 'static,
 ) -> ButtonGroup {
     let pick = Rc::new(pick);
@@ -230,7 +234,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
         Button::new(label)
             .label(label)
             .selected(on)
-            .when(on, |b| b.bg(accent(0.35)))
+            .when(on, |b| b.bg(p.select).text_color(p.select_ink))
             .on_click(move |_, window, cx| pick(&value, window, cx))
     });
     ButtonGroup::new(id).outline().small().children(buttons)
@@ -247,13 +251,13 @@ fn row(label: &'static str) -> Div {
 }
 
 /// A full-width row.
-fn item(id: &'static str, icon: IconName, label: &'static str) -> Button {
+fn item(id: &'static str, icon: IconName, label: &'static str, p: Palette) -> Button {
     Button::new(id).ghost().w_full().child(
         h_flex()
             .w_full()
             .gap_3()
             .items_center()
-            .child(Icon::new(icon).text_color(muted()))
+            .child(Icon::new(icon).text_color(p.ink3))
             .child(label),
     )
 }
@@ -269,66 +273,74 @@ impl Render for Menu {
             (IconName::Pause, "Pause indexing")
         };
         let separator = || Separator::horizontal().my_1();
+        let p = palette(cx);
 
-        let panel =
-            v_flex()
-                .absolute()
-                .left(px(left))
-                .w(px(WIDTH))
-                .map(|p| {
-                    if bottom {
-                        p.bottom(px(GAP))
-                    } else {
-                        p.top(px(GAP))
-                    }
-                })
-                .p_1p5()
-                .gap_0p5()
-                .bg(glass())
-                .border_1()
-                .border_color(hairline())
-                .rounded(px(launcher::RADIUS))
-                .shadow_lg()
-                .occlude()
-                .on_mouse_down_out(|_, window, _| window.remove_window())
-                .child(div().px_3().py_1().text_xs().text_color(muted()).child(
-                    launcher::status_row(
+        let panel = v_flex()
+            .absolute()
+            .left(px(left))
+            .w(px(WIDTH))
+            .map(|panel| {
+                if bottom {
+                    panel.bottom(px(GAP))
+                } else {
+                    panel.top(px(GAP))
+                }
+            })
+            .p_1p5()
+            .gap_0p5()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.edge)
+            .rounded(px(theme::RADIUS))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(|_, window, _| window.remove_window())
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(p.ink3)
+                    .child(theme::status_row(
                         self.core.status_line(),
                         self.core.control.status().progress(),
-                    ),
-                ))
-                .child(separator())
-                .child(
-                    item("search", IconName::Search, "Search").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            window.remove_window();
-                            launcher::show(this.core.clone(), cx);
-                        },
+                        p,
                     )),
-                )
-                .child(item("pause", pause_icon, pause_label).on_click(cx.listener(
+            )
+            .child(separator())
+            .child(
+                item("search", IconName::Search, "Search", p).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        window.remove_window();
+                        launcher::show(this.core.clone(), cx);
+                    },
+                )),
+            )
+            .child(
+                item("pause", pause_icon, pause_label, p).on_click(cx.listener(
                     move |this, _, window, _| {
                         this.core.control.set_user_paused(!paused);
                         tray::refresh();
                         window.remove_window();
                     },
-                )))
-                .child(self.snooze(cx))
-                .child(self.effort(cx))
-                .when_some(self.core.schedule_note(), |panel, note| {
-                    panel.child(div().px_3().text_xs().text_color(muted()).child(note))
-                })
-                .child(self.plugged_in_only(cx))
-                .child(
-                    item("settings", IconName::Settings, "Settings…").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            window.remove_window();
-                            settings::show(this.core.clone(), cx);
-                        },
-                    )),
-                )
-                .child(separator())
-                .child(item("quit", IconName::Close, "Quit").on_click(|_, _, cx| cx.quit()));
+                )),
+            )
+            .child(self.snooze(cx))
+            .child(self.effort(cx))
+            .when_some(self.core.schedule_note(), |panel, note| {
+                panel.child(div().px_3().text_xs().text_color(p.ink3).child(note))
+            })
+            .child(self.plugged_in_only(cx))
+            .child(
+                item("settings", IconName::Settings, "Settings…", p).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        window.remove_window();
+                        settings::show(this.core.clone(), cx);
+                    },
+                )),
+            )
+            .child(separator())
+            .child(item("quit", IconName::Close, "Quit", p).on_click(|_, _, cx| cx.quit()));
 
         div()
             .key_context(CONTEXT)
@@ -340,7 +352,7 @@ impl Render for Menu {
             // No Root here to set these.
             .font_family(cx.theme().font_family.clone())
             .text_sm()
-            .text_color(text())
+            .text_color(p.ink)
             .child(panel)
     }
 }

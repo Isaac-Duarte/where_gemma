@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::config::{self, Effort, Row, Settings};
-use crate::launcher::{hairline, muted, text};
+use crate::theme::{self, palette};
 use crate::{Core, menu, open, outputs, schedule, tray};
 
 /// A schedule block being edited.
@@ -53,9 +53,26 @@ impl BlockRow {
 
 /// Each tab's name, and which of `View::form`'s sections it holds: the first, and how many.
 const TABS: [(&str, usize, usize); 3] = [("Folders", 0, 2), ("Indexing", 2, 3), ("General", 5, 2)];
+/// Places in `TABS`.
+pub const INDEXING_TAB: usize = 1;
+pub const GENERAL_TAB: usize = 2;
 
-struct OpenSettings(AnyWindowHandle);
+struct OpenSettings(AnyWindowHandle, Entity<View>);
 impl Global for OpenSettings {}
+
+/// Opens the settings window at the tab that explains a state.
+pub fn show_tab(core: Arc<Core>, tab: usize, cx: &mut App) {
+    show(core, cx);
+    let Some((handle, view)) = cx.try_global::<OpenSettings>().map(|s| (s.0, s.1.clone())) else {
+        return;
+    };
+    let _ = handle.update(cx, |_, _, cx| {
+        view.update(cx, |view, cx| {
+            view.tab = tab;
+            cx.notify();
+        })
+    });
+}
 
 /// Opens the settings window, or brings the open one to the front.
 pub fn show(core: Arc<Core>, cx: &mut App) {
@@ -88,10 +105,11 @@ pub fn show(core: Arc<Core>, cx: &mut App) {
         ..Default::default()
     };
     match gpui_kit::open_window(options, cx, |window, cx| {
+        theme::follow(window, cx);
         window.activate_window();
         cx.new(|cx| View::new(core, window, cx))
     }) {
-        Ok((handle, _)) => cx.set_global(OpenSettings(handle)),
+        Ok((handle, view)) => cx.set_global(OpenSettings(handle, view)),
         Err(e) => eprintln!("where-gemma: can't open settings: {e:#}"),
     }
 }
@@ -219,7 +237,10 @@ impl View {
                     .child("to")
                     .child(time(&block.to, "To"))
                     .child(div().flex_1())
-                    .child(menu::segmented("level", levels(), Some(block.effort), pick))
+                    .child({
+                        let p = palette(cx);
+                        menu::segmented("level", levels(), Some(block.effort), p, pick)
+                    })
                     .child(
                         Button::new("remove-block")
                             .ghost()
@@ -317,6 +338,13 @@ impl View {
                 }
                 tray::refresh();
                 let model = new.model != old.model;
+                // The theme may have been edited by hand since the window opened.
+                theme::apply(window.appearance(), cx);
+                // Without a model there is nothing to finish first: load it now.
+                let failed = (model && self.core.model_missing).then(crate::restart);
+                if let Some(e) = failed {
+                    eprintln!("where-gemma: can't restart: {e}");
+                }
                 // Saved blocks have new places in the file.
                 self.blocks = new
                     .schedule
@@ -362,6 +390,7 @@ impl View {
         cx: &mut Context<Self>,
     ) -> Div {
         let folders = id == "folder";
+        let muted = palette(cx).ink3;
         let home = std::env::var("HOME").unwrap_or_default();
         v_flex().children(entries.iter().enumerate().map(|(i, entry)| {
             let missing = folders && {
@@ -373,7 +402,7 @@ impl View {
                 .items_center()
                 .child(div().flex_1().min_w_0().truncate().child(entry.clone()))
                 .when(missing, |row| {
-                    row.child(div().text_xs().text_color(muted()).child("not found"))
+                    row.child(div().text_xs().text_color(muted).child("not found"))
                 })
                 .child(
                     Button::new((id, i))
@@ -390,11 +419,12 @@ impl View {
     }
 
     fn form(&self, cx: &mut Context<Self>) -> Vec<GroupBox> {
-        let section = |title: &'static str, hint: &'static str| {
+        let p = palette(cx);
+        let section = move |title: &'static str, hint: &'static str| {
             GroupBox::new()
                 .outline()
                 .title(title)
-                .child(div().text_xs().text_color(muted()).child(hint))
+                .child(div().text_xs().text_color(p.ink3).child(hint))
         };
         let row = |label: &'static str| {
             h_flex()
@@ -477,6 +507,7 @@ impl View {
             )
             .child(row("Effort").child(menu::effort_buttons(
                 Some(self.draft.effort),
+                p,
                 move |&effort, _, cx| {
                     view.update(cx, |this, cx| {
                         this.draft.effort = effort;
@@ -563,6 +594,7 @@ impl View {
 
 impl Render for View {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         let body = match &self.saved {
             Ok(_) => {
                 let (_, first, count) = TABS[self.tab];
@@ -593,7 +625,7 @@ impl Render for View {
                 .p_4()
                 .gap_3()
                 .child("config.toml has an error. Fix it by hand, then open Settings again.")
-                .child(div().text_xs().text_color(muted()).child(e.clone()))
+                .child(div().text_xs().text_color(p.ink3).child(e.clone()))
                 .into_any_element(),
         };
         let changed = self.saved.as_ref().is_ok_and(|saved| {
@@ -606,18 +638,18 @@ impl Render for View {
             .py_3()
             .items_center()
             .border_t_1()
-            .border_color(hairline())
+            .border_color(p.line)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_xs()
-                    .text_color(muted())
+                    .text_color(p.ink3)
                     // An error stays up; "Saved" goes once there is something new to apply.
                     .when_some(
                         self.note.as_ref().filter(|(_, error)| *error || !changed),
                         |note, (message, error)| {
-                            note.when(*error, |note| note.text_color(rgb(0xff7b72)))
+                            note.when(*error, |note| note.text_color(p.error))
                                 .child(message.clone())
                         },
                     ),
@@ -641,7 +673,7 @@ impl Render for View {
             .track_focus(&self.focus)
             .size_full()
             .text_sm()
-            .text_color(text())
+            .text_color(p.ink)
             .child(div().flex_1().min_h_0().child(body))
             .child(footer)
     }

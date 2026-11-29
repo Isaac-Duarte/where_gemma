@@ -64,6 +64,16 @@ pub struct Hit {
     pub similar: Vec<PathBuf>,
 }
 
+/// What `quick` found, one hit per file.
+#[derive(Default)]
+pub struct Quick {
+    /// Files whose name has words starting with the query's. `loc` is the passage that also has
+    /// them, or empty.
+    pub names: Vec<Hit>,
+    /// Other files whose text does.
+    pub words: Vec<Hit>,
+}
+
 #[derive(Default)]
 struct Mem {
     ids: Vec<i64>,
@@ -201,26 +211,37 @@ impl Store {
         Ok(ids)
     }
 
-    /// Matches that need no model, for while the user types: files whose name has words
-    /// starting with the query's, then files whose text does. One hit per file.
-    pub fn quick(&self, conn: &Connection, query: &str, code: bool, k: usize) -> Result<Vec<Hit>> {
-        let mut first =
-            conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
-        let mut ids: Vec<i64> = named(conn, query, code)?
-            .into_iter()
-            .take(k)
-            .filter_map(|(file, _)| first.query_row([file], |r| r.get(0)).ok())
-            .collect();
-        ids.extend(fts(conn, query, true)?);
+    /// Matches that need no model, for while the user types: files by name, and files by the
+    /// words in their text.
+    pub fn quick(&self, conn: &Connection, query: &str, code: bool, k: usize) -> Result<Quick> {
         let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
         let mut seen = HashSet::new();
-        Ok(ids
+        let mut words: Vec<Hit> = fts(conn, query, true)?
             .into_iter()
             .filter_map(|id| chunk(&mut stmt, id))
-            .filter(|c| c.code == code && seen.insert(c.hit.path.clone()))
+            .filter(|c| c.code == code)
             .map(|c| c.hit)
+            // A picture's or recording's text is only its name, which `named` matches itself.
+            .filter(|h| h.path.file_name() != Some(h.text.as_ref()))
+            .filter(|h| seen.insert(h.path.clone()))
+            .collect();
+        let mut first =
+            conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
+        let names = named(conn, query, code)?
+            .into_iter()
             .take(k)
-            .collect())
+            .filter_map(|(file, path)| {
+                if let Some(i) = words.iter().position(|h| h.path == path) {
+                    return Some(words.remove(i));
+                }
+                let id = first.query_row([file], |r| r.get(0)).ok()?;
+                let mut hit = chunk(&mut stmt, id)?.hit;
+                hit.loc.clear();
+                Some(hit)
+            })
+            .collect();
+        words.truncate(k);
+        Ok(Quick { names, words })
     }
 
     /// Best chunk per file, best files first. `query_vec` is a full `DIMS` vector;
@@ -614,22 +635,56 @@ mod tests {
                 )
                 .unwrap();
         }
-        let quick = |q: &str, code| -> Vec<String> {
-            let hits = store.quick(&conn, q, code, 10).unwrap();
+        let names = |hits: &[Hit]| -> Vec<String> {
             hits.iter()
                 .map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned())
                 .collect()
         };
-        // Name prefixes come first, then text prefixes; code stays apart.
+        let quick = |q: &str, code| {
+            let found = store.quick(&conn, q, code, 10).unwrap();
+            (names(&found.names), names(&found.words))
+        };
+        let only = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Name prefixes and text prefixes are told apart; code stays apart.
         assert_eq!(
             quick("Tax", false),
-            ["tax_2024_checklist.md", "scan_0042.txt"]
+            (only(&["tax_2024_checklist.md"]), only(&["scan_0042.txt"]))
         );
-        assert_eq!(quick("tax che", false), ["tax_2024_checklist.md"]);
-        assert_eq!(quick("dent", false), ["scan_0042.txt"]);
-        assert_eq!(quick("tax", true), ["taxes.py"]);
-        assert!(quick("ax", false).is_empty(), "prefixes, not substrings");
-        assert!(quick("  ", false).is_empty());
+        assert_eq!(
+            quick("tax che", false),
+            (only(&["tax_2024_checklist.md"]), only(&[]))
+        );
+        assert_eq!(quick("dent", false), (only(&[]), only(&["scan_0042.txt"])));
+        assert_eq!(quick("tax", true), (only(&["taxes.py"]), only(&[])));
+        assert_eq!(
+            quick("ax", false),
+            (only(&[]), only(&[])),
+            "prefixes, not substrings"
+        );
+        assert_eq!(quick("  ", false), (only(&[]), only(&[])));
+        // A name hit points at a passage only if one has the words.
+        let loc = |q: &str| {
+            store.quick(&conn, q, false, 10).unwrap().names[0]
+                .loc
+                .clone()
+        };
+        assert_eq!(loc("tax"), "", "the name alone");
+        let mut more = store.conn().unwrap();
+        let piece = Piece {
+            loc: "L7".into(),
+            text: "printable forms".into(),
+            media: None,
+        };
+        let stamp = Stamp {
+            mtime: 1,
+            size: 1,
+            mods: 0,
+        };
+        let path = Path::new("/d/forms.md");
+        store
+            .put(&mut more, path, stamp, false, &[piece], &[unit(4)])
+            .unwrap();
+        assert_eq!(loc("forms"), "L7", "the name and the text");
         // In the semantic search the name boost beats a weak vector match, not a strong one.
         let top = |vec: &[f32]| {
             let hits = store

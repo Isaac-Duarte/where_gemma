@@ -22,13 +22,16 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   needs the projector GGUF (`mmproj-*.gguf`) beside the model; without it everything is
   text-only. Each file stores the modality mask it was indexed with, so media files are
   re-indexed when the projector appears. Media work waits for AC power.
-- **Previews** show the image, the rendered PDF page, or the video frame at the hit, cached
-  under `~/.cache/where-gemma/thumbs`.
+- **Previews** show why a result matched: the passage with your words marked (plain text and code
+  with line numbers), the image, the rendered PDF page, or the video frame and the place in the
+  recording. Renders are cached under `~/.cache/where-gemma/thumbs`; page counts, picture sizes and
+  lengths are read from the file (`pdfinfo`, the image header, `ffprobe`) when you look at it, not
+  stored.
 - **Search**: the query (`task: search result | query: …`) is scored against a 256-d Matryoshka
   copy of every vector in RAM, the shortlist is reranked at the full 768-d from SQLite, and chunks
   containing every query word (FTS5) get a small boost, as do files whose name has words starting
-  with every query word. Best chunk per file wins. Name and keyword-prefix matches need no model,
-  so they are listed while it is still loading, and stay if the GPU can't be used.
+  with every query word. Best chunk per file wins. Name matches need no model, so they are listed
+  first; keyword matches stand in for meaning matches when the model can't be used.
 - **Code** lives in its own index: source files and everything inside a git repository (READMEs,
   configs and images too). Start the query with `code:`.
 - **Model**: the model loads when the launcher opens (or the indexer needs it), the projector on the first image or audio; both are
@@ -58,6 +61,9 @@ in lily (no dequantization before the cooperative-matrix units, ~14% more throug
 and lossless; Q8_0 or UD-Q4_K_XL only save memory.
 For media search, keep an `mmproj` GGUF in the same directory as the model (a symlinked model is
 resolved first, so beside its target).
+Without a model file the app still starts: it searches what is already indexed by name and words,
+and the launcher offers **Choose model file…**, which saves the choice and starts the app over.
+`index`, `search` and `eval` refuse to run.
 
 **Shortcut:** on first start, KDE asks you to confirm `Ctrl+Space` for "Open where-gemma" (change
 it there, or later in System Settings → Keyboard → Shortcuts). It needs the installed `.desktop`
@@ -87,6 +93,7 @@ effort = "medium"                          # low, medium (default) or high
 battery_full_above = 80                    # percent: on battery, indexing is light below this
 battery_pause_below = 20                   # percent: on battery, indexing stops below this
 plugged_in_only = false                    # true: index nothing while on battery
+theme = "dark"                             # dark (default), light or system
 
 [[schedule]]                               # any number, below every setting above
 from = "22:00"                             # local time, every day; may cross midnight
@@ -95,6 +102,11 @@ effort = "high"                            # off, low, medium or high
 ```
 
 Hand edits apply on restart: `systemctl --user restart where-gemma`.
+
+**Theme** (`theme`, for now only in the file): the launcher, tray menu and settings window are dark
+unless set to `light`, or to `system` to follow the desktop's colour scheme. A value that is none of
+these reads as dark. The text is IBM Plex, built into the binary (`assets/fonts`, SIL Open Font
+License).
 
 **Effort** sets how hard indexing works the machine. After each model call, medium rests as long
 as the call took, and low three times as long (at most 60 s at once), also sending smaller text
@@ -139,10 +151,24 @@ prompt all tie), so for tuning, write a `queries.tsv` over your own files and po
 `evals/media.sh` is the media check (KDE wallpapers plus generated audio, video and PDFs; needs
 `ffmpeg`, `magick`, `espeak-ng`): 17/17 queries at rank 1, including four search-by-example ones.
 
-Launcher keys: type to search, `↑/↓` select, `Enter` open, `Ctrl+Enter` reveal in Dolphin,
-`Esc` close. Like KRunner, it closes when you click elsewhere. To search by example, right-click a
-file in Dolphin → **Find similar files**. Every command but `daemon` talks to the running instance
-over `$XDG_RUNTIME_DIR/where-gemma.sock`.
+**Launcher:** file-name matches appear first under **Names** (at most three) and stay where they
+are; meaning matches fill in under them. The right pane shows why the selected file matched, and the
+footer says what `Enter` will do with it. Like KRunner, it closes when you click elsewhere. With
+nothing wrong the bar is just the field; while indexing, paused or waiting it says so at the right.
+
+| Key | Does |
+|---|---|
+| `↑/↓`, `Ctrl+P/N` | Select |
+| `Enter` | Open, at the match when the app can |
+| `Ctrl+Enter` | Show in Dolphin |
+| `Tab` | Files similar to the selected one |
+| `code:` | Search code (becomes a **Code** chip) |
+| `Backspace` on an empty field | Remove the chip, back to the search before |
+| `Esc` | Remove the chip, else close |
+
+To search by example from outside, right-click a file in Dolphin → **Find similar files**, or drop
+a file on the launcher. Every command but `daemon` talks to the running instance over
+`$XDG_RUNTIME_DIR/where-gemma.sock`.
 
 **Open at the match:** `Enter` opens the file in your default app for its type (System Settings →
 Default Applications), at the matched place when that app has a way to be told:

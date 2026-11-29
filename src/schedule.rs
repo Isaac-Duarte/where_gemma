@@ -102,7 +102,8 @@ fn is_twelve_hour(format: &str) -> bool {
         .any(|s| s.trim_start_matches(flags).starts_with(['I', 'l', 'r']))
 }
 
-fn local(at: SystemTime) -> libc::tm {
+/// `at` on the local calendar and clock.
+pub fn local(at: SystemTime) -> libc::tm {
     let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as libc::time_t;
     // SAFETY: `tm` is plain data, and both pointers are to live locals.
     unsafe {

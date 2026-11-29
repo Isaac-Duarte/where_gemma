@@ -44,6 +44,9 @@ pub struct Control {
     waiting: AtomicBool,
     /// The folders or exclusions changed: the indexer starts over.
     reload: AtomicBool,
+    /// Nothing was indexed when the app started, and the first walk hasn't finished.
+    // shortcut: a restart midway shows the ordinary status instead; store the fact if it matters.
+    first_run: AtomicBool,
     state: Mutex<State>,
     tx: mpsc::Sender<Msg>,
     rx: Mutex<mpsc::Receiver<Msg>>,
@@ -67,7 +70,7 @@ struct State {
 /// The schedule block in force.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scheduled {
-    index: usize,
+    pub index: usize,
     pub until: SystemTime,
     /// The block's own level; `None` is off.
     pub effort: Option<Effort>,
@@ -204,6 +207,7 @@ impl Default for Control {
             rate: Mutex::new(Rate::new(Instant::now())),
             waiting: AtomicBool::new(false),
             reload: AtomicBool::new(false),
+            first_run: AtomicBool::new(false),
             state: Mutex::new(State {
                 power: Power::default(),
                 user_paused: false,
@@ -275,6 +279,14 @@ impl Control {
 
     pub fn set_plugged_in_only(&self, on: bool) {
         self.update(|s| s.limits.plugged_in_only = on);
+    }
+
+    pub fn first_run(&self) -> bool {
+        self.first_run.load(Ordering::Relaxed)
+    }
+
+    pub fn set_first_run(&self, first_run: bool) {
+        self.first_run.store(first_run, Ordering::Relaxed);
     }
 
     /// Makes the indexer read the folders and exclusions again.
@@ -581,6 +593,7 @@ impl Indexer<'_> {
             self.index(path)?;
         }
         self.flush()?;
+        self.ctl.set_first_run(false);
         Ok(true)
     }
 
