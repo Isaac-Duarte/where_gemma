@@ -308,37 +308,44 @@ fn audio(path: &Path) -> anyhow::Result<Vec<Piece>> {
         out.status.success() && !out.stdout.is_empty(),
         "ffmpeg couldn't decode audio"
     );
-    let samples: Vec<f32> = out
-        .stdout
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
-    Ok(audio_windows(&samples)
+    let chunks = out.stdout.as_chunks::<4>().0;
+    Ok(audio_ranges(chunks.len())
         .into_iter()
-        .map(|(start, w)| media_piece(path, mmss(start), Part::Audio(w.to_vec())))
+        .map(|(start_sec, start, end)| {
+            let window = chunks[start..end]
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            media_piece(path, mmss(start_sec), Part::Audio(window))
+        })
         .collect())
 }
 
-/// (start second, samples) windows; a short tail joins the window before it.
-fn audio_windows(samples: &[f32]) -> Vec<(usize, &[f32])> {
+fn audio_ranges(sample_len: usize) -> Vec<(usize, usize, usize)> {
     let (win, hop) = (AUDIO_WINDOW_S * AUDIO_RATE, AUDIO_HOP_S * AUDIO_RATE);
     let mut out = Vec::new();
     let mut start = 0;
     loop {
-        let end = (start + win).min(samples.len());
-        out.push((start / AUDIO_RATE, &samples[start..end]));
-        if end == samples.len() || samples.len() - (start + hop) < hop / 2 {
-            if end < samples.len() {
-                let last = out.last_mut().unwrap();
-                last.1 = &samples[start..];
+        let end = (start + win).min(sample_len);
+        out.push((start / AUDIO_RATE, start, end));
+        if end == sample_len || sample_len - (start + hop) < hop / 2 {
+            if end < sample_len {
+                out.last_mut().unwrap().2 = sample_len;
             }
             break;
         }
         start += hop;
     }
     out
+}
+
+/// (start second, samples) windows; a short tail joins the window before it.
+#[cfg(test)]
+fn audio_windows(samples: &[f32]) -> Vec<(usize, &[f32])> {
+    audio_ranges(samples.len())
+        .into_iter()
+        .map(|(sec, start, end)| (sec, &samples[start..end]))
+        .collect()
 }
 
 #[cfg(test)]

@@ -67,11 +67,16 @@ fn quick(core: &Core, query: &str) -> Quick {
     quick
 }
 
+/// Name matches alone (without FTS5), using an already-loaded search history.
+fn quick_names_with(core: &Core, query: &str, history: &crate::history::Searches) -> Vec<Hit> {
+    let mut names = core.quick_names(query).unwrap_or_default();
+    history.favor_names(&mut names);
+    names
+}
+
 /// Name matches alone (without FTS5), names in use first among near-equals.
 fn quick_names(core: &Core, query: &str) -> Vec<Hit> {
-    let mut names = core.quick_names(query).unwrap_or_default();
-    crate::history::load().favor_names(&mut names);
-    names
+    quick_names_with(core, query, &crate::history::load())
 }
 
 /// Why meaning results are missing.
@@ -359,15 +364,16 @@ impl Launcher {
                 )));
             }
             // Side by side: reading every file name mustn't delay the model's answer.
+            let history = crate::history::load();
             let (names, found) = std::thread::scope(|s| {
                 let found = s.spawn(|| core.search(&q));
-                (quick_names(core, &q), found.join())
+                (quick_names_with(core, &q, &history), found.join())
             });
             match found.unwrap_or_else(|_| Err(anyhow::anyhow!("the search stopped"))) {
                 Ok(mut rest) => {
                     // Here and not in `Core::search`, so `eval` never sees the user's history.
                     if ranked {
-                        crate::history::load().favor(&mut rest);
+                        history.favor(&mut rest);
                     }
                     Ok(Found {
                         names,
@@ -574,7 +580,9 @@ impl Launcher {
                 cx.background_executor().timer(GRACE).await;
             }
             if this
-                .update(cx, |this, _| this.answered >= generation)
+                .update(cx, |this, _| {
+                    this.answered >= generation || this.generation != generation
+                })
                 .unwrap_or(true)
             {
                 return;

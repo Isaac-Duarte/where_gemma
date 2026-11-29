@@ -16,6 +16,8 @@ use super::store::{ClipboardStore, MAX_IMAGE_BYTES};
 const DEBOUNCE: Duration = Duration::from_millis(60);
 const SENSITIVE_HOLD: Duration = Duration::from_millis(250);
 const RETRY_WAIT: Duration = Duration::from_secs(30);
+const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
+const TYPES_MAX_BYTES: usize = 64 * 1024;
 
 const IMAGE_MIMES: [&str; 5] = [
     "image/png",
@@ -221,15 +223,10 @@ fn capture_loop(
 }
 
 fn capture_once(conn: &rusqlite::Connection, store: &ClipboardStore) -> anyhow::Result<bool> {
-    let types_out = Command::new("wl-paste")
-        .arg("--list-types")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    if !types_out.status.success() {
+    let Some(types_raw) = run_wl_paste(&["--list-types"], TYPES_MAX_BYTES) else {
         return Ok(false);
-    }
-    let types: Vec<String> = String::from_utf8_lossy(&types_out.stdout)
+    };
+    let types: Vec<String> = String::from_utf8_lossy(&types_raw)
         .lines()
         .map(str::to_string)
         .collect();
@@ -242,7 +239,8 @@ fn capture_once(conn: &rusqlite::Connection, store: &ClipboardStore) -> anyhow::
 
     match choice {
         MimeChoice::Text(mime) => {
-            let Some(bytes) = read_wl_paste(&["--no-newline", "--type", &mime]) else {
+            let Some(bytes) = run_wl_paste(&["--no-newline", "--type", &mime], MAX_IMAGE_BYTES)
+            else {
                 return Ok(false);
             };
             let text = String::from_utf8_lossy(&bytes);
@@ -251,7 +249,7 @@ fn capture_once(conn: &rusqlite::Connection, store: &ClipboardStore) -> anyhow::
                 .is_some_and(|(_, needs_embed)| needs_embed))
         }
         MimeChoice::Image(mime) => {
-            let Some(bytes) = read_wl_paste(&["--type", &mime]) else {
+            let Some(bytes) = run_wl_paste(&["--type", &mime], MAX_IMAGE_BYTES) else {
                 return Ok(false);
             };
             Ok(store
@@ -261,21 +259,34 @@ fn capture_once(conn: &rusqlite::Connection, store: &ClipboardStore) -> anyhow::
     }
 }
 
-fn read_wl_paste(args: &[&str]) -> Option<Vec<u8>> {
-    let mut child = Command::new("wl-paste")
-        .args(args)
+fn run_wl_paste(args: &[&str], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("wl-paste");
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .process_group(0);
+    let mut child = cmd.spawn().ok()?;
+    let group = child.id() as libc::pid_t;
+    let (done, finished) = mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        let late = finished.recv_timeout(PASTE_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout);
+        if late {
+            // SAFETY: tears down a hung `wl-paste` process group if the selection owner stalls.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        late
+    });
     let mut buf = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        let cap = (MAX_IMAGE_BYTES + 1) as u64;
+        let cap = (max_bytes + 1) as u64;
         let _ = stdout.take(cap).read_to_end(&mut buf);
     }
-    let status = child.wait().ok()?;
-    (status.success() && buf.len() <= MAX_IMAGE_BYTES).then_some(buf)
+    let status = child.wait().ok();
+    drop(done);
+    let timed_out = watchdog.join().unwrap_or(false);
+    let ok = status.is_some_and(|s| s.success());
+    (!timed_out && ok && buf.len() <= max_bytes).then_some(buf)
 }
 
 fn embed_loop(

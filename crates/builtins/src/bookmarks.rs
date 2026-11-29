@@ -7,7 +7,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::Connection;
 use serde_json::Value;
@@ -19,6 +19,7 @@ const MAX_RESULTS: usize = 50;
 const HISTORY: usize = 20_000;
 /// Seconds from 1601, where Chromium counts from, to 1970.
 const WEBKIT_EPOCH: i64 = 11_644_473_600;
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Profile roots of the Firefox family, under the home and under the XDG config directory.
 const FIREFOX_HOME: [(&str, &str); 10] = [
@@ -353,6 +354,8 @@ pub struct Bookmarks {
     env: BrowserEnv,
     /// What each source held when last read. Locked for the length of a refresh.
     loaded: Mutex<HashMap<PathBuf, (Stamp, Vec<Entry>)>>,
+    /// When sources were last checked so active typing doesn't copy 100 MB+ browser DBs repeatedly.
+    last_refresh: Mutex<Option<Instant>>,
     /// The merged entries queries read; never locked while files are.
     entries: RwLock<Arc<Vec<Entry>>>,
 }
@@ -362,34 +365,16 @@ impl Bookmarks {
         Self {
             env,
             loaded: Mutex::default(),
+            last_refresh: Mutex::default(),
             entries: RwLock::default(),
         }
     }
-}
 
-impl Provider for Bookmarks {
-    fn id(&self) -> &str {
-        "web"
-    }
-
-    fn name(&self) -> &str {
-        "Web"
-    }
-
-    fn prefixes(&self) -> &[&str] {
-        &["web:", "bookmarks:"]
-    }
-
-    fn unscoped(&self) -> bool {
-        false
-    }
-
-    fn on_demand(&self) -> bool {
-        true
-    }
-
-    /// Reads the sources that changed since last time.
-    fn refresh(&self) {
+    fn refresh_inner(&self, force: bool) {
+        let mut last = self.last_refresh.lock().unwrap_or_else(|e| e.into_inner());
+        if !force && last.is_some_and(|t| t.elapsed() < REFRESH_COOLDOWN) {
+            return;
+        }
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         let sources = sources(&self.env);
         let before = loaded.len();
@@ -418,6 +403,39 @@ impl Provider for Bookmarks {
             let merged = merge(all.flat_map(|(_, entries)| entries));
             *self.entries.write().unwrap() = Arc::new(merged);
         }
+        *last = Some(Instant::now());
+    }
+
+    #[cfg(test)]
+    fn refresh_now(&self) {
+        self.refresh_inner(true);
+    }
+}
+
+impl Provider for Bookmarks {
+    fn id(&self) -> &str {
+        "web"
+    }
+
+    fn name(&self) -> &str {
+        "Web"
+    }
+
+    fn prefixes(&self) -> &[&str] {
+        &["web:", "bookmarks:"]
+    }
+
+    fn unscoped(&self) -> bool {
+        false
+    }
+
+    fn on_demand(&self) -> bool {
+        true
+    }
+
+    /// Reads the sources that changed since last time, rate-limited by `REFRESH_COOLDOWN`.
+    fn refresh(&self) {
+        self.refresh_inner(false);
     }
 
     fn query(&self, query: &str, scoped: bool) -> Vec<Item> {
@@ -428,22 +446,32 @@ impl Provider for Bookmarks {
         let query = query.to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
         let starts = |e: &Entry, word: &str| {
-            e.title
-                .to_lowercase()
+            let title = e
+                .lower
+                .split_once('\n')
+                .map_or(e.lower.as_str(), |(t, _)| t);
+            title
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|t| t.starts_with(word))
         };
-        let mut found: Vec<&Entry> = entries
+        let mut found: Vec<((bool, bool, usize), &Entry)> = entries
             .iter()
-            .filter(|e| words.iter().all(|w| e.lower.contains(w)))
+            .enumerate()
+            .filter(|(_, e)| words.iter().all(|w| e.lower.contains(w)))
+            .map(|(i, e)| {
+                let key = (!e.bookmark, !words.iter().all(|w| starts(e, w)), i);
+                (key, e)
+            })
             .collect();
-        // Stable: newest first stays within a bookmark-or-history, title-or-not group.
-        found.sort_by_cached_key(|e| (!e.bookmark, !words.iter().all(|w| starts(e, w))));
+        if found.len() > MAX_RESULTS {
+            found.select_nth_unstable_by_key(MAX_RESULTS - 1, |&(key, _)| key);
+            found.truncate(MAX_RESULTS);
+        }
+        found.sort_unstable_by_key(|&(key, _)| key);
         found
             .into_iter()
-            .take(MAX_RESULTS)
             .enumerate()
-            .map(|(idx, e)| item(e, idx))
+            .map(|(idx, (_, e))| item(e, idx))
             .collect()
     }
 }
@@ -555,7 +583,7 @@ mod tests {
             "copies removed"
         );
 
-        // A change is picked up; an unchanged source isn't read again.
+        // An immediate refresh within cooldown skips re-copying; forced refresh picks up changes.
         places
             .execute(
                 "INSERT INTO moz_places VALUES (4, 'https://new.example/', 'Rust new', 1, 0, 99000000)",
@@ -563,6 +591,8 @@ mod tests {
             )
             .unwrap();
         provider.refresh();
+        assert_eq!(provider.query("rust new", true).len(), 1);
+        provider.refresh_now();
         assert_eq!(provider.query("rust new", true).len(), 2);
         assert!(BrowserEnv::default().home.as_os_str().is_empty());
         assert!(sources(&BrowserEnv::default()).is_empty());

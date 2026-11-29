@@ -2,7 +2,7 @@
 //! battery policy (`power::Mode`) allows.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
@@ -27,6 +27,13 @@ const MAX_DIRTY: usize = 10_000;
 /// How long an AC -> battery transition keeps inotify watches before tearing them down, so
 /// brief USB-C PD renegotiation blinks don't rebuild thousands of watches.
 const UNPLUG_GRACE: Duration = Duration::from_secs(5);
+/// Maximum time a burst keeps the debounce loop open before an indexing pass runs.
+const MAX_WAIT_FULL: Duration = Duration::from_secs(10);
+const MAX_WAIT_LIGHT: Duration = Duration::from_secs(120);
+/// Minimum interval between fallback full-walk requests after hitting the inotify watch limit.
+const WATCH_LIMIT_RESCAN: Duration = Duration::from_secs(30 * 60);
+/// Directory events yielding more than this many files in Light mode defer to the next Full walk.
+const LIGHT_DIR_LIMIT: usize = 500;
 
 /// Initial scan, then watch forever (unless `watch` is false).
 pub fn run(
@@ -71,9 +78,11 @@ fn run_with(
     let mut dirty = HashSet::new();
     // After a failed pass: when to try again, and the wait that led there.
     let (mut retry, mut delay) = (None::<Instant>, Duration::ZERO);
-    // Created while indexing can run; dropped after `unplug_grace` when Unplugged or pending rescan.
-    let mut watcher: Option<(notify::RecommendedWatcher, HashSet<PathBuf>)> = None;
+    // Created while indexing can run; dropped after `unplug_grace` when Unplugged/LowPaused or pending rescan.
+    let mut watcher: Option<(notify::RecommendedWatcher, BTreeSet<PathBuf>)> = None;
     let mut drop_watch_at: Option<Instant> = None;
+    let mut limit_hit = false;
+    let mut last_limit_rescan: Option<Instant> = None;
 
     while !ctl.reloading() {
         let mode = ctl.mode();
@@ -83,16 +92,28 @@ fn run_with(
                 let tx = ctl.tx.clone();
                 // CORE leaves out access events: a file merely opened under a root doesn't wake us.
                 let mut w = notify::RecommendedWatcher::new(
-                    move |ev| {
+                    move |mut ev: notify::Result<notify::Event>| {
+                        if let Ok(ref mut event) = ev
+                            && !event.need_rescan()
+                        {
+                            event.paths.retain(|p| notify_path_relevant(p));
+                            if event.paths.is_empty() {
+                                return;
+                            }
+                        }
                         let _ = tx.send(Some(ev));
                     },
                     notify::Config::default().with_event_kinds(EventKindMask::CORE),
                 )?;
                 // Left from watching other folders; the walk below finds anything they meant.
                 while rx.try_recv().is_ok() {}
-                let mut watched = HashSet::new();
+                let mut watched = BTreeSet::new();
                 // Watch before scanning so changes made during the scan aren't missed.
-                rescan |= watch_dirs(&mut w, roots, &mut watched);
+                limit_hit = watch_dirs(&mut w, roots, &mut watched, &|| ctl.reloading());
+                if limit_hit {
+                    last_limit_rescan = Some(Instant::now());
+                    rescan = true;
+                }
                 watcher = Some((w, watched));
                 on_watch();
             }
@@ -133,13 +154,15 @@ fn run_with(
             }
         } else {
             ctl.set_waiting(false);
-            if watcher.is_some() && (mode == Mode::Unplugged || rescan) {
+            if watcher.is_some() && (matches!(mode, Mode::Unplugged | Mode::LowPaused) || rescan) {
                 let at = *drop_watch_at.get_or_insert_with(|| Instant::now() + unplug_grace);
                 if Instant::now() >= at {
                     watcher = None;
                     dirty.clear();
                     rescan = true;
                     drop_watch_at = None;
+                    limit_hit = false;
+                    last_limit_rescan = None;
                 }
             } else {
                 drop_watch_at = None;
@@ -152,6 +175,8 @@ fn run_with(
             if !ctl.mode().runs() {
                 watcher = None;
                 drop_watch_at = None;
+                limit_hit = false;
+                last_limit_rescan = None;
             }
         }
 
@@ -166,46 +191,67 @@ fn run_with(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let mut add = |m: Msg| match m {
-            Some(Ok(ev)) => {
-                rescan |= ev.need_rescan();
-                for path in ev.paths {
-                    if let Some((w, watched)) = watcher.as_mut() {
-                        if path.is_dir() {
-                            if !watched.contains(&path) && dir_accepted(&path) {
-                                rescan |= watch_dirs(w, std::slice::from_ref(&path), watched);
+        let mut add = |m: Msg| -> bool {
+            match m {
+                Some(Ok(ev)) => {
+                    rescan |= ev.need_rescan();
+                    for path in ev.paths {
+                        if let Some((w, watched)) = watcher.as_mut() {
+                            if path.is_dir() {
+                                if !watched.contains(&path) && dir_accepted(&path) {
+                                    if limit_hit {
+                                        if last_limit_rescan
+                                            .is_none_or(|t| t.elapsed() >= WATCH_LIMIT_RESCAN)
+                                        {
+                                            rescan = true;
+                                            last_limit_rescan = Some(Instant::now());
+                                        }
+                                    } else if watch_dirs(
+                                        w,
+                                        std::slice::from_ref(&path),
+                                        watched,
+                                        &|| ctl.reloading(),
+                                    ) {
+                                        limit_hit = true;
+                                        last_limit_rescan = Some(Instant::now());
+                                        rescan = true;
+                                    }
+                                }
+                            } else if !path.exists() {
+                                unwatch_subtree(w, watched, &path);
                             }
-                        } else if !path.exists() && watched.remove(&path) {
-                            let _ = w.unwatch(&path);
-                            let prefix = path.clone();
-                            watched.retain(|p| !p.starts_with(&prefix));
+                        }
+                        if watcher.is_some() {
+                            dirty.insert(path);
                         }
                     }
-                    if watcher.is_some() {
-                        dirty.insert(path);
-                    }
                 }
+                Some(Err(e)) => {
+                    eprintln!("where-gemma: watch: {e}");
+                    rescan = true;
+                }
+                None => {}
             }
-            Some(Err(e)) => {
-                eprintln!("where-gemma: watch: {e}");
-                rescan = true;
-            }
-            None => {}
+            dirty.len() <= MAX_DIRTY
         };
-        add(first);
+        let mut within_cap = add(first);
         if ctl.mode().runs() {
-            // Debounce: gather a burst, then handle each path once. Light waits longer so a run
-            // of saves costs one GPU wake.
-            let quiet = if ctl.mode() == Mode::Light {
-                30_000
+            // Debounce: gather a burst up to a hard cap, then handle each path once. Light waits
+            // longer so a run of saves costs one GPU wake.
+            let (quiet, max_wait) = if ctl.mode() == Mode::Light {
+                (Duration::from_secs(30), MAX_WAIT_LIGHT)
             } else {
-                1500
+                (Duration::from_millis(1500), MAX_WAIT_FULL)
             };
-            while !ctl.reloading()
-                && ctl.mode().runs()
-                && let Ok(m) = rx.recv_timeout(Duration::from_millis(quiet))
-            {
-                add(m);
+            let deadline = Instant::now() + max_wait;
+            while within_cap && !ctl.reloading() && ctl.mode().runs() {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let Ok(m) = rx.recv_timeout(quiet.min(left)) else {
+                    break;
+                };
+                within_cap = add(m);
             }
         } else {
             while let Ok(m) = rx.try_recv() {
@@ -272,22 +318,33 @@ impl Indexer<'_> {
     /// Walks the roots and indexes what changed since it was stored. False if the mode left
     /// Full before the end.
     fn reconcile(&mut self, roots: &[PathBuf]) -> Result<bool> {
-        let known = self.store.known(&self.conn)?;
-        let mut seen = HashSet::new();
-        let mut todo = Vec::new();
-        for root in roots {
-            walk(root, None, &mut |p| {
-                seen.insert(p.to_path_buf());
-                if known.get(p) != stat(p).as_ref() {
-                    todo.push(p.to_path_buf());
-                }
-            });
+        let mut sorted: Vec<PathBuf> = roots.to_vec();
+        sorted.sort_by_key(|p| p.components().count());
+        let mut unique: Vec<PathBuf> = Vec::with_capacity(sorted.len());
+        for r in sorted {
+            if !unique.iter().any(|prev| r.starts_with(prev)) {
+                unique.push(r);
+            }
         }
-        let gone: Vec<PathBuf> = known
-            .keys()
-            .filter(|p| !seen.contains(*p))
-            .cloned()
-            .collect();
+        let mut known = self.store.known(&self.conn)?;
+        let mut todo = Vec::new();
+        let ctl = self.ctl;
+        for root in &unique {
+            let completed = walk_until(
+                root,
+                None,
+                &|| ctl.mode() != Mode::Full || ctl.reloading(),
+                &mut |p| {
+                    if known.remove(p) != stat(p) {
+                        todo.push(p.to_path_buf());
+                    }
+                },
+            );
+            if !completed {
+                return Ok(false);
+            }
+        }
+        let gone: Vec<PathBuf> = known.into_keys().collect();
         self.store.remove_many(&mut self.conn, &gone)?;
         newest_first(&mut todo);
         self.ctl.begin(todo.len());
@@ -305,10 +362,13 @@ impl Indexer<'_> {
     }
 
     /// Handles changed paths as the mode allows; paths left over when it pauses stay in `dirty`.
-    /// True if Light skipped heavy files, which the next walk picks up.
+    /// True if Light skipped heavy files or large directories, which the next Full walk picks up.
     fn apply(&mut self, dirty: &mut HashSet<PathBuf>) -> Result<bool> {
         let mut changed = Vec::new();
+        let mut deleted = Vec::new();
         let mut by_dir: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+        let mut deferred = false;
+        let mode = self.ctl.mode();
         for path in dirty.drain() {
             if path
                 .ancestors()
@@ -319,12 +379,27 @@ impl Indexer<'_> {
                 continue;
             }
             if path.is_dir() {
-                walk(&path, None, &mut |p| changed.push(p.to_path_buf()));
+                let count = std::cell::Cell::new(0usize);
+                let completed = walk_until(
+                    &path,
+                    None,
+                    &|| mode == Mode::Light && count.get() >= LIGHT_DIR_LIMIT,
+                    &mut |p| {
+                        count.set(count.get() + 1);
+                        changed.push(p.to_path_buf());
+                    },
+                );
+                if !completed {
+                    deferred = true;
+                }
             } else if !path.exists() {
-                self.store.remove(&self.conn, &path)?;
+                deleted.push(path);
             } else if let Some(dir) = path.parent() {
                 by_dir.entry(dir.to_path_buf()).or_default().insert(path);
             }
+        }
+        if !deleted.is_empty() {
+            self.store.remove_many(&mut self.conn, &deleted)?;
         }
         // One level of each parent, so .gitignore and the skip rules apply as in the full walk.
         // shortcut: `ignore` doesn't match a parent's `dir/` pattern against paths inside that
@@ -345,7 +420,6 @@ impl Indexer<'_> {
         newest_first(&mut changed);
         self.ctl.begin(changed.len());
 
-        let mut deferred = false;
         let mut rest = changed.into_iter();
         while let Some(path) = rest.next() {
             if self.ctl.reloading() {
@@ -567,26 +641,77 @@ fn walk_builder(dir: &Path, depth: Option<usize>) -> ignore::Walk {
 /// config's `exclude`.
 /// Symlinks aren't followed.
 fn walk(dir: &Path, depth: Option<usize>, f: &mut dyn FnMut(&Path)) {
+    walk_until(dir, depth, &|| false, f);
+}
+
+/// Walks until `stop()` becomes true. Returns `false` if interrupted early.
+fn walk_until(
+    dir: &Path,
+    depth: Option<usize>,
+    stop: &dyn Fn() -> bool,
+    f: &mut dyn FnMut(&Path),
+) -> bool {
     for entry in walk_builder(dir, depth).flatten() {
+        if stop() {
+            return false;
+        }
         if entry.file_type().is_some_and(|t| t.is_file()) && extract::indexable(entry.path()) {
             f(entry.path());
         }
     }
+    true
+}
+
+fn notify_path_relevant(path: &Path) -> bool {
+    if path
+        .ancestors()
+        .filter_map(|a| a.file_name()?.to_str())
+        .any(extract::skip_dir)
+    {
+        return false;
+    }
+    if path.is_file() {
+        return extract::indexable(path);
+    }
+    true
+}
+
+fn unwatch_subtree(
+    watcher: &mut notify::RecommendedWatcher,
+    watched: &mut BTreeSet<PathBuf>,
+    prefix: &Path,
+) {
+    let doomed: Vec<PathBuf> = watched
+        .range(prefix.to_path_buf()..)
+        .take_while(|p| p.starts_with(prefix))
+        .cloned()
+        .collect();
+    for d in doomed {
+        watched.remove(&d);
+        let _ = watcher.unwatch(&d);
+    }
 }
 
 /// Non-recursively watches every unskipped, non-gitignored directory under `roots` that isn't
-/// already in `watched`. Returns true if the OS watch limit was hit.
+/// already in `watched`. Returns true if the OS watch limit was hit or `stop()` interrupted.
 fn watch_dirs(
     watcher: &mut notify::RecommendedWatcher,
     roots: &[PathBuf],
-    watched: &mut HashSet<PathBuf>,
+    watched: &mut BTreeSet<PathBuf>,
+    stop: &dyn Fn() -> bool,
 ) -> bool {
     let mut ops = Vec::new();
     for root in roots {
+        if stop() {
+            return true;
+        }
         if !root.is_dir() {
             continue;
         }
         for entry in walk_builder(root, None).flatten() {
+            if stop() {
+                return true;
+            }
             if entry.file_type().is_some_and(|t| t.is_dir()) {
                 let path = entry.into_path();
                 if !watched.contains(&path) {
@@ -1066,11 +1191,12 @@ mod tests {
             let _ = tx.send(ev);
         })
         .unwrap();
-        let mut watched = HashSet::new();
+        let mut watched = BTreeSet::new();
         assert!(!watch_dirs(
             &mut watcher,
             std::slice::from_ref(&root),
-            &mut watched
+            &mut watched,
+            &|| false,
         ));
         assert!(watched.contains(&root));
         assert!(watched.contains(&root.join("src")));
@@ -1094,9 +1220,68 @@ mod tests {
         assert!(!watch_dirs(
             &mut watcher,
             std::slice::from_ref(&fresh),
-            &mut watched
+            &mut watched,
+            &|| false,
         ));
         assert!(watched.contains(&fresh));
+
+        // Subtree unwatch drops `/repo/src` and `/repo/src/fresh` while leaving siblings intact.
+        unwatch_subtree(&mut watcher, &mut watched, &root.join("src"));
+        assert!(!watched.contains(&root.join("src")));
+        assert!(!watched.contains(&fresh));
+        assert!(watched.contains(&root));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn btreeset_unwatch_subtree_leaves_similar_named_siblings() {
+        let (tx, _rx) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |ev| {
+            let _ = tx.send(ev);
+        })
+        .unwrap();
+        let mut watched = BTreeSet::from([
+            PathBuf::from("/a/b"),
+            PathBuf::from("/a/b/c"),
+            PathBuf::from("/a/b/d/e"),
+            PathBuf::from("/a/b-other"),
+            PathBuf::from("/a/ba"),
+        ]);
+        unwatch_subtree(&mut watcher, &mut watched, Path::new("/a/b"));
+        assert_eq!(
+            watched.into_iter().collect::<Vec<_>>(),
+            [PathBuf::from("/a/b-other"), PathBuf::from("/a/ba")]
+        );
+    }
+
+    #[test]
+    fn interrupted_reconcile_walk_does_not_delete_known_files() {
+        let dir = std::env::temp_dir().join(format!("wg-interrupt-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let kept = files.join("kept.txt");
+        std::fs::write(&kept, "hello").unwrap();
+
+        let embedder = Embedder::fake(|inputs| Ok(vec![vec![0.; embed::DIMS]; inputs.len()]));
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let ctl = Control::default();
+        let mut ix = Indexer {
+            store: &store,
+            conn: store.conn().unwrap(),
+            embedder: &embedder,
+            ctl: &ctl,
+            pending: Vec::new(),
+            did_embed: false,
+        };
+        assert!(ix.reconcile(std::slice::from_ref(&files)).unwrap());
+        assert_eq!(store.chunk_count(), 1);
+
+        // Pausing during walk must return `Ok(false)` without removing stored entries.
+        ctl.set_user_paused(true);
+        assert!(!ix.reconcile(std::slice::from_ref(&files)).unwrap());
+        assert_eq!(store.chunk_count(), 1);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1221,6 +1406,20 @@ mod tests {
 
             wait_chunks(3, &indexer);
             assert_eq!(builds.load(Ordering::Relaxed), 2);
+
+            // Sustained LowPaused (low battery) past grace also tears down watches.
+            ctl.set_limits(Limits::default());
+            ctl.set_power(Power {
+                on_battery: true,
+                percent: 10.0,
+                saver: false,
+            });
+            std::thread::sleep(Duration::from_millis(350));
+            std::fs::write(files.join("d.txt"), "delta").unwrap();
+            ctl.set_power(Power::default());
+
+            wait_chunks(4, &indexer);
+            assert_eq!(builds.load(Ordering::Relaxed), 3);
 
             ctl.reload();
             indexer.join().unwrap().unwrap();

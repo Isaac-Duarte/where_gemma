@@ -454,34 +454,48 @@ impl ClipboardStore {
         cand_ids.extend(&fts_hits);
         cand_ids.extend(&sub_hits);
 
+        let mut scored: Vec<(f32, i64)> = cand_ids
+            .into_iter()
+            .filter_map(|id| {
+                let in_fts = fts_hits.contains(&id);
+                let in_sub = sub_hits.contains(&id);
+                let mut boost = 0.0;
+                if in_fts {
+                    boost += KEYWORD_BOOST;
+                }
+                if in_sub {
+                    boost += SUBSTRING_BOOST;
+                }
+                let base = cos_by_id
+                    .get(&id)
+                    .copied()
+                    .or_else(|| (in_fts || in_sub).then_some(UNEMBEDDED_BASE))?;
+                Some((base + boost, id))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
         let sql = format!("SELECT {SELECT_COLS} FROM entries WHERE id = ?1");
         let mut stmt = conn.prepare_cached(&sql)?;
-        let mut out = Vec::new();
-        for id in cand_ids {
+        let mut out: Vec<ClipHit> = Vec::new();
+        let mut cutoff: Option<f32> = None;
+        for (score, id) in scored {
+            if let Some(min_score) = cutoff
+                && score < min_score
+            {
+                break;
+            }
             let Ok(mut hit) = stmt.query_row([id], row_to_hit) else {
                 continue;
             };
             if !matches_filter(&hit, filter) {
                 continue;
             }
-            let in_fts = fts_hits.contains(&id);
-            let in_sub = sub_hits.contains(&id);
-            let mut boost = 0.0;
-            if in_fts {
-                boost += KEYWORD_BOOST;
-            }
-            if in_sub {
-                boost += SUBSTRING_BOOST;
-            }
-            let base = cos_by_id
-                .get(&id)
-                .copied()
-                .or_else(|| (in_fts || in_sub).then_some(UNEMBEDDED_BASE));
-            let Some(base) = base else {
-                continue;
-            };
-            hit.score = base + boost;
+            hit.score = score;
             out.push(hit);
+            if k > 0 && out.len() >= k && cutoff.is_none() {
+                cutoff = Some(score);
+            }
         }
         out.sort_by(|a, b| {
             b.score
@@ -663,7 +677,7 @@ fn substring_ids(conn: &Connection, words: &str) -> Result<Vec<i64>> {
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT id, text FROM entries WHERE kind = 'text' ORDER BY copied_at DESC, id DESC",
+        "SELECT id, substr(text, 1, 16384) FROM entries WHERE kind = 'text' ORDER BY copied_at DESC, id DESC",
     )?;
     let mut rows = stmt.query([])?;
     let mut ids = Vec::new();

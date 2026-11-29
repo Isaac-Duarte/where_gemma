@@ -1,13 +1,15 @@
 //! One SQLite file: files, chunks (full 768-d vectors) and an FTS5 keyword
 //! index. A 256-d copy of every vector lives in RAM for the first-stage scan.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rusqlite::{Connection, Statement, params};
+use rusqlite::{Connection, Statement, TransactionBehavior, params};
 
 use crate::index::dates;
 use crate::index::embed::{DIMS, Identity, Modality};
@@ -34,6 +36,16 @@ const CHUNK_SQL: &str = "SELECT f.path, c.loc, c.text, c.vec, f.code, f.mtime FR
 const DUPLICATE_COS: f32 = 0.95;
 /// Top matching locations kept per file for stepping in the preview pane.
 const MAX_MATCHES: usize = 5;
+/// How long cached filter facets stay valid during bulk writes (`put`).
+const FACET_TTL: Duration = Duration::from_secs(30);
+/// Paths deleted per SQLite transaction in `remove_many` to keep write-lock holds bounded.
+const REMOVE_BATCH: usize = 2_000;
+/// Checkpoint and truncate the WAL once a batch removal drops at least this many files.
+const CHECKPOINT_THRESHOLD: usize = 1_000;
+/// Only run SQL `ORDER BY rank LIMIT ?` in `fts` for prefix terms at least this long.
+const MIN_PREFIX_CHARS: usize = 3;
+
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files(
@@ -51,7 +63,7 @@ CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
   INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text); END;
 ";
 
-const MIGRATIONS: [Migration; 2] = [unversioned, failures_and_model];
+const MIGRATIONS: [Migration; 3] = [unversioned, failures_and_model, files_mtime_index];
 
 /// The schema from before it had versions, some of it without `mods`.
 fn unversioned(conn: &Connection) -> Result<()> {
@@ -71,9 +83,15 @@ fn failures_and_model(conn: &Connection) -> Result<()> {
     )?)
 }
 
+/// Index `files(mtime)` so `filtered` and `recent` avoid full-table sorts.
+fn files_mtime_index(conn: &Connection) -> Result<()> {
+    Ok(conn.execute_batch("CREATE INDEX IF NOT EXISTS files_mtime ON files(mtime DESC);")?)
+}
+
 /// Each file's `Stamp`. One that failed under other parsers reads as changed.
 const STAMPS: &str =
     "SELECT path, mtime, size, CASE WHEN failed <> ?1 THEN -1 ELSE mods END FROM files";
+const STAMP_ONE: &str = "SELECT path, mtime, size, CASE WHEN failed <> ?1 THEN -1 ELSE mods END FROM files WHERE path = ?2";
 
 fn stamp_row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, Stamp)> {
     Ok((
@@ -236,23 +254,58 @@ pub struct Quick {
 #[derive(Default)]
 struct Mem {
     ids: Vec<i64>,
+    /// Each row's file id; `-1` marks a tombstoned row awaiting compaction.
+    file_ids: Vec<i64>,
     /// Each row's file's own scope.
     scopes: Vec<Scope>,
     /// Each row's file's `dates::of_file`.
     dates: Vec<i64>,
-    /// `max_abs / 127.0` of the normalized `SHORT`-d prefix; `0.0` marks an unembedded/zero row.
+    /// `max_abs / 127.0` of the normalized `SHORT`-d prefix; `0.0` marks an unembedded/zero or dead row.
     scales: Vec<f32>,
     vecs: Vec<i8>, // SHORT bytes per row
+    dead: usize,
 }
 
-type FacetCache = (Vec<PathBuf>, FilterFacets);
+#[derive(Clone)]
+struct FileRow {
+    path_str: String,
+    name_lower: String,
+    mtime: i64,
+    scope: Scope,
+}
+
+impl FileRow {
+    fn new(path_str: String, mtime: i64, scope: Scope) -> Self {
+        let name_lower = Path::new(&path_str)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        Self {
+            path_str,
+            name_lower,
+            mtime,
+            scope,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        Path::new(&self.path_str)
+    }
+}
+
+type FacetCache = (Vec<PathBuf>, FilterFacets, Instant);
 
 pub struct Store {
+    id: u64,
     path: PathBuf,
     mem: RwLock<Option<Mem>>,
-    /// `mem`'s length (or SQLite `COUNT(*)` before `mem` loads), read on the UI thread, which must not wait for the lock.
+    files: RwLock<Option<HashMap<i64, FileRow>>>,
+    /// `mem`'s live length (or SQLite `COUNT(*)` before `mem` loads), read on the UI thread without locking `mem`.
     count: AtomicUsize,
     facets: RwLock<Option<FacetCache>>,
+    /// Serializes SQLite write transactions with in-RAM `mem`/`files` updates without blocking readers.
+    write_lock: Mutex<()>,
     /// The model this process embeds with, if it could be identified.
     pub model: Option<Identity>,
 }
@@ -260,10 +313,13 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let store = Self {
+            id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             path: path.to_path_buf(),
             mem: RwLock::new(None),
+            files: RwLock::new(None),
             count: AtomicUsize::new(0),
             facets: RwLock::new(None),
+            write_lock: Mutex::new(()),
             model: None,
         };
         let mut conn = store.conn()?;
@@ -278,7 +334,7 @@ impl Store {
         self.mem.read().unwrap().is_some()
     }
 
-    /// Loads the `i8`-quantized `SHORT`-d prefix index into RAM on demand.
+    /// Loads the `i8`-quantized `SHORT`-d prefix index into RAM on demand, ordered by `c.id`.
     pub fn ensure_mem(&self, conn: &Connection) -> Result<()> {
         if self.is_loaded() {
             return Ok(());
@@ -290,37 +346,87 @@ impl Store {
         let n: usize = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
         let mut mem = Mem {
             ids: Vec::with_capacity(n),
+            file_ids: Vec::with_capacity(n),
             scopes: Vec::with_capacity(n),
             dates: Vec::with_capacity(n),
             scales: Vec::with_capacity(n),
             vecs: Vec::with_capacity(n * SHORT),
+            dead: 0,
         };
         let mut stmt = conn.prepare(
-            "SELECT c.id, f.code, substr(c.vec, 1, ?1), f.path, f.mtime
-             FROM chunks c JOIN files f ON f.id = c.file_id",
+            "SELECT c.id, c.file_id, f.path, f.mtime, f.code, substr(c.vec, 1, ?1)
+             FROM chunks c JOIN files f ON f.id = c.file_id
+             ORDER BY c.id",
         )?;
         let mut rows = stmt.query([(SHORT * 4) as i64])?;
         while let Some(r) = rows.next()? {
             mem.ids.push(r.get(0)?);
-            let file = PathBuf::from(r.get::<_, String>(3)?);
-            mem.scopes.push(Scope::of(&file, r.get(1)?));
-            mem.dates.push(dates::of_file(&file, r.get(4)?));
-            let (scale, q) = quantize_short(r.get_ref(2)?.as_blob()?);
+            mem.file_ids.push(r.get(1)?);
+            let file = PathBuf::from(r.get::<_, String>(2)?);
+            mem.scopes.push(Scope::of(&file, r.get(4)?));
+            mem.dates.push(dates::of_file(&file, r.get(3)?));
+            let (scale, q) = quantize_short(r.get_ref(5)?.as_blob()?);
             mem.scales.push(scale);
             mem.vecs.extend_from_slice(&q);
         }
         drop(rows);
         drop(stmt);
-        self.count.store(mem.ids.len(), Ordering::Relaxed);
+        self.count.store(mem.live_count(), Ordering::Relaxed);
         *guard = Some(mem);
         Ok(())
+    }
+
+    /// Loads the lightweight file metadata table into RAM on demand for fast name/filter/recent queries.
+    fn ensure_files(&self, conn: &Connection) -> Result<()> {
+        if self.files.read().unwrap().is_some() {
+            return Ok(());
+        }
+        let mut guard = self.files.write().unwrap();
+        if guard.is_some() {
+            return Ok(());
+        }
+        let n: usize = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
+        let mut files = HashMap::with_capacity(n);
+        let mut stmt = conn.prepare("SELECT id, path, mtime, code FROM files")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let path_str: String = r.get(1)?;
+            let mtime: i64 = r.get(2)?;
+            let code: bool = r.get(3)?;
+            let scope = Scope::of(Path::new(&path_str), code);
+            files.insert(id, FileRow::new(path_str, mtime, scope));
+        }
+        *guard = Some(files);
+        Ok(())
+    }
+
+    /// Runs `f` with a per-thread cached SQLite connection bound to this `Store` instance.
+    pub fn with_read_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        thread_local! {
+            static READ_CONN: RefCell<Option<(u64, Connection)>> = const { RefCell::new(None) };
+        }
+        let cached = READ_CONN.with(|cell| cell.borrow_mut().take());
+        let conn = match cached {
+            Some((id, conn)) if id == self.id => conn,
+            _ => self.conn()?,
+        };
+        let res = f(&conn);
+        READ_CONN.with(|cell| {
+            *cell.borrow_mut() = Some((self.id, conn));
+        });
+        res
     }
 
     /// Each thread opens its own connection; WAL lets search read while indexing writes.
     pub fn conn(&self) -> Result<Connection> {
         let conn = Connection::open(&self.path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.busy_timeout(Duration::from_secs(10))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA journal_size_limit = 67108864;",
+        )?;
         Ok(conn)
     }
 
@@ -337,9 +443,9 @@ impl Store {
 
     /// One file's, if it has one.
     pub fn stamp(&self, conn: &Connection, path: &Path) -> Option<Stamp> {
-        let sql = format!("{STAMPS} WHERE path = ?2");
+        let mut stmt = conn.prepare_cached(STAMP_ONE).ok()?;
         let args = params![extract::PARSERS, path.to_string_lossy()];
-        conn.query_row(&sql, args, stamp_row).ok().map(|row| row.1)
+        stmt.query_row(args, stamp_row).ok().map(|row| row.1)
     }
 
     /// Records the model this process embeds with. Vectors another one made are dropped (zeroed),
@@ -358,6 +464,7 @@ impl Store {
                 mem.scales.fill(0.0);
                 mem.vecs.fill(0);
             }
+            *self.facets.write().unwrap() = None;
         }
         Ok(())
     }
@@ -378,16 +485,36 @@ impl Store {
             let code = extract::in_code_index(path);
             self.put(conn, path, unmarked, code, &[piece], &[vec![0.0; DIMS]])?;
         }
-        conn.execute(
-            "UPDATE files SET mtime = ?2, size = ?3, mods = ?4, failed = ?5 WHERE path = ?1",
-            params![
-                path.to_string_lossy(),
-                stamp.mtime,
-                stamp.size,
-                stamp.mods,
-                extract::PARSERS
-            ],
-        )?;
+        let path_str = path.to_string_lossy();
+        let file_id: Option<i64> = {
+            let _write = self.write_lock.lock().unwrap();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE files SET mtime = ?2, size = ?3, mods = ?4, failed = ?5 WHERE path = ?1",
+                params![
+                    path_str.as_ref(),
+                    stamp.mtime,
+                    stamp.size,
+                    stamp.mods,
+                    extract::PARSERS
+                ],
+            )?;
+            let id = tx
+                .query_row(
+                    "SELECT id FROM files WHERE path = ?1",
+                    [path_str.as_ref()],
+                    |r| r.get(0),
+                )
+                .ok();
+            tx.commit()?;
+            id
+        };
+        if let Some(fid) = file_id
+            && let Some(files) = self.files.write().unwrap().as_mut()
+            && let Some(row) = files.get_mut(&fid)
+        {
+            row.mtime = stamp.mtime;
+        }
         Ok(())
     }
 
@@ -405,19 +532,17 @@ impl Store {
             .iter()
             .map(|v| (to_blob(v), quantize_short_f32(v)))
             .collect();
-        let mut mem = self.mem.write().unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let own = Scope::of(path, code);
+        let date = dates::of_file(path, stamp.mtime);
+
+        let _write = self.write_lock.lock().unwrap();
         schema::same_model(conn, self.model.as_ref())?;
-        let tx = conn.transaction()?;
-        let removed = remove_file_rows(&tx, path)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (removed_chunks, removed_file) = remove_file_rows(&tx, path)?;
         tx.execute(
             "INSERT INTO files(path, mtime, size, code, mods) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                path.to_string_lossy(),
-                stamp.mtime,
-                stamp.size,
-                code,
-                stamp.mods
-            ],
+            params![path_str, stamp.mtime, stamp.size, code, stamp.mods],
         )?;
         let file_id = tx.last_insert_rowid();
         let mut added = Vec::with_capacity(pieces.len());
@@ -430,27 +555,28 @@ impl Store {
             }
         }
         tx.commit()?;
-        if let Some(mem) = mem.as_mut() {
-            mem.forget(&removed);
-            let own = Scope::of(path, code);
-            let date = dates::of_file(path, stamp.mtime);
-            for (id, (scale, v)) in added {
-                mem.ids.push(id);
-                mem.scopes.push(own);
-                mem.dates.push(date);
-                mem.scales.push(scale);
-                mem.vecs.extend_from_slice(&v);
+
+        let removed_set: HashSet<i64> = removed_chunks.into_iter().collect();
+        if let Some(files) = self.files.write().unwrap().as_mut() {
+            if let Some(old_fid) = removed_file {
+                files.remove(&old_fid);
             }
-            self.count.store(mem.ids.len(), Ordering::Relaxed);
+            files.insert(file_id, FileRow::new(path_str, stamp.mtime, own));
+        }
+        let mut mem = self.mem.write().unwrap();
+        if let Some(mem) = mem.as_mut() {
+            mem.forget(&removed_set);
+            for (id, (scale, v)) in added {
+                mem.push(id, file_id, own, date, scale, &v);
+            }
+            self.count.store(mem.live_count(), Ordering::Relaxed);
         } else {
             let prev = self.count.load(Ordering::Relaxed);
             self.count.store(
-                prev.saturating_sub(removed.len()) + added.len(),
+                prev.saturating_sub(removed_set.len()) + added.len(),
                 Ordering::Relaxed,
             );
         }
-        drop(mem);
-        *self.facets.write().unwrap() = None;
         Ok(())
     }
 
@@ -464,64 +590,74 @@ impl Store {
         Ok(conn.query_row(sql, params![lo, hi], |r| r.get(0))?)
     }
 
-    /// Removes a file, or everything under a directory.
-    pub fn remove(&self, conn: &Connection, path: &Path) -> Result<()> {
-        let removed = self.remove_rows(conn, path)?;
+    fn apply_removed(&self, removed_chunks: &HashSet<i64>, removed_files: &[i64]) {
+        if let Some(files) = self.files.write().unwrap().as_mut() {
+            for fid in removed_files {
+                files.remove(fid);
+            }
+        }
         let mut mem = self.mem.write().unwrap();
         if let Some(mem) = mem.as_mut() {
-            mem.forget(&removed);
-            self.count.store(mem.ids.len(), Ordering::Relaxed);
+            mem.forget(removed_chunks);
+            self.count.store(mem.live_count(), Ordering::Relaxed);
         } else {
             let prev = self.count.load(Ordering::Relaxed);
             self.count
-                .store(prev.saturating_sub(removed.len()), Ordering::Relaxed);
+                .store(prev.saturating_sub(removed_chunks.len()), Ordering::Relaxed);
         }
-        drop(mem);
-        if !removed.is_empty() {
+    }
+
+    /// Removes a file, or everything under a directory.
+    pub fn remove(&self, conn: &Connection, path: &Path) -> Result<()> {
+        let _write = self.write_lock.lock().unwrap();
+        let tx = ImmediateTx::begin(conn)?;
+        let (cids, fids) = self.remove_rows(conn, path)?;
+        tx.commit()?;
+        let removed_chunks: HashSet<i64> = cids.into_iter().collect();
+        self.apply_removed(&removed_chunks, &fids);
+        drop(_write);
+        if !fids.is_empty() || !removed_chunks.is_empty() {
             *self.facets.write().unwrap() = None;
         }
         Ok(())
     }
 
-    /// Removes many exact file paths in one SQLite transaction and one `Mem` pass.
+    /// Removes many files or deleted directory subtrees in bounded transactions, updating `Mem` and `files`.
     pub fn remove_many(&self, conn: &mut Connection, paths: &[PathBuf]) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
-        let tx = conn.transaction()?;
-        let mut removed = HashSet::new();
-        for path in paths {
-            removed.extend(remove_file_rows(&tx, path)?);
+        let mut total_removed_files = 0usize;
+        for batch in paths.chunks(REMOVE_BATCH) {
+            let _write = self.write_lock.lock().unwrap();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut batch_chunks = HashSet::new();
+            let mut batch_files = Vec::new();
+            for path in batch {
+                let (cids, fids) = self.remove_rows(&tx, path)?;
+                batch_chunks.extend(cids);
+                batch_files.extend(fids);
+            }
+            tx.commit()?;
+            total_removed_files += batch_files.len();
+            self.apply_removed(&batch_chunks, &batch_files);
         }
-        tx.commit()?;
-        let mut mem = self.mem.write().unwrap();
-        if let Some(mem) = mem.as_mut() {
-            mem.forget(&removed);
-            self.count.store(mem.ids.len(), Ordering::Relaxed);
-        } else {
-            let prev = self.count.load(Ordering::Relaxed);
-            self.count
-                .store(prev.saturating_sub(removed.len()), Ordering::Relaxed);
-        }
-        drop(mem);
-        if !removed.is_empty() {
+        if total_removed_files > 0 {
             *self.facets.write().unwrap() = None;
+        }
+        if total_removed_files >= CHECKPOINT_THRESHOLD {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
         Ok(())
     }
 
-    fn remove_rows(&self, conn: &Connection, path: &Path) -> Result<HashSet<i64>> {
-        let mut ids = remove_file_rows(conn, path)?;
-        let (lo, hi) = dir_bounds(path);
-        let mut stmt = conn.prepare_cached(
-            "SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.path >= ?1 AND f.path < ?2",
-        )?;
-        for row in stmt.query_map(params![lo, hi], |r| r.get(0))? {
-            ids.insert(row?);
-        }
-        let mut del = conn.prepare_cached("DELETE FROM files WHERE path >= ?1 AND path < ?2")?;
-        del.execute(params![lo, hi])?;
-        Ok(ids)
+    fn remove_rows(&self, conn: &Connection, path: &Path) -> Result<(Vec<i64>, Vec<i64>)> {
+        let (mut cids, fid) = remove_file_rows(conn, path)?;
+        let mut fids: Vec<i64> = fid.into_iter().collect();
+        let (dir_cids, dir_fids) = remove_dir_rows(conn, path)?;
+        cids.extend(dir_cids);
+        fids.extend(dir_fids);
+        Ok((cids, fids))
     }
 
     /// Matches that need no model, for while the user types: files by name, and files by the
@@ -535,10 +671,10 @@ impl Store {
         k: usize,
     ) -> Result<Quick> {
         let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
-        let within = self.allowed_ids(conn, scope, filter)?;
+        let within = self.allowed_files(conn, scope, filter)?;
         let mut pos_by_path: HashMap<PathBuf, usize> = HashMap::new();
         let mut words: Vec<Hit> = Vec::new();
-        for c in fts(conn, query, true, within.as_ref())?
+        for c in fts(conn, query, true, scope, within.as_ref())?
             .into_iter()
             .filter_map(|id| chunk(&mut stmt, id))
             .filter(|c| {
@@ -576,14 +712,14 @@ impl Store {
         }
         let mut first =
             conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
-        let names = named(conn, query, scope, filter)?
+        let names = self
+            .named(conn, query, scope, filter)?
             .into_iter()
             .take(k)
             .filter_map(|(file, path)| {
                 if let Some(i) = words.iter().position(|h| h.path == path) {
                     let removed = words.remove(i);
-                    for (j, idx) in pos_by_path.iter_mut() {
-                        let _ = j;
+                    for idx in pos_by_path.values_mut() {
                         if *idx > i {
                             *idx -= 1;
                         }
@@ -616,7 +752,8 @@ impl Store {
         let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
         let mut first =
             conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
-        Ok(named(conn, query, scope, filter)?
+        Ok(self
+            .named(conn, query, scope, filter)?
             .into_iter()
             .take(k)
             .filter_map(|(file, _)| {
@@ -631,8 +768,9 @@ impl Store {
 
     /// Collects common folders and extensions present in the index for value autofill.
     pub fn filter_facets(&self, conn: &Connection, roots: &[PathBuf]) -> Result<FilterFacets> {
-        if let Some((cached_roots, cached)) = self.facets.read().unwrap().as_ref()
+        if let Some((cached_roots, cached, computed_at)) = self.facets.read().unwrap().as_ref()
             && cached_roots.as_slice() == roots
+            && computed_at.elapsed() < FACET_TTL
         {
             return Ok(cached.clone());
         }
@@ -641,11 +779,8 @@ impl Store {
             .filter(|p| !p.as_os_str().is_empty());
         let mut ext_counts: HashMap<String, usize> = HashMap::new();
         let mut dir_counts: HashMap<String, usize> = HashMap::new();
-        let mut stmt = conn.prepare_cached("SELECT path FROM files")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let raw: String = r.get(0)?;
-            let path = Path::new(&raw);
+        let mut tally = |raw: &str| {
+            let path = Path::new(raw);
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 let ext = ext.to_ascii_lowercase();
                 if (1..=12).contains(&ext.len()) {
@@ -668,6 +803,17 @@ impl Store {
                         .or_default() += 1;
                 }
             }
+        };
+        if let Some(files) = self.files.read().unwrap().as_ref() {
+            for row in files.values() {
+                tally(&row.path_str);
+            }
+        } else {
+            let mut stmt = conn.prepare_cached("SELECT path FROM files")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                tally(r.get_ref(0)?.as_str()?);
+            }
         }
         let mut exts: Vec<(String, usize)> = ext_counts.into_iter().collect();
         exts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -676,7 +822,7 @@ impl Store {
         folders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         folders.truncate(80);
         let out = FilterFacets { folders, exts };
-        *self.facets.write().unwrap() = Some((roots.to_vec(), out.clone()));
+        *self.facets.write().unwrap() = Some((roots.to_vec(), out.clone(), Instant::now()));
         Ok(out)
     }
 
@@ -735,7 +881,7 @@ impl Store {
         // Each file's first passage with all the words.
         let mut passages: HashMap<i64, i64> = HashMap::new();
         if !terms.is_empty() {
-            let all: Vec<String> = terms.iter().map(|w| format!("\"{w}\"*")).collect();
+            let all: Vec<String> = terms.iter().map(|w| fts_term(w, true)).collect();
             let mut stmt = conn.prepare_cached(
                 "SELECT c.file_id, MIN(c.id) FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
                  WHERE chunks_fts MATCH ?1 GROUP BY c.file_id",
@@ -743,30 +889,35 @@ impl Store {
             let rows = stmt.query_map([all.join(" ")], |r| Ok((r.get(0)?, r.get(1)?)))?;
             passages = rows.collect::<rusqlite::Result<_>>()?;
         }
-        let mut files = conn.prepare_cached("SELECT id, path, mtime, code FROM files")?;
-        let mut rows = files.query([])?;
-        let mut found = Vec::new();
-        while let Some(r) = rows.next()? {
-            let file: i64 = r.get(0)?;
-            let raw: String = r.get(1)?;
-            let mtime: i64 = r.get(2)?;
-            let path = Path::new(&raw);
-            let used = opened.get(&raw).copied();
-            if (used.is_none() && Scope::of(path, r.get(3)?) == Scope::Code)
-                || !filter.matches(path, mtime)
-            {
-                continue;
+        self.ensure_files(conn)?;
+        let mut found = {
+            let guard = self.files.read().unwrap();
+            let files = guard.as_ref().expect("ensure_files populated files");
+            let mut found = Vec::new();
+            for (&file, row) in files {
+                let used = opened.get(&row.path_str).copied();
+                if (used.is_none() && row.scope == Scope::Code)
+                    || !filter.matches(row.path(), row.mtime)
+                {
+                    continue;
+                }
+                let named = terms.iter().all(|t| {
+                    row.name_lower
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|w| w.starts_with(t.as_str()))
+                });
+                let passage = passages.get(&file).copied();
+                if named || passage.is_some() {
+                    found.push((used.unwrap_or(0).max(row.mtime), file, passage));
+                }
             }
-            let name = path.file_name().unwrap_or_default();
-            let name = name.to_string_lossy().to_lowercase();
-            let named = terms.iter().all(|t| {
-                name.split(|c: char| !c.is_alphanumeric())
-                    .any(|w| w.starts_with(t.as_str()))
+            found
+        };
+        if k > 0 && found.len() > k {
+            found.select_nth_unstable_by_key(k - 1, |(when, file, _)| {
+                (std::cmp::Reverse(*when), *file)
             });
-            let passage = passages.get(&file).copied();
-            if named || passage.is_some() {
-                found.push((used.unwrap_or(0).max(mtime), file, passage));
-            }
+            found.truncate(k);
         }
         found.sort_by_key(|(when, file, _)| (std::cmp::Reverse(*when), *file));
         let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
@@ -789,59 +940,70 @@ impl Store {
             .collect())
     }
 
-    /// Chunk ids eligible under `scope` and `filter`. `None` means only `scope.holds` applies.
-    fn allowed_ids(
+    /// File ids eligible under `scope` and `filter`. `None` means `scope.holds` alone applies.
+    fn allowed_files(
         &self,
         conn: &Connection,
         scope: Scope,
         filter: &Filter,
     ) -> Result<Option<HashSet<i64>>> {
-        if filter.is_empty() {
-            return self.ids_in(conn, scope);
+        if filter.is_empty() && !scope.is_media() {
+            return Ok(None);
         }
-        let mut stmt = conn.prepare_cached(
-            "SELECT c.id, f.path, f.mtime, f.code FROM chunks c JOIN files f ON f.id = c.file_id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut ids = HashSet::new();
-        while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let path = PathBuf::from(r.get::<_, String>(1)?);
-            let mtime: i64 = r.get(2)?;
-            let code: bool = r.get(3)?;
-            if scope.holds(Scope::of(&path, code)) && filter.matches(&path, mtime) {
-                ids.insert(id);
-            }
-        }
+        self.ensure_files(conn)?;
+        let guard = self.files.read().unwrap();
+        let files = guard.as_ref().expect("ensure_files populated files");
+        let ids = files
+            .iter()
+            .filter(|(_, row)| {
+                scope.holds(row.scope)
+                    && (filter.is_empty() || filter.matches(row.path(), row.mtime))
+            })
+            .map(|(id, _)| *id)
+            .collect();
         Ok(Some(ids))
     }
 
-    /// The chunks of a media scope, for cuts that must be made among them: they are too few
-    /// to survive a cut across the whole index. The other scopes are filtered after it.
-    fn ids_in(&self, conn: &Connection, scope: Scope) -> Result<Option<HashSet<i64>>> {
-        if !scope.is_media() {
-            return Ok(None);
+    /// Files whose name has, for every query word, a word starting with it.
+    fn named(
+        &self,
+        conn: &Connection,
+        query: &str,
+        scope: Scope,
+        filter: &Filter,
+    ) -> Result<Vec<(i64, PathBuf)>> {
+        let terms: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
         }
-        if let Some(mem) = self.mem.read().unwrap().as_ref() {
-            let rows = mem.ids.iter().zip(&mem.scopes);
-            return Ok(Some(
-                rows.filter(|(_, own)| **own == scope)
-                    .map(|(id, _)| *id)
-                    .collect(),
-            ));
-        }
-        let mut stmt = conn.prepare_cached(
-            "SELECT c.id, f.path FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.code = 0",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut ids = HashSet::new();
-        while let Some(r) = rows.next()? {
-            let path = r.get_ref(1)?.as_str()?;
-            if Scope::of(Path::new(path), false) == scope {
-                ids.insert(r.get(0)?);
+        self.ensure_files(conn)?;
+        let mut found = {
+            let guard = self.files.read().unwrap();
+            let files = guard.as_ref().expect("ensure_files populated files");
+            let mut found = Vec::new();
+            for (&id, row) in files {
+                if !scope.holds(row.scope) {
+                    continue;
+                }
+                let has = |t: &String| {
+                    row.name_lower
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|w| w.starts_with(t.as_str()))
+                };
+                if terms.iter().all(has) && filter.matches(row.path(), row.mtime) {
+                    let other_days = !filter.prefers(row.path(), row.mtime);
+                    let rank = (other_days, row.name_lower.len(), -row.mtime);
+                    found.push((rank, id, row.path().to_path_buf()));
+                }
             }
-        }
-        Ok(Some(ids))
+            found
+        };
+        found.sort();
+        Ok(found.into_iter().map(|(_, id, path)| (id, path)).collect())
     }
 
     /// Best chunk per file, best files first. `query_vec` is a full `DIMS` vector;
@@ -864,7 +1026,7 @@ impl Store {
         schema::same_model(conn, self.model.as_ref())?;
         self.ensure_mem(conn)?;
         let (q_scale, q_i8) = quantize_short_f32(query_vec);
-        let within = self.allowed_ids(conn, scope, filter)?;
+        let within_files = self.allowed_files(conn, scope, filter)?;
         // A long video is many chunks, so a long list needs a longer shortlist.
         let shortlist = SHORTLIST.max(4 * k);
         let mut ids: Vec<i64> = {
@@ -877,12 +1039,13 @@ impl Store {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| {
-                    // Zero scale: not embedded (failed, or waiting for a rebuild).
-                    mem.scales[*i] != 0.0
+                    // `file_ids[i] == -1`: tombstone; zero scale: unembedded or model mismatch.
+                    mem.file_ids[*i] != -1
+                        && mem.scales[*i] != 0.0
                         && scope.holds(mem.scopes[*i])
-                        && within
+                        && within_files
                             .as_ref()
-                            .is_none_or(|allowed| allowed.contains(&mem.ids[*i]))
+                            .is_none_or(|allowed| allowed.contains(&mem.file_ids[*i]))
                 })
                 // Boosted before the cut too: many files are too alike for it to keep the right days.
                 .map(|(i, v)| {
@@ -905,14 +1068,23 @@ impl Store {
             }
             scored[..n].iter().map(|s| s.1).collect()
         };
-        let keyword_hits: HashSet<i64> = fts(conn, words, false, within.as_ref())?
+        let keyword_hits: HashSet<i64> = fts(conn, words, false, scope, within_files.as_ref())?
             .into_iter()
+            .collect();
+        let exact_terms: Vec<String> = words
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() > 1)
+            .map(str::to_lowercase)
             .collect();
         ids.extend(&keyword_hits);
         let mut name_hits = HashSet::new();
         let mut of_file =
             conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 LIMIT ?2")?;
-        for (file, path) in named(conn, words, scope, filter)?.into_iter().take(NAMED) {
+        for (file, path) in self
+            .named(conn, words, scope, filter)?
+            .into_iter()
+            .take(NAMED)
+        {
             for id in of_file.query_map(params![file, NAMED_CHUNKS], |r| r.get(0))? {
                 ids.push(id?);
             }
@@ -947,7 +1119,7 @@ impl Store {
                 continue;
             }
             let mut boost = date_score(filter, &hit);
-            if keyword_hits.contains(&id) {
+            if keyword_hits.contains(&id) || chunk_has_all_terms(&hit.text, &exact_terms) {
                 boost += KEYWORD_BOOST;
             }
             if name_hits.contains(&hit.path) {
@@ -1110,15 +1282,45 @@ fn date_score(filter: &Filter, hit: &Hit) -> f32 {
 }
 
 impl Mem {
+    fn live_count(&self) -> usize {
+        self.ids.len().saturating_sub(self.dead)
+    }
+
     fn forget(&mut self, ids: &HashSet<i64>) {
-        if ids.is_empty() {
+        if ids.is_empty() || self.ids.is_empty() {
             return;
         }
+        if ids.len() <= 64 {
+            for &id in ids {
+                if let Ok(i) = self.ids.binary_search(&id)
+                    && self.file_ids[i] != -1
+                {
+                    self.file_ids[i] = -1;
+                    self.scales[i] = 0.0;
+                    self.dead += 1;
+                }
+            }
+        } else {
+            for i in 0..self.ids.len() {
+                if self.file_ids[i] != -1 && ids.contains(&self.ids[i]) {
+                    self.file_ids[i] = -1;
+                    self.scales[i] = 0.0;
+                    self.dead += 1;
+                }
+            }
+        }
+        if self.dead * 10 > self.ids.len() {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
         let mut keep = 0;
         for i in 0..self.ids.len() {
-            if !ids.contains(&self.ids[i]) {
+            if self.file_ids[i] != -1 {
                 if keep != i {
                     self.ids[keep] = self.ids[i];
+                    self.file_ids[keep] = self.file_ids[i];
                     self.scopes[keep] = self.scopes[i];
                     self.dates[keep] = self.dates[i];
                     self.scales[keep] = self.scales[i];
@@ -1129,10 +1331,91 @@ impl Mem {
             }
         }
         self.ids.truncate(keep);
+        self.file_ids.truncate(keep);
         self.scopes.truncate(keep);
         self.dates.truncate(keep);
         self.scales.truncate(keep);
         self.vecs.truncate(keep * SHORT);
+        self.dead = 0;
+        if self.ids.capacity() > keep.saturating_mul(2) && self.ids.capacity() > 4096 {
+            self.ids.shrink_to_fit();
+            self.file_ids.shrink_to_fit();
+            self.scopes.shrink_to_fit();
+            self.dates.shrink_to_fit();
+            self.scales.shrink_to_fit();
+            self.vecs.shrink_to_fit();
+        }
+    }
+
+    fn push(
+        &mut self,
+        id: i64,
+        file_id: i64,
+        scope: Scope,
+        date: i64,
+        scale: f32,
+        vec: &[i8; SHORT],
+    ) {
+        // Guard against a concurrent `ensure_mem()` having loaded this post-commit row already.
+        if self.ids.last().is_some_and(|&last| id <= last) {
+            match self.ids.binary_search(&id) {
+                Ok(i) => {
+                    if self.file_ids[i] == -1 {
+                        self.dead = self.dead.saturating_sub(1);
+                    }
+                    self.file_ids[i] = file_id;
+                    self.scopes[i] = scope;
+                    self.dates[i] = date;
+                    self.scales[i] = scale;
+                    self.vecs[i * SHORT..(i + 1) * SHORT].copy_from_slice(vec);
+                }
+                Err(pos) => {
+                    self.ids.insert(pos, id);
+                    self.file_ids.insert(pos, file_id);
+                    self.scopes.insert(pos, scope);
+                    self.dates.insert(pos, date);
+                    self.scales.insert(pos, scale);
+                    let byte_pos = pos * SHORT;
+                    self.vecs.splice(byte_pos..byte_pos, vec.iter().copied());
+                }
+            }
+            return;
+        }
+        self.ids.push(id);
+        self.file_ids.push(file_id);
+        self.scopes.push(scope);
+        self.dates.push(date);
+        self.scales.push(scale);
+        self.vecs.extend_from_slice(vec);
+    }
+}
+
+struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
     }
 }
 
@@ -1144,17 +1427,42 @@ fn dir_bounds(dir: &Path) -> (String, String) {
     (format!("{trimmed}/"), format!("{trimmed}0"))
 }
 
-fn remove_file_rows(conn: &Connection, path: &Path) -> Result<HashSet<i64>> {
+fn remove_file_rows(conn: &Connection, path: &Path) -> Result<(Vec<i64>, Option<i64>)> {
     let p = path.to_string_lossy();
-    let mut stmt = conn.prepare_cached(
-        "SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.path = ?1",
-    )?;
-    let ids = stmt
-        .query_map([p.as_ref()], |r| r.get(0))?
+    let fid: Option<i64> = conn
+        .prepare_cached("SELECT id FROM files WHERE path = ?1")?
+        .query_row([p.as_ref()], |r| r.get(0))
+        .ok();
+    let Some(fid) = fid else {
+        return Ok((Vec::new(), None));
+    };
+    let mut stmt = conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1")?;
+    let cids: Vec<i64> = stmt
+        .query_map([fid], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut del = conn.prepare_cached("DELETE FROM files WHERE path = ?1")?;
-    del.execute([p.as_ref()])?;
-    Ok(ids)
+    conn.prepare_cached("DELETE FROM files WHERE id = ?1")?
+        .execute([fid])?;
+    Ok((cids, Some(fid)))
+}
+
+fn remove_dir_rows(conn: &Connection, path: &Path) -> Result<(Vec<i64>, Vec<i64>)> {
+    let (lo, hi) = dir_bounds(path);
+    let mut f_stmt = conn.prepare_cached("SELECT id FROM files WHERE path >= ?1 AND path < ?2")?;
+    let fids: Vec<i64> = f_stmt
+        .query_map(params![lo, hi], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if fids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut c_stmt = conn.prepare_cached(
+        "SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.path >= ?1 AND f.path < ?2",
+    )?;
+    let cids: Vec<i64> = c_stmt
+        .query_map(params![lo, hi], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    conn.prepare_cached("DELETE FROM files WHERE path >= ?1 AND path < ?2")?
+        .execute(params![lo, hi])?;
+    Ok((cids, fids))
 }
 
 struct Chunk {
@@ -1243,85 +1551,100 @@ fn reclassify(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Chunk ids containing every word of the query (FTS5, implicit AND), `within` these if
-/// given. With `prefix`, a word only has to start one, and the ids come best first.
+fn fts_term(word: &str, prefix: bool) -> String {
+    if prefix && word.chars().count() >= MIN_PREFIX_CHARS {
+        format!("\"{word}\"*")
+    } else {
+        format!("\"{word}\"")
+    }
+}
+
+fn chunk_has_all_terms(text: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    if text.is_ascii() && terms.iter().all(|t| t.is_ascii()) {
+        return terms.iter().all(|term| {
+            text.split(|c: char| !c.is_alphanumeric())
+                .any(|w| w.eq_ignore_ascii_case(term))
+        });
+    }
+    let lower = text.to_lowercase();
+    terms.iter().all(|term| {
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == term)
+    })
+}
+
+/// Chunk ids containing every word of the query (FTS5, implicit AND) scoped by `code`,
+/// restricted to `within_files` if given. With `prefix`, words `>= 3` chars match prefixes
+/// and results come ranked best first.
 fn fts(
     conn: &Connection,
     words: &str,
     prefix: bool,
-    within: Option<&HashSet<i64>>,
+    scope: Scope,
+    within_files: Option<&HashSet<i64>>,
 ) -> Result<Vec<i64>> {
-    let (star, order) = if prefix {
-        ("*", "ORDER BY rank")
-    } else {
-        ("", "")
-    };
     let terms: Vec<String> = words
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() > 1)
-        .map(|w| format!("\"{w}\"{star}"))
+        .map(|w| fts_term(w, prefix))
         .collect();
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 {order}"
-    ))?;
-    // Rows are read until 200 are wanted ones: a SQL LIMIT would cut before `within`.
-    let ids = stmt
-        .query_map([terms.join(" ")], |r| r.get(0))?
-        .filter(|id| match (id, within) {
-            (Ok(id), Some(within)) => within.contains(id),
-            _ => true,
-        })
-        .take(FTS_HITS)
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(ids)
-}
-
-/// (id, path) of the files whose name has, for every query word, a word starting with it.
-/// Files from `filter.prefer` first, then the shortest name (the closest match), then newest.
-// shortcut: reads every file row on each keystroke; index the names (FTS5) if a big library lags.
-fn named(
-    conn: &Connection,
-    query: &str,
-    scope: Scope,
-    filter: &Filter,
-) -> Result<Vec<(i64, PathBuf)>> {
-    let terms: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    if terms.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare_cached("SELECT id, path, mtime FROM files WHERE code = ?1")?;
-    let mut rows = stmt.query([scope == Scope::Code])?;
-    let mut found = Vec::new();
-    while let Some(r) = rows.next()? {
-        let path = PathBuf::from(r.get::<_, String>(1)?);
-        let mtime: i64 = r.get(2)?;
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        let has = |t: &String| {
-            name.split(|c: char| !c.is_alphanumeric())
-                .any(|w| w.starts_with(t.as_str()))
-        };
-        if terms.iter().all(has)
-            && scope.holds(Scope::of(&path, scope == Scope::Code))
-            && filter.matches(&path, mtime)
-        {
-            let other_days = !filter.prefers(&path, mtime);
-            let rank = (other_days, name.len(), -mtime);
-            found.push((rank, r.get::<_, i64>(0)?, path));
+    let order = if prefix {
+        "ORDER BY chunks_fts.rank"
+    } else {
+        ""
+    };
+    let code = scope == Scope::Code;
+    let query = terms.join(" ");
+    match within_files {
+        None => {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT chunks_fts.rowid
+                 FROM chunks_fts
+                 JOIN chunks c ON c.id = chunks_fts.rowid
+                 JOIN files f ON f.id = c.file_id
+                 WHERE chunks_fts MATCH ?1 AND f.code = ?2
+                 {order}
+                 LIMIT ?3"
+            ))?;
+            let ids = stmt
+                .query_map(params![query, code, FTS_HITS as i64], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(ids)
+        }
+        Some(within) => {
+            if within.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT chunks_fts.rowid, c.file_id
+                 FROM chunks_fts
+                 JOIN chunks c ON c.id = chunks_fts.rowid
+                 JOIN files f ON f.id = c.file_id
+                 WHERE chunks_fts MATCH ?1 AND f.code = ?2
+                 {order}"
+            ))?;
+            let mut rows = stmt.query(params![query, code])?;
+            let mut ids = Vec::new();
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let fid: i64 = r.get(1)?;
+                if within.contains(&fid) {
+                    ids.push(id);
+                    if ids.len() >= FTS_HITS {
+                        break;
+                    }
+                }
+            }
+            Ok(ids)
         }
     }
-    found.sort();
-    Ok(found.into_iter().map(|(_, id, path)| (id, path)).collect())
 }
 
 fn quantize_short_f32(v: &[f32]) -> (f32, [i8; SHORT]) {
@@ -2395,8 +2718,8 @@ mod tests {
             0
         );
 
-        // `remove_many` clears multiple exact files in one transaction + `Mem` shift.
-        let batch = vec![PathBuf::from("/d/foo2/c.txt"), PathBuf::from("/d/foo.txt")];
+        // `remove_many` clears both deleted directories and exact files, updating `Mem` and `files`.
+        let batch = vec![PathBuf::from("/d/foo2"), PathBuf::from("/d/foo.txt")];
         store.remove_many(&mut conn, &batch).unwrap();
         assert_eq!(store.chunk_count(), 1);
         assert_eq!(store.file_count(&conn, None).unwrap(), 1);
@@ -2413,6 +2736,119 @@ mod tests {
             .unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].path, Path::new("/d/foo-bar/d.txt"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mem_tombstones_compact_past_threshold_and_keep_ids_sorted() {
+        let dir = std::env::temp_dir().join(format!("wg-tombstone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+        let stamp = Stamp {
+            mtime: 10,
+            size: 1,
+            mods: 0,
+        };
+        let mut store = Store::open(&db).unwrap();
+        store.model = Some(Identity {
+            model: "m1".into(),
+            projector: None,
+        });
+        store.adopt_model().unwrap();
+
+        let mut conn = store.conn().unwrap();
+        for i in 0..30 {
+            let (p, pieces) = one(&format!("/d/f{i}.txt"), &format!("word{i}"));
+            store
+                .put(&mut conn, &p, stamp, false, &pieces, &[unit(i)])
+                .unwrap();
+        }
+        store.ensure_mem(&conn).unwrap();
+
+        // Deleting 2 out of 30 (< 10%) creates tombstones without compacting the array yet.
+        store.remove(&conn, Path::new("/d/f0.txt")).unwrap();
+        store.remove(&conn, Path::new("/d/f1.txt")).unwrap();
+        {
+            let guard = store.mem.read().unwrap();
+            let mem = guard.as_ref().unwrap();
+            assert_eq!(mem.ids.len(), 30);
+            assert_eq!(mem.dead, 2);
+            assert_eq!(store.chunk_count(), 28);
+            assert!(mem.ids.windows(2).all(|w| w[0] < w[1]));
+        }
+
+        // Deleting 2 more pushes dead > 10% (4 * 10 = 40 > 30) and triggers compaction.
+        store.remove(&conn, Path::new("/d/f2.txt")).unwrap();
+        store.remove(&conn, Path::new("/d/f3.txt")).unwrap();
+        {
+            let guard = store.mem.read().unwrap();
+            let mem = guard.as_ref().unwrap();
+            assert_eq!(mem.ids.len(), 26);
+            assert_eq!(mem.dead, 0);
+            assert_eq!(store.chunk_count(), 26);
+            assert!(mem.ids.windows(2).all(|w| w[0] < w[1]));
+        }
+
+        // Removed files do not return in search, surviving files still do.
+        let hits = store
+            .search(
+                &conn,
+                &unit(5),
+                "",
+                Scope::Files,
+                &Filter::default(),
+                None,
+                10,
+            )
+            .unwrap();
+        assert!(hits.iter().any(|h| h.path == Path::new("/d/f5.txt")));
+        assert!(!hits.iter().any(|h| h.path == Path::new("/d/f0.txt")));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fts_scopes_code_queries_and_migration_adds_mtime_index() {
+        let dir = std::env::temp_dir().join(format!("wg-fts-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+        let store = Store::open(&db).unwrap();
+        let mut conn = store.conn().unwrap();
+        let stamp = Stamp {
+            mtime: 10,
+            size: 1,
+            mods: 0,
+        };
+
+        let has_idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'files_mtime'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_idx, 1);
+
+        // Insert more than `FTS_HITS` document files with "sharedtoken", plus one code file.
+        for i in 0..(FTS_HITS + 20) {
+            let (p, pieces) = one(&format!("/docs/d{i}.txt"), "sharedtoken document");
+            store
+                .put(&mut conn, &p, stamp, false, &pieces, &[unit(0)])
+                .unwrap();
+        }
+        let (code_p, code_pieces) = one("/repo/src.rs", "fn sharedtoken_handler() {}");
+        store
+            .put(&mut conn, &code_p, stamp, true, &code_pieces, &[unit(1)])
+            .unwrap();
+
+        let q = store
+            .quick(&conn, "sharedtoken", Scope::Code, &Filter::default(), 10)
+            .unwrap();
+        assert_eq!(q.words.len(), 1);
+        assert_eq!(q.words[0].path, code_p);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

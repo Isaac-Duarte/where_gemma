@@ -4,8 +4,8 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
@@ -114,11 +114,14 @@ impl ExternalPlugin {
     }
 }
 
+type DirStamp = Vec<(PathBuf, Option<SystemTime>)>;
+
 /// Hosts built-in Rust providers alongside external NDJSON plugins from `<config>/plugins/`.
 pub struct Registry {
     builtins: Vec<Box<dyn Provider>>,
     external: RwLock<Vec<Arc<ExternalPlugin>>>,
     dir: PathBuf,
+    dir_stamp: Mutex<Option<DirStamp>>,
     reap_scheduled: AtomicBool,
 }
 
@@ -155,6 +158,7 @@ impl Registry {
             builtins: where_gemma_builtins::all(repo_env, browser_env),
             external: RwLock::new(Vec::new()),
             dir,
+            dir_stamp: Mutex::default(),
             reap_scheduled: AtomicBool::new(false),
         };
         reg.reload();
@@ -166,13 +170,6 @@ impl Registry {
         for b in self.builtins.iter().filter(|b| !b.on_demand()) {
             b.refresh();
         }
-        let mut taken_prefixes: HashSet<String> = self
-            .builtins
-            .iter()
-            .flat_map(|p| p.prefixes().iter().map(|s| s.to_string()))
-            .collect();
-        let existing: Vec<Arc<ExternalPlugin>> = self.external.read().unwrap().clone();
-        let mut loaded = Vec::new();
         let mut entries: Vec<_> = std::fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
@@ -180,6 +177,27 @@ impl Registry {
             .filter(|e| e.path().is_dir())
             .collect();
         entries.sort_by_key(|e| e.file_name());
+
+        let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let mut now_stamp = vec![(self.dir.clone(), mtime(&self.dir))];
+        for entry in &entries {
+            let manifest = entry.path().join("plugin.toml");
+            now_stamp.push((manifest.clone(), mtime(&manifest)));
+        }
+        {
+            let guard = self.dir_stamp.lock().unwrap();
+            if guard.as_ref().is_some_and(|was| was == &now_stamp) {
+                return;
+            }
+        }
+
+        let mut taken_prefixes: HashSet<String> = self
+            .builtins
+            .iter()
+            .flat_map(|p| p.prefixes().iter().map(|s| s.to_string()))
+            .collect();
+        let existing: Vec<Arc<ExternalPlugin>> = self.external.read().unwrap().clone();
+        let mut loaded = Vec::new();
 
         for entry in entries {
             let dir = entry.path();
@@ -206,6 +224,7 @@ impl Registry {
             }
         }
         *self.external.write().unwrap() = loaded;
+        *self.dir_stamp.lock().unwrap() = Some(now_stamp);
     }
 
     /// Loads the built-in `id` if it waits for its prefix to be used; says whether it did.
@@ -582,6 +601,10 @@ for line in sys.stdin:
         .unwrap();
 
         let reg = Registry::from_dir(root.clone());
+        let first_ptr = Arc::as_ptr(&reg.external.read().unwrap()[0]);
+        reg.reload();
+        assert_eq!(first_ptr, Arc::as_ptr(&reg.external.read().unwrap()[0]));
+
         let (scope, rest) = reg.split_prefix("demo: hello").unwrap();
         assert_eq!(scope.id, "demo");
         assert_eq!(rest, "hello");

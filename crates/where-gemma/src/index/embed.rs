@@ -274,10 +274,33 @@ fn serve<M>(
                 let res = match recent {
                     Some(why) => Err(Unavailable(why).into()),
                     None => {
-                        // After a panic the model may be half-updated: it goes, as after an error.
-                        let res = catching(|| run(&mut loaded, &inputs));
+                        // Only unload on Unavailable, panic, or device/allocation faults;
+                        // an ordinary input error shouldn't force a full reload on the next search.
+                        let (res, panicked) =
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                run(&mut loaded, &inputs)
+                            })) {
+                                Ok(res) => (res, false),
+                                Err(panic) => {
+                                    let why = panic.downcast_ref::<&str>().copied().or_else(|| {
+                                        panic.downcast_ref::<String>().map(String::as_str)
+                                    });
+                                    (
+                                        Err(anyhow::anyhow!(
+                                            "panicked: {}",
+                                            why.unwrap_or("no message")
+                                        )),
+                                        true,
+                                    )
+                                }
+                            };
                         if let Err(e) = &res {
-                            unload(&mut loaded); // a failed GPU pass may leave scratch state bad
+                            let fault = panicked
+                                || e.is::<Unavailable>()
+                                || device_error(&format!("{e:#}"));
+                            if fault {
+                                unload(&mut loaded);
+                            }
                             if let Some(u) = e.downcast_ref::<Unavailable>() {
                                 failed = Some((Instant::now(), media, u.0.clone()));
                             }
@@ -479,16 +502,32 @@ impl Embedder {
         Ok(out)
     }
 
-    /// Blocking: embeds already-prompted texts, L2-normalized, `DIMS` wide.
+    /// Blocking: embeds already-prompted texts, L2-normalized, `DIMS` wide. Background callers
+    /// pack texts to `MAX_PACK_TOKENS` per message so an interactive search waits at most one pass.
     pub fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-        self.run(
-            texts
-                .into_iter()
-                .map(|t| MultimodalInput {
-                    parts: vec![MultimodalPart::Text(t)],
-                })
-                .collect(),
-        )
+        if self.rest.is_none() || texts.len() <= 1 {
+            return self.run(
+                texts
+                    .into_iter()
+                    .map(|t| MultimodalInput {
+                        parts: vec![MultimodalPart::Text(t)],
+                    })
+                    .collect(),
+            );
+        }
+        let n = texts.len();
+        let mut out = Vec::with_capacity(n);
+        let (mut group, mut tokens) = (Vec::new(), 0);
+        for (i, t) in texts.into_iter().enumerate() {
+            let part = MultimodalPart::Text(t);
+            tokens += est_tokens(&part);
+            group.push(MultimodalInput { parts: vec![part] });
+            if tokens >= MAX_PACK_TOKENS || group.len() == MAX_BATCH || i + 1 == n {
+                out.extend(self.run(std::mem::take(&mut group))?);
+                tokens = 0;
+            }
+        }
+        Ok(out)
     }
 
     fn run(&self, inputs: Vec<MultimodalInput>) -> Result<Vec<Vec<f32>>> {
@@ -879,5 +918,22 @@ mod tests {
 
         assert!(embedder.is_loaded());
         assert_eq!(*order.lock().unwrap(), ["block", "search", "bg2"]);
+    }
+
+    #[test]
+    fn ordinary_input_error_keeps_model_loaded() {
+        let embedder = test_embedder(|loaded, inputs| {
+            *loaded = Some(());
+            if let Some(MultimodalPart::Text(t)) = inputs[0].parts.first()
+                && t == "too_long"
+            {
+                anyhow::bail!("sequence exceeds context_length");
+            }
+            Ok(vec![Vec::new(); inputs.len()])
+        });
+        embedder.embed(vec!["ok".into()]).unwrap();
+        assert!(embedder.is_loaded());
+        assert!(embedder.embed(vec!["too_long".into()]).is_err());
+        assert!(embedder.is_loaded());
     }
 }

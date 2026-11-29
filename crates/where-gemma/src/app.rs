@@ -191,15 +191,16 @@ impl Core {
     /// Name and keyword matches, without the model.
     pub fn quick(&self, query: &str) -> Result<Quick> {
         let (scope, filter, q) = parse_query(query);
-        let conn = self.store.conn()?;
-        if q.is_empty() && !filter.is_empty() {
-            return Ok(Quick {
-                names: Vec::new(),
-                words: self.store.filtered(&conn, scope, &filter, results(scope))?,
-            });
-        }
-        let q: String = q.chars().take(2000).collect();
-        self.store.quick(&conn, &q, scope, &filter, results(scope))
+        self.store.with_read_conn(|conn| {
+            if q.is_empty() && !filter.is_empty() {
+                return Ok(Quick {
+                    names: Vec::new(),
+                    words: self.store.filtered(conn, scope, &filter, results(scope))?,
+                });
+            }
+            let q: String = q.chars().take(2000).collect();
+            self.store.quick(conn, &q, scope, &filter, results(scope))
+        })
     }
 
     /// Name matches alone, without FTS5 or the model.
@@ -208,10 +209,11 @@ impl Core {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.store.conn()?;
         let q: String = q.chars().take(2000).collect();
-        self.store
-            .quick_names(&conn, &q, scope, &filter, results(scope))
+        self.store.with_read_conn(|conn| {
+            self.store
+                .quick_names(conn, &q, scope, &filter, results(scope))
+        })
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<Hit>> {
@@ -225,7 +227,7 @@ impl Core {
             }
             return self
                 .store
-                .filtered(&self.store.conn()?, scope, &filter, results(scope));
+                .with_read_conn(|conn| self.store.filtered(conn, scope, &filter, results(scope)));
         }
         let q: String = q.chars().take(2000).collect();
         let prompt = embed::query_prompt(&q, scope == Scope::Code);
@@ -233,7 +235,10 @@ impl Core {
             self.embedder.embed(vec![prompt])?.remove(0)
         } else {
             let (vecs, mem_res) = std::thread::scope(|s| {
-                let load = s.spawn(|| self.store.ensure_mem(&self.store.conn()?));
+                let load = s.spawn(|| {
+                    self.store
+                        .with_read_conn(|conn| self.store.ensure_mem(conn))
+                });
                 let vecs = self.embedder.embed(vec![prompt]);
                 let mem_res = load
                     .join()
@@ -244,22 +249,17 @@ impl Core {
             mem_res?;
             v
         };
-        self.store.search(
-            &self.store.conn()?,
-            &v,
-            &q,
-            scope,
-            &filter,
-            None,
-            results(scope),
-        )
+        self.store.with_read_conn(|conn| {
+            self.store
+                .search(conn, &v, &q, scope, &filter, None, results(scope))
+        })
     }
 
     /// `recent:`: newest first by opening or change, never by meaning.
     fn recent(&self, words: &str, filter: &Filter) -> Result<Vec<Hit>> {
         let opened = history::load().opened;
         self.store
-            .recent(&self.store.conn()?, words, filter, &opened, RESULTS)
+            .with_read_conn(|conn| self.store.recent(conn, words, filter, &opened, RESULTS))
     }
 
     /// Search by example: the file's first piece, embedded as a document.
@@ -287,15 +287,10 @@ impl Core {
             true => Scope::Code,
             false => Scope::Files,
         };
-        self.store.search(
-            &self.store.conn()?,
-            &v,
-            "",
-            scope,
-            &Filter::default(),
-            Some(path),
-            RESULTS,
-        )
+        self.store.with_read_conn(|conn| {
+            self.store
+                .search(conn, &v, "", scope, &Filter::default(), Some(path), RESULTS)
+        })
     }
 
     /// Search by example from raw clipboard image bytes.
@@ -308,15 +303,17 @@ impl Core {
             .embedder
             .embed_parts(vec![vec![embed::Part::ImageBytes(bytes.to_vec())]])?
             .remove(0);
-        self.store.search(
-            &self.store.conn()?,
-            &v,
-            "",
-            scope,
-            &Filter::default(),
-            None,
-            results(scope),
-        )
+        self.store.with_read_conn(|conn| {
+            self.store.search(
+                conn,
+                &v,
+                "",
+                scope,
+                &Filter::default(),
+                None,
+                results(scope),
+            )
+        })
     }
 
     /// Keyword and filter matches in clipboard history, without the model.

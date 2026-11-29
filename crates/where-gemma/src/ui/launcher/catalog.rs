@@ -24,7 +24,8 @@ const ICON_PX: u32 = 64;
 pub struct Catalog {
     pub apps: Arc<[Arc<Program>]>,
     theme: String,
-    stamp: Vec<(PathBuf, Option<SystemTime>)>,
+    apps_stamp: Vec<(PathBuf, Option<SystemTime>)>,
+    launches_stamp: Option<SystemTime>,
     /// By `Icon=` value.
     icons: Arc<HashMap<String, Arc<RenderImage>>>,
 }
@@ -52,13 +53,10 @@ pub fn rescan(cx: &mut App) {
     .detach();
 }
 
-fn stamp() -> Vec<(PathBuf, Option<SystemTime>)> {
+fn apps_stamp() -> Vec<(PathBuf, Option<SystemTime>)> {
     crate::desktop::data_dirs()
         .into_iter()
         .map(|d| d.join("applications"))
-        .chain(std::iter::once(
-            crate::config::data_dir().join("launches.toml"),
-        ))
         .map(|p| {
             let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
             (p, mtime)
@@ -66,12 +64,28 @@ fn stamp() -> Vec<(PathBuf, Option<SystemTime>)> {
         .collect()
 }
 
+fn launches_stamp() -> Option<SystemTime> {
+    std::fs::metadata(crate::config::data_dir().join("launches.toml"))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
 // shortcut: a decoded icon is kept until the theme changes or a restart, even if its file does.
 fn load(old: &Catalog, svg: &SvgRenderer) -> Option<Catalog> {
     let theme_name = crate::desktop::icons::current_name();
-    let stamp = stamp();
-    if !old.apps.is_empty() && old.theme == theme_name && old.stamp == stamp {
-        return None;
+    let apps_stamp = apps_stamp();
+    let launches_stamp = launches_stamp();
+    if !old.apps.is_empty() && old.theme == theme_name && old.apps_stamp == apps_stamp {
+        if old.launches_stamp == launches_stamp {
+            return None;
+        }
+        return Some(Catalog {
+            apps: apps::with_uses(&old.apps).into(),
+            theme: old.theme.clone(),
+            apps_stamp,
+            launches_stamp,
+            icons: old.icons.clone(),
+        });
     }
     let apps = apps::scan();
     let theme = Theme::current(ICON_PX as i32);
@@ -92,7 +106,8 @@ fn load(old: &Catalog, svg: &SvgRenderer) -> Option<Catalog> {
     Some(Catalog {
         apps: apps.into(),
         theme: theme.name,
-        stamp,
+        apps_stamp,
+        launches_stamp,
         icons: Arc::new(icons),
     })
 }

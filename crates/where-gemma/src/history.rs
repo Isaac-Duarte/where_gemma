@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
@@ -25,7 +25,7 @@ const FAVOR_CHARS: f32 = 2.0;
 /// Use counts half as much after this long.
 const HALF_LIFE: f32 = 14.0 * 86_400.0;
 
-#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Searches {
     /// Queries a result was activated from, newest first.
@@ -98,17 +98,59 @@ fn update(file: &Path, change: impl FnOnce(&mut Searches)) -> Result<()> {
     Ok(())
 }
 
-pub fn load() -> Searches {
-    read(&file()).unwrap_or_else(|e| {
+static CACHE: LazyLock<Mutex<Option<(PathBuf, Searches)>>> = LazyLock::new(Mutex::default);
+static WRITER: LazyLock<mpsc::Sender<(PathBuf, Searches)>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<(PathBuf, Searches)>();
+    std::thread::Builder::new()
+        .name("where-gemma-history".into())
+        .spawn(move || {
+            while let Ok(mut latest) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    latest = newer;
+                }
+                let (path, snapshot) = latest;
+                if let Err(e) = update(&path, |disk| *disk = snapshot) {
+                    eprintln!("where-gemma: search history not saved: {e:#}");
+                }
+            }
+        })
+        .expect("spawn history writer thread");
+    tx
+});
+
+fn read_or_default(path: &Path) -> Searches {
+    read(path).unwrap_or_else(|e| {
         eprintln!("where-gemma: {e:#}");
         Searches::default()
     })
 }
 
-fn save(change: impl FnOnce(&mut Searches)) {
-    if let Err(e) = update(&file(), change) {
-        eprintln!("where-gemma: search history not saved: {e:#}");
+pub fn load() -> Searches {
+    let path = file();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match cache.as_ref() {
+        Some((cached_path, searches)) if cached_path == &path => searches.clone(),
+        _ => {
+            let loaded = read_or_default(&path);
+            *cache = Some((path, loaded.clone()));
+            loaded
+        }
     }
+}
+
+fn save(change: impl FnOnce(&mut Searches)) {
+    let path = file();
+    let snapshot = {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_load = cache.as_ref().is_none_or(|(p, _)| p != &path);
+        if needs_load {
+            *cache = Some((path.clone(), read_or_default(&path)));
+        }
+        let searches = &mut cache.as_mut().unwrap().1;
+        change(searches);
+        searches.clone()
+    };
+    let _ = WRITER.send((path, snapshot));
 }
 
 pub fn searched(query: &str) {

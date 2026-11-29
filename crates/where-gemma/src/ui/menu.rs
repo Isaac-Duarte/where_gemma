@@ -430,10 +430,14 @@ impl Menu {
             .flex_1()
             .on_click(cx.listener(move |this, _, _, cx| {
                 // During a schedule block the pick is only until it ends, so nothing to save.
-                if this.core.control.pick_effort(effort)
-                    && let Err(e) = config::save_key("effort", effort.name())
-                {
-                    eprintln!("where-gemma: effort not saved: {e:#}");
+                if this.core.control.pick_effort(effort) {
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Err(e) = config::save_key("effort", effort.name()) {
+                                eprintln!("where-gemma: effort not saved: {e:#}");
+                            }
+                        })
+                        .detach();
                 }
                 this.changed(cx);
             }))

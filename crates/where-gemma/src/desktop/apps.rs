@@ -31,7 +31,7 @@ pub enum Kind {
     Session,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct App {
     pub kind: Kind,
     /// The desktop file id: its path under `applications/`, with `-` for `/`.
@@ -283,6 +283,18 @@ pub fn scan() -> Vec<Arc<App>> {
     }
     apps.sort_by_cached_key(|app| (app.name.to_lowercase(), app.id.clone()));
     apps.into_iter().map(Arc::new).collect()
+}
+
+/// Refreshes launch counts from `launches.toml` without re-parsing desktop entries.
+pub fn with_uses(old: &[Arc<App>]) -> Vec<Arc<App>> {
+    let uses = uses();
+    old.iter()
+        .map(|app| {
+            let mut updated = (**app).clone();
+            updated.uses = uses.get(&updated.id).copied().unwrap_or(0);
+            Arc::new(updated)
+        })
+        .collect()
 }
 
 fn uses_file() -> PathBuf {

@@ -2,7 +2,7 @@
 //! search bar and grows into bands of results (apps, file names, then meaning) and the evidence
 //! for the selected one, or into a grid of thumbnails for images and videos.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,6 +74,10 @@ const LIST_W: f32 = 340.;
 const PICTURE: f32 = PANEL_W - LIST_W - 40.;
 const ROW_H: f32 = 50.;
 const MISSING_H: f32 = 320.;
+/// Bounded background list preview decodes, texture cache size, and arrow-hold debounce.
+const PREVIEW_JOBS: usize = 2;
+const PREVIEW_KEPT: usize = 32;
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
 /// Folders listed on the first-run panel before "and n more".
 const FIRST_RUN_FOLDERS: usize = 6;
 /// gpui-kit's client frame margin for its shadow (`window_border::SHADOW_SIZE`); layer
@@ -423,6 +427,11 @@ pub struct Launcher {
     grid: Grid,
     /// Preview image per (path, loc): absent = not asked yet, `None` = rendering.
     thumbs: HashMap<Key, Option<Option<Arc<RenderImage>>>>,
+    preview_order: VecDeque<Key>,
+    preview_jobs: usize,
+    preview_pending: Option<Key>,
+    preview_ready: Option<Key>,
+    preview_timer: Option<Task<()>>,
     /// Enter's verb and the file's facts, likewise.
     details: HashMap<Key, Option<Details>>,
     /// What the preview pane shows: the selected hit, or the one before it while the
@@ -556,6 +565,11 @@ impl Launcher {
             scroll: ScrollHandle::new(),
             grid: Grid::default(),
             thumbs: HashMap::new(),
+            preview_order: VecDeque::new(),
+            preview_jobs: 0,
+            preview_pending: None,
+            preview_ready: None,
+            preview_timer: None,
             details: HashMap::new(),
             shown: None,
             _subs: [typed, blur, scanned],
@@ -800,7 +814,12 @@ impl Launcher {
         }
     }
 
-    pub(super) fn step_match(&mut self, forward: bool, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn step_match(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(hit) = self.hit(self.selected) else {
             return;
         };
@@ -814,6 +833,9 @@ impl Launcher {
         } else {
             (self.active_match + count - 1) % count
         };
+        if let Some(next_hit) = self.active_hit(self.selected) {
+            self.preview_ready = Some((next_hit.path, next_hit.loc));
+        }
         self.request(window, cx);
         self.update_preview();
         cx.notify();
@@ -1441,18 +1463,23 @@ impl Launcher {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
             };
-            let Some(path) = paths.first() else {
+            let Some(path) = paths.first().cloned() else {
                 return;
             };
-            let saved = (|| -> anyhow::Result<()> {
-                let old = config::read()?;
-                let new = Settings {
-                    model: config::tilde(path),
-                    ..old.clone()
-                };
-                config::check(&old, &new).map_err(|(_, e)| e)?;
-                config::write(&old, &new)
-            })();
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let old = config::read()?;
+                    let new = Settings {
+                        model: config::tilde(&path),
+                        ..old.clone()
+                    };
+                    config::check(&old, &new).map_err(|(_, e)| e)?;
+                    config::write(&old, &new)?;
+                    config::reload();
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await;
             let error = match saved {
                 Ok(()) => crate::app::restart().into(),
                 Err(e) => e,
@@ -1547,30 +1574,85 @@ impl Launcher {
         notice(&control.status(), control.effort(), self.core.model_missing)
     }
 
+    fn record_preview_lru(&mut self, key: Key) {
+        self.preview_order.retain(|k| k != &key);
+        self.preview_order.push_back(key);
+    }
+
+    fn evict_thumbs(&mut self, keep: Option<&Key>, window: &mut Window) {
+        let mut remaining = self.preview_order.len();
+        while self.thumbs.len() > PREVIEW_KEPT && remaining > 0 {
+            remaining -= 1;
+            let Some(old) = self.preview_order.pop_front() else {
+                break;
+            };
+            let shown_key = self
+                .shown
+                .as_ref()
+                .is_some_and(|s| s.0.path == old.0 && s.0.loc == old.1);
+            let loading = matches!(self.thumbs.get(&old), Some(None));
+            if keep == Some(&old) || shown_key || loading {
+                self.preview_order.push_back(old);
+                continue;
+            }
+            if let Some(Some(Some(img))) = self.thumbs.remove(&old) {
+                let _ = window.drop_image(img);
+            }
+        }
+    }
+
+    /// Returns true if `key` may start background preview/detail work now; while stepping through
+    /// rows, waits `PREVIEW_DEBOUNCE` so holding `↓` doesn't queue work for skipped rows.
+    fn preview_ready_for(&mut self, key: &Key, cx: &mut Context<Self>) -> bool {
+        if !self.stepped || self.preview_ready.as_ref() == Some(key) {
+            return true;
+        }
+        if self.preview_pending.as_ref() != Some(key) {
+            let target = key.clone();
+            self.preview_pending = Some(target.clone());
+            self.preview_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.preview_ready = Some(target);
+                    cx.notify();
+                });
+            }));
+        }
+        false
+    }
+
     /// Finds or renders the selected hit's preview image, and reads its details, off the UI
-    /// thread.
-    fn request(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.clip_hit(self.selected).is_some() {
-            if let Some(path) = self
-                .clip_hit(self.selected)
-                .and_then(|c| c.image_path.clone())
-            {
-                let key = (path.clone(), String::new());
-                if !self.thumbs.contains_key(&key) {
+    /// thread. Caps in-flight image decodes and evicts old textures via `window.drop_image`.
+    fn request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(clip) = self.clip_hit(self.selected) {
+            let key = clip.image_path.clone().map(|p| (p, String::new()));
+            if let Some(key) = key {
+                if !self.thumbs.contains_key(&key)
+                    && self.preview_jobs < PREVIEW_JOBS
+                    && self.preview_ready_for(&key, cx)
+                {
+                    self.preview_jobs += 1;
                     self.thumbs.insert(key.clone(), None);
+                    let path = key.0.clone();
                     let edge = (PICTURE * window.scale_factor()).ceil() as u32;
                     let image = cx
                         .background_executor()
                         .spawn(async move { preview::thumbnail(&path, edge) });
+                    let key_done = key.clone();
                     cx.spawn(async move |this, cx| {
                         let image = image.await;
                         let _ = this.update(cx, |this, cx| {
-                            this.thumbs.insert(key, Some(image));
+                            this.preview_jobs = this.preview_jobs.saturating_sub(1);
+                            this.thumbs.insert(key_done.clone(), Some(image));
+                            this.record_preview_lru(key_done);
                             cx.notify();
                         });
                     })
                     .detach();
+                } else if matches!(self.thumbs.get(&key), Some(Some(_))) {
+                    self.record_preview_lru(key.clone());
                 }
+                self.evict_thumbs(Some(&key), window);
             }
             return;
         }
@@ -1578,26 +1660,35 @@ impl Launcher {
             return;
         };
         let key = (hit.path.clone(), hit.loc.clone());
+        let ready = self.preview_ready_for(&key, cx);
         // The grid has no preview pane to fill.
-        if !self.grid_shown() && !self.thumbs.contains_key(&key) {
-            self.thumbs.insert(key.clone(), None);
-            let (path, loc) = key.clone();
-            let edge = (PICTURE * window.scale_factor()).ceil() as u32;
-            let image = cx.background_executor().spawn(async move {
-                let file = crate::index::extract::preview_image(&path, &loc)?;
-                preview::thumbnail(&file, edge)
-            });
-            let key = key.clone();
-            cx.spawn(async move |this, cx| {
-                let image = image.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.thumbs.insert(key, Some(image));
-                    cx.notify();
+        if !self.grid_shown() {
+            if !self.thumbs.contains_key(&key) && self.preview_jobs < PREVIEW_JOBS && ready {
+                self.preview_jobs += 1;
+                self.thumbs.insert(key.clone(), None);
+                let (path, loc) = key.clone();
+                let edge = (PICTURE * window.scale_factor()).ceil() as u32;
+                let image = cx.background_executor().spawn(async move {
+                    let file = crate::index::extract::preview_image(&path, &loc)?;
+                    preview::thumbnail(&file, edge)
                 });
-            })
-            .detach();
+                let key_done = key.clone();
+                cx.spawn(async move |this, cx| {
+                    let image = image.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.preview_jobs = this.preview_jobs.saturating_sub(1);
+                        this.thumbs.insert(key_done.clone(), Some(image));
+                        this.record_preview_lru(key_done);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            } else if matches!(self.thumbs.get(&key), Some(Some(_))) {
+                self.record_preview_lru(key.clone());
+            }
+            self.evict_thumbs(Some(&key), window);
         }
-        if !self.details.contains_key(&key) {
+        if !self.details.contains_key(&key) && ready {
             self.details.insert(key.clone(), None);
             let (path, loc) = key.clone();
             let details = cx

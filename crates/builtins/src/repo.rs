@@ -4,14 +4,15 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use where_gemma_plugin::{Action, Item, Preview, Provider, SecondaryAction};
 
 const MAX_DEPTH: usize = 5;
 const MAX_RESULTS: usize = 50;
 const REFLOG_TAIL_BYTES: u64 = 4096;
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 
 pub type PathPredicate = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 pub type ArgvBuilder = Arc<dyn Fn(&Path) -> Vec<String> + Send + Sync>;
@@ -39,6 +40,7 @@ struct Repo {
 pub struct Repos {
     env: RepoEnv,
     cache: RwLock<Vec<Repo>>,
+    last_refresh: Mutex<Option<Instant>>,
 }
 
 impl Repos {
@@ -46,6 +48,7 @@ impl Repos {
         Self {
             env,
             cache: RwLock::default(),
+            last_refresh: Mutex::default(),
         }
     }
 }
@@ -72,8 +75,13 @@ impl Provider for Repos {
     }
 
     fn refresh(&self) {
+        let mut last = self.last_refresh.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < REFRESH_COOLDOWN) {
+            return;
+        }
         let repos = scan_roots(&self.env.roots, self.env.excluded.as_deref());
         *self.cache.write().unwrap() = repos;
+        *last = Some(Instant::now());
     }
 
     fn query(&self, query: &str, scoped: bool) -> Vec<Item> {
