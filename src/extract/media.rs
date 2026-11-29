@@ -181,6 +181,24 @@ fn tags_text(json: &[u8]) -> String {
     lines.join("\n")
 }
 
+/// The length of a recording, from its container header.
+pub(super) fn duration(path: &Path) -> Option<usize> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    let secs: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(secs as usize)
+}
+
 /// One frame for the preview at `secs`, cached.
 pub fn render_frame(path: &Path, secs: usize) -> anyhow::Result<PathBuf> {
     let jpg = thumbs_dir(path).join(format!("t{secs}.jpg"));

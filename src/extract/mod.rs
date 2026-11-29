@@ -280,7 +280,7 @@ fn media_piece(path: &Path, loc: String, part: Part) -> Piece {
     }
 }
 
-fn mmss(secs: usize) -> String {
+pub fn mmss(secs: usize) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
@@ -309,20 +309,45 @@ pub fn thumbs_dir(path: &Path) -> PathBuf {
 }
 
 /// The image the preview shows for a hit, if it has one: the image itself, a
-/// rendered PDF page, or a video frame. Renders into the cache when missing.
+/// rendered PDF page, or a video frame. Renders into the cache when missing. A hit with no
+/// place of its own (a name match) shows the first page or frame.
 pub fn preview_image(path: &Path, loc: &str) -> Option<PathBuf> {
     let e = ext(path);
     if IMAGE.contains(&e.as_str()) {
-        return Some(path.into());
+        return media::decodable(path).then(|| path.into());
     }
     if e == "pdf" {
-        let page = loc.strip_prefix('p')?.parse().ok()?;
-        return pdf::render_page(path, page).ok();
+        let page = loc.strip_prefix('p').and_then(|n| n.parse().ok());
+        return pdf::render_page(path, page.unwrap_or(1)).ok();
     }
     if VIDEO.contains(&e.as_str()) {
-        return media::render_frame(path, parse_mmss(loc)?).ok();
+        return media::render_frame(path, parse_mmss(loc).unwrap_or(0)).ok();
     }
     None
+}
+
+/// What the preview says about a file beyond its date and size. Read from headers when a
+/// result is looked at, not stored in the index. Blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Facts {
+    pub pages: Option<u32>,
+    pub pixels: Option<(u32, u32)>,
+    pub secs: Option<usize>,
+}
+
+pub fn facts(path: &Path) -> Facts {
+    let e = ext(path);
+    let e = e.as_str();
+    Facts {
+        pages: (e == "pdf").then(|| pdf::page_count(path)).flatten(),
+        pixels: IMAGE
+            .contains(&e)
+            .then(|| image::image_dimensions(path).ok())
+            .flatten(),
+        secs: (AUDIO.contains(&e) || VIDEO.contains(&e))
+            .then(|| media::duration(path))
+            .flatten(),
+    }
 }
 
 #[cfg(test)]

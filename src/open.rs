@@ -37,17 +37,66 @@ fn spot(path: &Path, loc: &str) -> Option<Spot> {
     }
 }
 
+/// What `open` will do with a hit.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// The default app, told where the match is.
+    At(Spot, Vec<OsString>),
+    /// The default app, from the start.
+    Open(Vec<OsString>),
+    /// Code in the text editor.
+    Edit(Vec<OsString>),
+    Reveal,
+}
+
+/// Asks the desktop which app would do it, so never on the UI thread.
+fn plan(path: &Path, loc: &str) -> Plan {
+    let jump = spot(path, loc).and_then(|spot| Some((spot, at_match(path, spot)?)));
+    if let Some((spot, argv)) = jump {
+        return Plan::At(spot, argv);
+    }
+    let code = extract::is_code(path);
+    let editor = code.then(|| default_app("text/plain")).flatten();
+    match fallback(path, code, editor) {
+        Some(argv) if code => Plan::Edit(argv),
+        Some(argv) => Plan::Open(argv),
+        None => Plan::Reveal,
+    }
+}
+
 pub fn open(path: &Path, loc: &str) -> Result<()> {
     // Absolute, so a path is never mistaken for a flag.
     let path = std::path::absolute(path)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    anyhow::ensure!(path.exists(), "{name} is gone");
-    match spot(&path, loc).and_then(|spot| at_match(&path, spot)) {
-        Some(argv) => launch(&argv),
-        None => match fallback(&path, extract::is_code(&path), default_app("text/plain")) {
-            Some(argv) => launch(&argv),
-            None => reveal(&path),
-        },
+    anyhow::ensure!(path.exists(), "{name} is no longer there");
+    match plan(&path, loc) {
+        Plan::At(_, argv) | Plan::Open(argv) | Plan::Edit(argv) => launch(&argv),
+        Plan::Reveal => reveal(&path),
+    }
+}
+
+/// What Enter will do for a hit, in words, without doing it. Blocks like `open`.
+pub fn action(path: &Path, loc: &str) -> String {
+    match std::path::absolute(path) {
+        Ok(path) => words(&plan(&path, loc), extract::is_code(&path)),
+        Err(_) => "Open".into(),
+    }
+}
+
+fn words(plan: &Plan, code: bool) -> String {
+    let editor = if code { " in editor" } else { "" };
+    let said = match plan {
+        Plan::At(Spot::Page(n), _) => format!("Open at page {n}"),
+        Plan::At(Spot::Secs(s), _) => format!("Play from {}", extract::mmss(*s)),
+        Plan::At(Spot::Line(n), _) => format!("Open{editor} at line {n}"),
+        Plan::Open(_) => "Open".into(),
+        Plan::Edit(_) => "Open in editor".into(),
+        Plan::Reveal => return "Show in folder".into(),
+    };
+    // Said where it matters: Enter on a script opens it to be read.
+    match code {
+        true => format!("{said} · never runs"),
+        false => said,
     }
 }
 
@@ -321,7 +370,7 @@ pub fn reveal(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Spot, command, fallback, launch, split_exec, spot};
+    use super::{Plan, Spot, command, fallback, launch, split_exec, spot, words};
     use std::path::Path;
 
     fn argv(id: &str, exec: &str, spot: Spot, path: &str) -> Option<Vec<String>> {
@@ -500,6 +549,24 @@ mod tests {
         assert_eq!(fallback(sh, true, Some("kitty-open.desktop".into())), None);
         assert_eq!(fallback(sh, true, None), None);
         assert_eq!(fallback(sh, false, None).unwrap()[0], "xdg-open");
+    }
+
+    #[test]
+    fn the_footer_says_what_enter_will_do() {
+        let at = |spot, code| words(&Plan::At(spot, Vec::new()), code);
+        assert_eq!(at(Spot::Page(3), false), "Open at page 3");
+        assert_eq!(at(Spot::Secs(750), false), "Play from 12:30");
+        assert_eq!(at(Spot::Line(18), false), "Open at line 18");
+        assert_eq!(
+            at(Spot::Line(18), true),
+            "Open in editor at line 18 · never runs"
+        );
+        assert_eq!(words(&Plan::Open(Vec::new()), false), "Open");
+        assert_eq!(
+            words(&Plan::Edit(Vec::new()), true),
+            "Open in editor · never runs"
+        );
+        assert_eq!(words(&Plan::Reveal, true), "Show in folder");
     }
 
     #[test]

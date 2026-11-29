@@ -114,7 +114,7 @@ impl std::fmt::Display for Unavailable {
 impl std::error::Error for Unavailable {}
 
 /// lily reports a failed pass only as text: its own allocation messages and Vulkan's.
-fn device_error(msg: &str) -> bool {
+pub fn device_error(msg: &str) -> bool {
     [
         "failed to allocate",
         "failed to map",

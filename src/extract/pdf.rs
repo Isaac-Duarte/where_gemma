@@ -30,6 +30,20 @@ pub fn pieces(path: &Path) -> anyhow::Result<Vec<Piece>> {
     Ok(pieces)
 }
 
+pub fn page_count(path: &Path) -> Option<u32> {
+    let out = Command::new("pdfinfo").arg(path).output().ok()?;
+    pages_line(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The `Pages:` line of `pdfinfo`.
+fn pages_line(info: &str) -> Option<u32> {
+    info.lines()
+        .find_map(|l| l.strip_prefix("Pages:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// The first `n` pages as images, in one `pdftoppm` call.
 fn pages(path: &Path, n: usize) -> anyhow::Result<Vec<Piece>> {
     let n = n.min(MAX_PAGE_IMAGES);
@@ -102,4 +116,14 @@ pub fn render_page(path: &Path, page: usize) -> anyhow::Result<PathBuf> {
         anyhow::ensure!(ok, "pdftoppm failed on page {page}");
     }
     Ok(png)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn page_count_comes_from_pdfinfo() {
+        let info = "Title:  Pages: of a life\nPages:           12\nEncrypted: no\n";
+        assert_eq!(super::pages_line(info), Some(12));
+        assert_eq!(super::pages_line(""), None);
+    }
 }
