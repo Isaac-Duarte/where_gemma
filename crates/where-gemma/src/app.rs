@@ -105,17 +105,29 @@ impl Core {
         let base = db.parent().unwrap_or(&fallback);
         std::fs::create_dir_all(base)?;
         let model = model_path();
+        // Before the model: a database from a newer version is refused at once.
+        let mut store = Store::open(db)?;
+        let mut clipboard =
+            ClipboardStore::open(&base.join("clipboard.db"), &base.join("clipboard"))?;
+        let model_missing = !model.exists();
+        let embedder = Embedder::spawn(model);
+        store.model = embedder.identity().cloned();
+        clipboard.model = embedder.identity().cloned();
         Ok(Self {
-            store: Arc::new(Store::open(db)?),
-            clipboard: Arc::new(ClipboardStore::open(
-                &base.join("clipboard.db"),
-                &base.join("clipboard"),
-            )?),
-            model_missing: !model.exists(),
-            embedder: Embedder::spawn(model),
+            store: Arc::new(store),
+            clipboard: Arc::new(clipboard),
+            model_missing,
+            embedder,
             control: Arc::default(),
             plugins: Arc::new(crate::plugins::Registry::new()),
         })
+    }
+
+    /// For a process that indexes: drops the vectors another model made, and records this one.
+    /// Does nothing while the model can't be read.
+    pub(crate) fn adopt_model(&self) -> Result<()> {
+        self.store.adopt_model()?;
+        self.clipboard.adopt_model()
     }
 
     /// One line for the tray and the launcher: the indexing mode, then progress and time left.

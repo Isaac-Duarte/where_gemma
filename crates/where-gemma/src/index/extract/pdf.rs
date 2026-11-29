@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{
-    DECODE_LIMIT, PROBE_LIMIT, Piece, RENDER_LIMIT, chunk, media_piece, run_tool, thumbs_dir,
+    DECODE_LIMIT, PROBE_LIMIT, Piece, RENDER_LIMIT, chunk, media_piece, render_once, run_tool,
+    thumbs_dir,
 };
 use crate::index::embed::{self, Modality, Part};
 
@@ -99,29 +100,32 @@ pub fn render_page(path: &Path, page: usize) -> anyhow::Result<PathBuf> {
     let png = out.with_extension("png");
     if !png.exists() {
         std::fs::create_dir_all(out.parent().unwrap())?;
-        let n = page.to_string();
-        let mut cmd = Command::new("pdftoppm");
-        cmd.args([
-            "-q",
-            "-png",
-            "-singlefile",
-            "-scale-to",
-            "1024",
-            "-f",
-            &n,
-            "-l",
-            &n,
-        ])
-        .arg(path)
-        .arg(&out);
-        let res = run_tool(&mut cmd, PROBE_LIMIT);
-        let ok = res.as_ref().is_ok_and(|o| o.status.success());
-        if !ok {
-            // A killed run can leave half a picture, which would then count as cached.
-            let _ = std::fs::remove_file(&png);
-        }
-        res?;
-        anyhow::ensure!(ok, "pdftoppm failed on page {page}");
+        render_once(path, &out, || {
+            let n = page.to_string();
+            let mut cmd = Command::new("pdftoppm");
+            cmd.args([
+                "-q",
+                "-png",
+                "-singlefile",
+                "-scale-to",
+                "1024",
+                "-f",
+                &n,
+                "-l",
+                &n,
+            ])
+            .arg(path)
+            .arg(&out);
+            let res = run_tool(&mut cmd, PROBE_LIMIT);
+            let ok = res.as_ref().is_ok_and(|o| o.status.success());
+            if !ok {
+                // A killed run can leave half a picture, which would then count as cached.
+                let _ = std::fs::remove_file(&png);
+            }
+            res?;
+            anyhow::ensure!(ok, "pdftoppm failed on page {page}");
+            Ok(())
+        })?;
     }
     Ok(png)
 }

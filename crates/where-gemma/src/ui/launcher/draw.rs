@@ -1003,12 +1003,10 @@ impl Launcher {
                 ),
             )
             .when(self.core.store.chunk_count() > 0, |panel| {
-                panel.child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(p.ink2)
-                        .child("Name search works meanwhile."),
-                )
+                panel.child(div().text_size(px(13.)).text_color(p.ink2).child(
+                    "Name search works meanwhile. A different model from before \
+                             rebuilds the index.",
+                ))
             })
     }
 }

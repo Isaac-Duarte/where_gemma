@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 use rusqlite::{Connection, Statement, params};
 
-use crate::index::embed::{DIMS, Modality};
+use crate::index::embed::{DIMS, Identity, Modality};
 use crate::index::extract::{self, Piece};
 use crate::index::filter::Filter;
+use crate::index::schema::{self, Migration};
 
 /// Matryoshka prefix kept in RAM for the shortlist.
 const SHORT: usize = 256;
@@ -33,7 +34,6 @@ const DUPLICATE_COS: f32 = 0.95;
 const MAX_MATCHES: usize = 5;
 
 const SCHEMA: &str = "
-PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS files(
   id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL,
   mtime INTEGER NOT NULL, size INTEGER NOT NULL, code INTEGER NOT NULL,
@@ -48,6 +48,41 @@ CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
 CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
   INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text); END;
 ";
+
+const MIGRATIONS: [Migration; 2] = [unversioned, failures_and_model];
+
+/// The schema from before it had versions, some of it without `mods`.
+fn unversioned(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    let mods = "SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = 'mods'";
+    if conn.query_row(mods, [], |r| r.get::<_, i64>(0))? == 0 {
+        conn.execute_batch("ALTER TABLE files ADD COLUMN mods INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
+
+/// `failed`: the `extract::PARSERS` a file couldn't be read under. `meta`: see `schema`.
+fn failures_and_model(conn: &Connection) -> Result<()> {
+    Ok(conn.execute_batch(
+        "ALTER TABLE files ADD COLUMN failed TEXT;
+         CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )?)
+}
+
+/// Each file's `Stamp`. One that failed under other parsers reads as changed.
+const STAMPS: &str =
+    "SELECT path, mtime, size, CASE WHEN failed <> ?1 THEN -1 ELSE mods END FROM files";
+
+fn stamp_row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, Stamp)> {
+    Ok((
+        PathBuf::from(r.get::<_, String>(0)?),
+        Stamp {
+            mtime: r.get(1)?,
+            size: r.get(2)?,
+            mods: r.get(3)?,
+        },
+    ))
+}
 
 /// What a file looked like when indexed: a different stamp means re-index.
 /// `mods` is the modality mask it was indexed with (see `extract::wanted_mask`).
@@ -209,6 +244,8 @@ pub struct Store {
     mem: RwLock<Mem>,
     /// `mem`'s length, read on the UI thread, which must not wait for the lock.
     count: AtomicUsize,
+    /// The model this process embeds with, if it could be identified.
+    pub model: Option<Identity>,
 }
 
 impl Store {
@@ -217,14 +254,10 @@ impl Store {
             path: path.to_path_buf(),
             mem: RwLock::default(),
             count: AtomicUsize::new(0),
+            model: None,
         };
-        let conn = store.conn()?;
-        conn.execute_batch(SCHEMA)?;
-        // Databases from before `mods` existed; the error on newer ones is expected.
-        let _ = conn.execute(
-            "ALTER TABLE files ADD COLUMN mods INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        let mut conn = store.conn()?;
+        schema::migrate(&mut conn, path, &MIGRATIONS)?;
         reclassify(&conn)?;
         let mut mem = Mem::default();
         let mut stmt = conn.prepare(
@@ -256,20 +289,64 @@ impl Store {
         self.count.load(Ordering::Relaxed)
     }
 
-    /// (mtime, size) of every indexed file.
+    /// The stamp of every indexed or failed file.
     pub fn known(&self, conn: &Connection) -> Result<HashMap<PathBuf, Stamp>> {
-        let mut stmt = conn.prepare("SELECT path, mtime, size, mods FROM files")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                PathBuf::from(r.get::<_, String>(0)?),
-                Stamp {
-                    mtime: r.get(1)?,
-                    size: r.get(2)?,
-                    mods: r.get(3)?,
-                },
-            ))
-        })?;
+        let mut stmt = conn.prepare(STAMPS)?;
+        let rows = stmt.query_map([extract::PARSERS], stamp_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One file's, if it has one.
+    pub fn stamp(&self, conn: &Connection, path: &Path) -> Option<Stamp> {
+        let sql = format!("{STAMPS} WHERE path = ?2");
+        let args = params![extract::PARSERS, path.to_string_lossy()];
+        conn.query_row(&sql, args, stamp_row).ok().map(|row| row.1)
+    }
+
+    /// Records the model this process embeds with. Vectors another one made are dropped (zeroed),
+    /// names and words stay searchable, and the next walk embeds every file again.
+    pub fn adopt_model(&self) -> Result<()> {
+        let Some(model) = &self.model else {
+            return Ok(());
+        };
+        let forget = format!(
+            "UPDATE chunks SET vec = zeroblob({}); UPDATE files SET mods = -1, failed = NULL;",
+            DIMS * 4
+        );
+        if schema::adopt(&mut self.conn()?, model, &forget)? {
+            eprintln!("where-gemma: the model changed: rebuilding the index");
+            self.mem.write().unwrap().vecs.fill(0.0);
+        }
+        Ok(())
+    }
+
+    /// Remembers that the file as it is can't be read or embedded: it isn't tried again until it,
+    /// the modality mask or the parsers change. It is still found by name, and what was read of it
+    /// before stays.
+    pub fn fail(&self, conn: &mut Connection, path: &Path, stamp: Stamp) -> Result<()> {
+        if self.stamp(conn, path).is_none() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let piece = Piece {
+                loc: String::new(),
+                text: name.into_owned(),
+                media: None,
+            };
+            // A zero vector is never matched by meaning. `mods: -1` until marked below.
+            let unmarked = Stamp { mods: -1, ..stamp };
+            let code = extract::in_code_index(path);
+            self.put(conn, path, unmarked, code, &[piece], &[vec![0.0; DIMS]])?;
+        }
+        conn.execute(
+            "UPDATE files SET mtime = ?2, size = ?3, mods = ?4, failed = ?5 WHERE path = ?1",
+            params![
+                path.to_string_lossy(),
+                stamp.mtime,
+                stamp.size,
+                stamp.mods,
+                extract::PARSERS
+            ],
+        )?;
+        Ok(())
     }
 
     /// Replaces a file's chunks. `vecs` are full `DIMS` vectors, one per piece.
@@ -282,6 +359,7 @@ impl Store {
         pieces: &[Piece],
         vecs: &[Vec<f32>],
     ) -> Result<()> {
+        schema::same_model(conn, self.model.as_ref())?;
         let removed = self.remove_rows(conn, path)?;
         let tx = conn.transaction()?;
         tx.execute(
@@ -638,6 +716,7 @@ impl Store {
         exclude: Option<&Path>,
         k: usize,
     ) -> Result<Vec<Hit>> {
+        schema::same_model(conn, self.model.as_ref())?;
         let q = short(query_vec);
         let within = self.allowed_ids(conn, scope, filter)?;
         // A long video is many chunks, so a long list needs a longer shortlist.
@@ -650,8 +729,10 @@ impl Store {
                 .0
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| {
-                    scope.holds(mem.scopes[*i])
+                .filter(|(i, v)| {
+                    // All zeros: not embedded (failed, or waiting for a rebuild).
+                    v.iter().any(|x| *x != 0.0)
+                        && scope.holds(mem.scopes[*i])
                         && within
                             .as_ref()
                             .is_none_or(|allowed| allowed.contains(&mem.ids[*i]))
@@ -1042,6 +1123,145 @@ mod tests {
         let mut v = vec![0.0; DIMS];
         v[hot] = 1.0;
         v
+    }
+
+    fn one(path: &str, text: &str) -> (PathBuf, [Piece; 1]) {
+        let piece = Piece {
+            loc: "L1".into(),
+            text: text.into(),
+            media: None,
+        };
+        (path.into(), [piece])
+    }
+
+    fn searched(store: &Store) -> Result<Vec<Hit>> {
+        let none = Filter::default();
+        let conn = store.conn()?;
+        store.search(&conn, &unit(0), "", Scope::Files, &none, None, 10)
+    }
+
+    #[test]
+    fn unversioned_databases_upgrade_in_place_and_newer_ones_are_refused() {
+        let dir = std::env::temp_dir().join(format!("wg-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, mods) in [("old.db", false), ("mods.db", true)] {
+            let db = dir.join(name);
+            let _ = std::fs::remove_file(&db);
+            let old = Connection::open(&db).unwrap();
+            old.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+            old.execute_batch(SCHEMA).unwrap();
+            if !mods {
+                old.execute_batch("ALTER TABLE files DROP COLUMN mods")
+                    .unwrap();
+            }
+            let file =
+                "INSERT INTO files(id, path, mtime, size, code) VALUES (1, '/d/a.md', 5, 6, 0)";
+            old.execute(file, []).unwrap();
+            let chunk =
+                "INSERT INTO chunks(file_id, loc, text, vec) VALUES (1, 'L1', 'apples', ?1)";
+            old.execute(chunk, [to_blob(&unit(0))]).unwrap();
+            drop(old);
+
+            // Twice: the second open has nothing left to do.
+            for _ in 0..2 {
+                let store = Store::open(&db).unwrap();
+                let conn = store.conn().unwrap();
+                let stamp = Stamp {
+                    mtime: 5,
+                    size: 6,
+                    mods: 0,
+                };
+                let known = HashMap::from([(PathBuf::from("/d/a.md"), stamp)]);
+                assert_eq!(store.known(&conn).unwrap(), known, "{name}");
+                assert_eq!(searched(&store).unwrap()[0].score, 1.0, "{name}");
+                let none = Filter::default();
+                let quick = store.quick(&conn, "apples", Scope::Files, &none, 9);
+                assert_eq!(quick.unwrap().words.len(), 1, "{name}");
+                let version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+                assert_eq!(version.unwrap(), MIGRATIONS.len() as i64);
+            }
+
+            let newer = Connection::open(&db).unwrap();
+            newer.execute_batch("PRAGMA user_version = 99").unwrap();
+            drop(newer);
+            let before = std::fs::read(&db).unwrap();
+            let refused = Store::open(&db).err().unwrap().to_string();
+            assert!(refused.contains("newer where-gemma"), "{refused}");
+            assert!(std::fs::read(&db).unwrap() == before, "{name} was touched");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_different_model_rebuilds_and_vectors_never_mix() {
+        let dir = std::env::temp_dir().join(format!("wg-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let _ = std::fs::remove_file(&db);
+        let open = |model: &str, projector: Option<&str>| {
+            let mut store = Store::open(&db).unwrap();
+            store.model = Some(Identity {
+                model: model.into(),
+                projector: projector.map(Into::into),
+            });
+            store
+        };
+        let stamp = Stamp {
+            mtime: 1,
+            size: 1,
+            mods: 0,
+        };
+        let put = |store: &Store| {
+            let (path, pieces) = one("/d/apples.md", "pears");
+            let mut conn = store.conn().unwrap();
+            store.put(&mut conn, &path, stamp, false, &pieces, &[unit(0)])
+        };
+        // Vectors from before the record: the first model to adopt them keeps them.
+        put(&Store::open(&db).unwrap()).unwrap();
+        let first = open("a", Some("p"));
+        first.adopt_model().unwrap();
+        assert_eq!(searched(&first).unwrap().len(), 1);
+        // The same model, also without its projector, or none identified at all.
+        for same in [
+            open("a", Some("p")),
+            open("a", None),
+            Store::open(&db).unwrap(),
+        ] {
+            same.adopt_model().unwrap();
+            assert_eq!(searched(&same).unwrap().len(), 1);
+        }
+
+        // Another model: refused until adopted, then nothing old is matched by meaning.
+        let other = open("b", Some("p"));
+        assert!(searched(&other).is_err() && put(&other).is_err());
+        other.adopt_model().unwrap();
+        let rebuilt = |store: &Store| {
+            assert!(searched(store).unwrap().is_empty());
+            let conn = store.conn().unwrap();
+            assert_eq!(
+                store.stamp(&conn, Path::new("/d/apples.md")).unwrap().mods,
+                -1
+            );
+            let none = Filter::default();
+            let quick = store
+                .quick(&conn, "apples", Scope::Files, &none, 9)
+                .unwrap();
+            assert_eq!(quick.names.len(), 1, "still found by name");
+            let quick = store.quick(&conn, "pears", Scope::Files, &none, 9).unwrap();
+            assert_eq!(quick.words.len(), 1, "and by words");
+        };
+        rebuilt(&other);
+        rebuilt(&open("b", Some("p")));
+        assert!(searched(&first).is_err() && put(&first).is_err());
+        put(&other).unwrap();
+        assert_eq!(searched(&other).unwrap().len(), 1);
+
+        // So does another projector, even with the old one gone in between.
+        open("b", None).adopt_model().unwrap();
+        let projected = open("b", Some("q"));
+        projected.adopt_model().unwrap();
+        rebuilt(&projected);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

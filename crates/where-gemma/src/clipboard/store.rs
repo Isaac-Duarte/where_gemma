@@ -11,8 +11,9 @@ use image::{ImageDecoder as _, ImageFormat};
 use lily::embeddinggemma2::media::ImageLimits;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::index::embed::DIMS;
+use crate::index::embed::{DIMS, Identity};
 use crate::index::filter::Filter;
+use crate::index::schema::{self, Migration};
 use crate::index::store::{dot, from_blob, to_blob};
 
 pub const MAX_ENTRIES: usize = 500;
@@ -26,7 +27,6 @@ const UNEMBEDDED_BASE: f32 = 0.05;
 const SELECT_COLS: &str = "id, kind, text, image_path, width, height, byte_len, copied_at, pinned";
 
 const SCHEMA: &str = "
-PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS entries(
   id INTEGER PRIMARY KEY,
   hash TEXT UNIQUE NOT NULL,
@@ -53,6 +53,12 @@ CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE OF text ON entries BEGIN
   INSERT INTO entries_fts(rowid, text) VALUES (new.id, new.text);
 END;
 ";
+
+const MIGRATIONS: [Migration; 2] = [
+    // The schema from before it had versions.
+    |conn| Ok(conn.execute_batch(SCHEMA)?),
+    |conn| Ok(conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")?),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipKind {
@@ -137,6 +143,8 @@ pub struct ClipboardStore {
     db_path: PathBuf,
     images_dir: PathBuf,
     mem: RwLock<Mem>,
+    /// The model this process embeds with, if it could be identified.
+    pub model: Option<Identity>,
 }
 
 impl ClipboardStore {
@@ -160,9 +168,10 @@ impl ClipboardStore {
             db_path: db_path.to_path_buf(),
             images_dir: images_dir.to_path_buf(),
             mem: RwLock::default(),
+            model: None,
         };
-        let conn = store.conn()?;
-        conn.execute_batch(SCHEMA)?;
+        let mut conn = store.conn()?;
+        schema::migrate(&mut conn, db_path, &MIGRATIONS)?;
         let mut mem = Mem::default();
         let mut stmt = conn.prepare("SELECT id, vec FROM entries WHERE vec IS NOT NULL")?;
         let mut rows = stmt.query([])?;
@@ -185,6 +194,17 @@ impl ClipboardStore {
         let conn = Connection::open(&self.db_path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         Ok(conn)
+    }
+
+    /// As `Store::adopt_model`: entries another model embedded are queued to be embedded again.
+    pub fn adopt_model(&self) -> Result<()> {
+        let Some(model) = &self.model else {
+            return Ok(());
+        };
+        if schema::adopt(&mut self.conn()?, model, "UPDATE entries SET vec = NULL")? {
+            *self.mem.write().unwrap() = Mem::default();
+        }
+        Ok(())
     }
 
     /// Inserts or bumps a copied text string. Returns `(id, needs_embed)`.
@@ -344,6 +364,7 @@ impl ClipboardStore {
     }
 
     pub fn set_vec(&self, conn: &Connection, id: i64, vec: &[f32]) -> Result<()> {
+        schema::same_model(conn, self.model.as_ref())?;
         let changed = conn.execute(
             "UPDATE entries SET vec = ?1 WHERE id = ?2",
             params![to_blob(vec), id],
@@ -417,6 +438,7 @@ impl ClipboardStore {
         filter: &Filter,
         k: usize,
     ) -> Result<Vec<ClipHit>> {
+        schema::same_model(conn, self.model.as_ref())?;
         let fts_hits: HashSet<i64> = fts_ids(conn, words, false)?.into_iter().collect();
         let sub_hits: HashSet<i64> = substring_ids(conn, words)?.into_iter().collect();
 
@@ -813,6 +835,50 @@ mod tests {
         let mut v = vec![0.0; DIMS];
         v[hot] = 1.0;
         v
+    }
+
+    #[test]
+    fn an_unversioned_history_upgrades_and_a_new_model_queues_it_again() {
+        let dir = std::env::temp_dir().join(format!("wg-clip-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("clipboard.db");
+        let old = Connection::open(&db).unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        let entry = "INSERT INTO entries(hash, kind, text, byte_len, copied_at, vec)
+                     VALUES ('h', 'text', 'kept words', 10, 1, ?1)";
+        old.execute(entry, [to_blob(&unit(0))]).unwrap();
+        drop(old);
+        let open = |model: &str| {
+            let mut store = ClipboardStore::open(&db, &dir.join("clipboard")).unwrap();
+            store.model = Some(Identity {
+                model: model.into(),
+                projector: None,
+            });
+            store.adopt_model().unwrap();
+            store
+        };
+        let none = Filter::default();
+
+        // The first model to adopt it keeps the vectors.
+        let first = open("a");
+        let conn = first.conn().unwrap();
+        assert!(first.unembedded(&conn, true, 9).unwrap().is_empty());
+        let hits = first.search(&conn, &unit(0), "", &none, 9).unwrap();
+        assert_eq!((hits[0].text.as_str(), hits[0].score), ("kept words", 1.0));
+
+        let other = open("b");
+        assert_eq!(other.unembedded(&conn, true, 9).unwrap().len(), 1);
+        assert!(
+            other
+                .search(&conn, &unit(0), "", &none, 9)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(other.recent(&conn, &none, 9).unwrap().len(), 1);
+        assert!(first.search(&conn, &unit(0), "", &none, 9).is_err());
+        assert!(first.set_vec(&conn, hits[0].id, &unit(0)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

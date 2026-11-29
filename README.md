@@ -6,7 +6,9 @@ launcher over a local index embedded with **EmbeddingGemma 2**, running in-proce
 [aurora-lily](https://github.com/aurora-silicon/aurora-lily)'s Vulkan kernels. Inspired by
 [DigUp](https://github.com/ARahim3/DigUp). Linux on Apple Silicon (aarch64) only for now.
 
-Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index.db`.
+Nothing leaves the machine: the index is one SQLite file at
+`~/.local/share/where-gemma/index.db`. A newer version of where-gemma upgrades it in place; an older
+one (from here on) refuses to start with a database from a newer one, and leaves it as it is.
 
 ![Semantic file search and preview](docs/screenshots/search.png)
 
@@ -19,6 +21,13 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
 - **Indexer**: walks the `folders` in `~/.config/where-gemma/config.toml` (created with your XDG
   user dirs on first run), then follows changes with inotify. Hidden folders, build output,
   anything that looks like a key or credential, and your `exclude` patterns are skipped.
+- **Files that can't be read** (too large, binary, corrupt, an unsupported format) are logged
+  `skip` once and remembered. They are found by name, and by whatever was read of them before; a
+  new one has no meaning or word matches. They are tried again when the file changes, when what the
+  model can embed changes (the projector appears or goes), and after an update that changes the
+  parsers. Failures that are the machine's (model or GPU unavailable, a failed model call, a tool
+  missing, hung or killed, out of memory, a full disk, no permission, a database error) are never
+  remembered.
 - **Pieces**: text, markdown and code are cut into ~1500-char chunks (`L<line>`), PDFs per page
   (`p<n>`, via `pdftotext`), slides per slide, plus docx/xlsx/odt/odp/ods text.
 - **Modalities**: EmbeddingGemma 2 puts text, images, audio and video in one space, so a text
@@ -33,7 +42,9 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   with line numbers), the image, the rendered PDF page, or the video frame and the place in the
   recording. Renders are cached under `~/.cache/where-gemma/thumbs`; page counts, picture sizes and
   lengths are read from the file (`pdfinfo`, the image header, `ffprobe`) when you look at it, not
-  stored.
+  stored. A page or frame that can't be rendered (an HEVC video on stock Aurora) isn't tried again
+  until the file or the parsers change, or you delete that cache; the same machine failures as
+  above don't count.
 - **Search**: the query (`task: search result | query: …`) is scored against a 256-d Matryoshka
   copy of every vector in RAM, the shortlist is reranked at the full 768-d from SQLite, and chunks
   containing every query word (FTS5) get a small boost, as do files whose name has words starting
@@ -75,6 +86,15 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   dropped to free GPU memory 3 minutes after a search, or 30 s after the indexer is done. The
   journal logs each load and unload. If the GPU can't hold the model, indexing waits (1 min,
   doubling to 30) and resumes where it left off.
+- **Changing the model:** the databases record which model made their vectors, by the weights every
+  quantization stores alike, so BF16, Q8_0 and UD-Q4_K_XL of one model, or the same file moved or
+  renamed, keep the index. A different model (or projector) rebuilds it when the app next starts (or
+  on `where-gemma index`): every file is embedded again, and so is the clipboard history. Meanwhile
+  name and word matches cover everything as before, and meaning matches only what has been embedded
+  again. A missing or unreadable model file changes nothing. `search` with a model other than the
+  recorded one refuses meaning search. A model file replaced while the app runs isn't loaded until a
+  restart. (A fine-tune that leaves the norms untouched, such as merged LoRA, is not told apart:
+  delete `index.db` after swapping one in.)
 
 ## Apps
 
@@ -168,7 +188,8 @@ restarts it on failure. Logs: `journalctl --user -u where-gemma`. `make uninstal
 in lily (no dequantization before the cooperative-matrix units, ~14% more throughput than Q8_0)
 and lossless; Q8_0 or UD-Q4_K_XL only save memory.
 For media search, keep an `mmproj` GGUF in the same directory as the model (a symlinked model is
-resolved first, so beside its target).
+resolved first, so beside its target). Switching to a different model rebuilds the index (see
+**Changing the model** under [How it works](#how-it-works)).
 Without a model file the app still starts: it searches what is already indexed by name and words,
 and the launcher offers **Choose model file…**, which saves the choice and starts the app over.
 `index`, `search` and `eval` refuse to run.

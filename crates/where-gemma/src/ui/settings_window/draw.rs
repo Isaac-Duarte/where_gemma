@@ -463,7 +463,8 @@ impl View {
         });
         section(
             "Model",
-            "An EmbeddingGemma 2 GGUF. A change takes effect once where-gemma restarts.",
+            "An EmbeddingGemma 2 GGUF. A change takes effect once where-gemma restarts. A \
+             different model rebuilds the index; another quantization of the same one doesn't.",
             p,
         )
         .child(

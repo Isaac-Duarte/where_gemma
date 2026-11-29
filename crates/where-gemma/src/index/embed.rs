@@ -22,6 +22,7 @@ use lily::embeddinggemma2::multimodal::{
 use lily::gguf::Gguf;
 use lily::metal::MetalContext;
 
+use crate::clipboard::store::sha256_hex;
 use crate::index::catching;
 
 pub const DIMS: usize = 768;
@@ -90,6 +91,48 @@ pub fn find_mmproj(model: &Path) -> Result<Option<(PathBuf, MmProjConfig)>> {
     Ok(Some((path, cfg)))
 }
 
+/// Which model makes the vectors. Vectors are only comparable with others of the same one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub model: String,
+    /// The media projector, if there is one.
+    pub projector: Option<String>,
+}
+
+impl Identity {
+    /// `None` if the model can't be read, which says nothing about whether it changed.
+    fn of(model: &Path, projector: Option<&Path>) -> Option<Self> {
+        let print = |path: &Path| {
+            let failed = |e| eprintln!("where-gemma: can't identify {}: {e:#}", path.display());
+            catching(|| fingerprint(path)).map_err(failed).ok()
+        };
+        Some(Self {
+            model: print(model)?,
+            projector: projector.and_then(print),
+        })
+    }
+}
+
+/// A digest of a GGUF's one-dimensional tensors (norms and scales). Quantizing leaves those as
+/// they are, unlike the matrices, so it doesn't depend on the quantization, name or place.
+/// shortcut: a fine-tune that trains matrices alone (LoRA with frozen norms) reads as the same
+/// model; record a sample of matrix values too if anyone swaps one in.
+pub fn fingerprint(path: &Path) -> Result<String> {
+    let gguf = Gguf::open(path)?;
+    let mut tensors: Vec<_> = gguf.tensors.iter().filter(|t| t.dims.len() == 1).collect();
+    anyhow::ensure!(!tensors.is_empty(), "no one-dimensional tensors");
+    // Quantizers write them in different orders.
+    tensors.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut bytes = Vec::new();
+    for t in tensors {
+        bytes.extend(t.name.bytes().chain([0]));
+        bytes.extend((t.row_len() as u64).to_le_bytes());
+        let values = gguf.read_rows_f32(t, 0..1)?;
+        bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    Ok(sha256_hex(b"", &bytes))
+}
+
 /// Prompts from google/embeddinggemma-2's config_sentence_transformers.json.
 pub fn query_prompt(q: &str, code: bool) -> String {
     let task = if code {
@@ -115,6 +158,17 @@ impl std::fmt::Display for Unavailable {
 }
 
 impl std::error::Error for Unavailable {}
+
+/// The model call failed on input that was read fine. Never remembered against the file: a fault
+/// in lily or the driver would look the same for every one.
+#[derive(Debug)]
+pub struct ModelFailed;
+
+impl std::fmt::Display for ModelFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the model call failed")
+    }
+}
 
 /// lily reports a failed pass only as text: its own allocation messages and Vulkan's.
 pub fn device_error(msg: &str) -> bool {
@@ -219,6 +273,7 @@ pub struct Embedder {
     tx: mpsc::Sender<Msg>,
     /// `None` is a search's handle, which never waits.
     rest: Option<Rest>,
+    identity: Option<Identity>,
 }
 
 impl Embedder {
@@ -234,6 +289,8 @@ impl Embedder {
             })
             .as_ref()
             .map(|(p, _)| p.clone());
+        let identity = Identity::of(&model_path, mmproj.as_deref());
+        let expected = identity.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("embedder".into())
@@ -244,6 +301,12 @@ impl Embedder {
                     // Caught here too, so a panic is sorted like an error: a load isn't the
                     // input's fault, and nor is a pass on a faulted device.
                     if loaded.is_none() {
+                        // Its vectors count as the model identified at start, so a file
+                        // swapped since must not make any.
+                        if Identity::of(&model_path, mmproj.as_deref()) != expected {
+                            let why = "the model file changed: restart where-gemma";
+                            return Err(Unavailable(why.into()).into());
+                        }
                         *loaded = Some(catching(|| load(&model_path)).map_err(unavailable)?);
                         eprintln!("where-gemma: model loaded");
                     }
@@ -266,7 +329,16 @@ impl Embedder {
                 })
             })
             .expect("spawn embedder thread");
-        Self { tx, rest: None }
+        Self {
+            tx,
+            rest: None,
+            identity,
+        }
+    }
+
+    /// The model it was started with; `None` if that couldn't be read.
+    pub fn identity(&self) -> Option<&Identity> {
+        self.identity.as_ref()
     }
 
     /// The indexer's handle: its requests don't keep the model loaded past `release`, and each
@@ -309,7 +381,11 @@ impl Embedder {
                 }
             }
         });
-        Self { tx, rest: None }
+        Self {
+            tx,
+            rest: None,
+            identity: None,
+        }
     }
 
     /// Blocking: one embedding per input. Media is decoded here, on the caller's
@@ -360,7 +436,13 @@ impl Embedder {
                 reply,
             })
             .map_err(|_| gone())?;
-        let res = rx.recv().map_err(|_| gone())?;
+        let res = rx
+            .recv()
+            .map_err(|_| gone())?
+            .map_err(|e| match e.is::<Unavailable>() {
+                true => e,
+                false => e.context(ModelFailed),
+            });
         if let Some(rest) = &self.rest
             && res.is_ok()
         {
@@ -471,6 +553,67 @@ fn load_projector(ctx: &MetalContext, path: &Path, hidden: usize) -> Result<MmPr
 mod tests {
     use super::*;
 
+    /// A GGUF of F32 tensors, in the order given.
+    fn gguf(name: &str, tensors: &[(&str, &[f32])]) -> PathBuf {
+        let string = |out: &mut Vec<u8>, s: &str| {
+            out.extend((s.len() as u64).to_le_bytes());
+            out.extend(s.bytes());
+        };
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend(0u64.to_le_bytes()); // no metadata
+        let mut at = 0u64;
+        for (tensor, values) in tensors {
+            string(&mut out, tensor);
+            // A `w.` tensor is a matrix of two columns.
+            let dims: &[u64] = match tensor.starts_with("w.") {
+                true => &[2, values.len() as u64 / 2],
+                false => &[values.len() as u64],
+            };
+            out.extend((dims.len() as u32).to_le_bytes());
+            out.extend(dims.iter().flat_map(|d| d.to_le_bytes()));
+            out.extend(0u32.to_le_bytes()); // F32
+            out.extend(at.to_le_bytes());
+            at += (values.len() as u64 * 4).next_multiple_of(32);
+        }
+        out.resize(out.len().next_multiple_of(32), 0);
+        for (_, values) in tensors {
+            out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+            out.resize(out.len().next_multiple_of(32), 0);
+        }
+        let path = std::env::temp_dir().join(format!("wg-{name}-{}.gguf", std::process::id()));
+        std::fs::write(&path, out).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_model_is_known_by_what_quantizing_leaves_alone() {
+        let norm: &[f32] = &[1.0, 2.0];
+        let base = gguf(
+            "base",
+            &[("a.norm", norm), ("w.big", &[0.5; 4]), ("b.norm", norm)],
+        );
+        // Renamed, reordered, matrices quantized differently.
+        let quantized = gguf(
+            "q8",
+            &[("b.norm", norm), ("a.norm", norm), ("w.big", &[0.25; 4])],
+        );
+        let other = gguf("other", &[("a.norm", &[1.0, 2.5]), ("b.norm", norm)]);
+        let print = |path: &Path| fingerprint(path).unwrap();
+        assert_eq!(print(&base), print(&quantized));
+        assert_ne!(print(&base), print(&other));
+        assert_eq!(Identity::of(&base, None).unwrap().model, print(&base));
+        // Missing or not a model: no identity, rather than a different one.
+        let half = std::fs::read(&base).unwrap();
+        std::fs::write(&other, &half[..half.len() / 2]).unwrap();
+        assert_eq!(Identity::of(&other, None), None);
+        for path in [base, quantized, other] {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert_eq!(Identity::of(Path::new("/nonexistent.gguf"), None), None);
+    }
+
     #[test]
     fn images_decode_upright() {
         // A 4x2 JPEG whose EXIF says "rotate 90°" reads as 2x4.
@@ -537,7 +680,11 @@ mod tests {
                 }
             })
         });
-        let embedder = Embedder { tx, rest: None };
+        let embedder = Embedder {
+            tx,
+            rest: None,
+            identity: None,
+        };
         let media = || {
             vec![MultimodalInput {
                 parts: vec![MultimodalPart::Audio(Vec::new())],
@@ -563,15 +710,23 @@ mod tests {
                 Ok(vec![Vec::new(); inputs.len()])
             })
         });
-        let embedder = Embedder { tx, rest: None };
+        let embedder = Embedder {
+            tx,
+            rest: None,
+            identity: None,
+        };
         embedder.embed(vec!["q".into()]).unwrap();
         let media = vec![MultimodalInput {
             parts: vec![MultimodalPart::Audio(Vec::new())],
         }];
         let err = embedder.run(media).unwrap_err();
-        // The input's fault, so the indexer skips the file instead of retrying it for ever.
+        // Skipped rather than retried at once, but not remembered against the file.
         assert!(!err.is::<Unavailable>());
-        assert_eq!(err.to_string(), "panicked: broken model");
+        assert!(!crate::index::extract::lasting(&err));
+        assert_eq!(
+            format!("{err:#}"),
+            "the model call failed: panicked: broken model"
+        );
         embedder.embed(vec!["q".into()]).unwrap();
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), [false, true, false]);
     }
@@ -586,7 +741,11 @@ mod tests {
                 Err(Unavailable("no memory".into()).into())
             })
         });
-        let embedder = Embedder { tx, rest: None };
+        let embedder = Embedder {
+            tx,
+            rest: None,
+            identity: None,
+        };
         embedder.prewarm();
         embedder.prewarm(); // reopening at once doesn't try again
         assert!(embedder.embed(vec!["q".into()]).is_err());

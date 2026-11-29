@@ -9,8 +9,8 @@ use exif::{In, Tag, Value};
 use lily::embeddinggemma2::media::ImageLimits;
 
 use super::{
-    DECODE_LIMIT, PROBE_LIMIT, Piece, RENDER_LIMIT, file_name, media_piece, mmss, run_tool,
-    thumbs_dir,
+    DECODE_LIMIT, PROBE_LIMIT, Piece, RENDER_LIMIT, file_name, lasting, media_piece, mmss,
+    render_once, run_tool, thumbs_dir,
 };
 use crate::index::embed::{self, Modality, Part};
 
@@ -43,24 +43,20 @@ pub fn audio_file(path: &Path) -> anyhow::Result<Vec<Piece>> {
 pub fn video(path: &Path) -> anyhow::Result<Vec<Piece>> {
     let mut out = Vec::new();
     if embed::supports(Modality::Image) {
-        out.extend(unless_hung(frames(path))?); // HEVC has no decoder on stock Aurora
+        out.extend(what_can_be_read(frames(path))?); // HEVC has no decoder on stock Aurora
     }
     if embed::supports(Modality::Audio) {
-        out.extend(unless_hung(audio(path))?); // silent videos have no audio stream
+        out.extend(what_can_be_read(audio(path))?); // silent videos have no audio stream
     }
     out.push(info(path, tags(path)?));
     Ok(out)
 }
 
-/// A video keeps what can be read of it, but a tool killed at its deadline fails the file.
-fn unless_hung(res: anyhow::Result<Vec<Piece>>) -> anyhow::Result<Vec<Piece>> {
+/// A video keeps what can be read of it. But where the machine is why (a tool missing, hung or
+/// cut short, a disk error) the file fails, to be tried again.
+fn what_can_be_read(res: anyhow::Result<Vec<Piece>>) -> anyhow::Result<Vec<Piece>> {
     match res {
-        Err(e)
-            if e.downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut) =>
-        {
-            Err(e)
-        }
+        Err(e) if !lasting(&e) => Err(e),
         res => Ok(res.unwrap_or_default()),
     }
 }
@@ -142,7 +138,7 @@ fn exif_text(path: &Path) -> String {
 }
 
 /// Title, artist, album and similar tags, read by ffprobe from the container (no decoding).
-/// Only a hung ffprobe is an error.
+/// Only an ffprobe that hung or was cut short is an error.
 fn tags(path: &Path) -> io::Result<String> {
     let mut cmd = Command::new("ffprobe");
     cmd.args([
@@ -155,7 +151,14 @@ fn tags(path: &Path) -> io::Result<String> {
     ])
     .arg(path);
     match run_tool(&mut cmd, PROBE_LIMIT) {
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Err(e)
+        }
         out => Ok(out.map(|o| tags_text(&o.stdout)).unwrap_or_default()),
     }
 }
@@ -221,19 +224,22 @@ pub fn render_frame(path: &Path, secs: usize) -> anyhow::Result<PathBuf> {
     let jpg = thumbs_dir(path).join(format!("t{secs}.jpg"));
     if !jpg.exists() {
         std::fs::create_dir_all(jpg.parent().unwrap())?;
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-v", "error", "-y", "-ss", &secs.to_string(), "-i"])
-            .arg(path)
-            .args(["-frames:v", "1", "-vf", "scale=768:-2"])
-            .arg(&jpg);
-        let res = run_tool(&mut cmd, PROBE_LIMIT);
-        let ok = res.as_ref().is_ok_and(|o| o.status.success()) && jpg.exists();
-        if !ok {
-            // A killed run can leave half a picture, which would then count as cached.
-            let _ = std::fs::remove_file(&jpg);
-        }
-        res?;
-        anyhow::ensure!(ok, "ffmpeg found no frame at {secs}s");
+        render_once(path, &jpg, || {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-v", "error", "-y", "-ss", &secs.to_string(), "-i"])
+                .arg(path)
+                .args(["-frames:v", "1", "-vf", "scale=768:-2"])
+                .arg(&jpg);
+            let res = run_tool(&mut cmd, PROBE_LIMIT);
+            let ok = res.as_ref().is_ok_and(|o| o.status.success()) && jpg.exists();
+            if !ok {
+                // A killed run can leave half a picture, which would then count as cached.
+                let _ = std::fs::remove_file(&jpg);
+            }
+            res?;
+            anyhow::ensure!(ok, "ffmpeg found no frame at {secs}s");
+            Ok(())
+        })?;
     }
     Ok(jpg)
 }
@@ -363,9 +369,10 @@ mod tests {
 
     #[test]
     fn a_video_shrugs_off_failures_but_not_a_hung_tool() {
-        let hung = io::Error::from(io::ErrorKind::TimedOut);
-        assert!(unless_hung(Err(hung.into())).is_err());
-        let no_decoder = unless_hung(Err(anyhow::anyhow!("no decoder")));
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::NotFound] {
+            assert!(what_can_be_read(Err(io::Error::from(kind).into())).is_err());
+        }
+        let no_decoder = what_can_be_read(Err(anyhow::anyhow!("no decoder")));
         assert!(no_decoder.unwrap().is_empty());
     }
 

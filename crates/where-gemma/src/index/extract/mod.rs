@@ -1,9 +1,11 @@
 //! Which files to index and how to cut them into embeddable pieces.
 //! Dispatch and shared helpers live here; each format family has its own module.
 
+use std::ffi::CString;
 use std::hash::{Hash as _, Hasher as _};
 use std::io;
-use std::os::unix::process::CommandExt as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{LazyLock, mpsc};
@@ -25,6 +27,10 @@ pub struct Piece {
     pub media: Option<Part>,
 }
 
+/// A file that couldn't be read is tried again under a different one of these: the release, or
+/// the revision after it. Bump that when a parser or tool change could make such a file succeed.
+pub const PARSERS: &str = concat!(env!("CARGO_PKG_VERSION"), ".1");
+
 const CHUNK_CHARS: usize = 1500; // ~400 tokens, far under lily's 4096-token pack
 const MAX_PIECES: usize = 2000;
 const MAX_TEXT_BYTES: u64 = 8 << 20;
@@ -39,7 +45,8 @@ const DECODE_LIMIT: Duration = Duration::from_secs(10 * 60);
 const RENDER_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// `Command::output` with no stdin and a deadline: past `limit` the tool and whatever it started
-/// are killed and reaped, and the error's kind is `TimedOut`.
+/// are killed and reaped, and the error's kind is `TimedOut`. A tool killed by someone else, or
+/// out of memory or disk, is an error too (`Interrupted`): none of that says the file is bad.
 fn run_tool(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
     let child = cmd
         .stdin(Stdio::null())
@@ -62,12 +69,81 @@ fn run_tool(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
     // Drains both pipes while it waits, then reaps.
     let out = child.wait_with_output();
     drop(done);
+    let tool = cmd.get_program().to_string_lossy();
     if watchdog.join().unwrap_or(false) {
-        let tool = cmd.get_program().to_string_lossy();
         let why = format!("{tool} killed after {} s", limit.as_secs());
         return Err(io::Error::new(io::ErrorKind::TimedOut, why));
     }
-    out
+    let out = out?;
+    // Crashes (SIGSEGV, SIGABRT) are left out: those are the input's doing.
+    let killed = matches!(
+        out.status.signal(),
+        Some(libc::SIGHUP | libc::SIGINT | libc::SIGQUIT | libc::SIGKILL | libc::SIGTERM)
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    let starved = !out.status.success()
+        && [
+            "Cannot allocate memory",
+            "Out of memory",
+            "No space left on device",
+        ]
+        .iter()
+        .any(|s| said.contains(s));
+    if killed || starved {
+        let why = format!("{tool} was cut short ({})", out.status);
+        return Err(io::Error::new(io::ErrorKind::Interrupted, why));
+    }
+    Ok(out)
+}
+
+/// Whether trying again would fail the same way, so the failure is worth remembering. Not when
+/// the machine is why: a missing tool or one cut short, a disk or permission error.
+pub fn lasting(e: &anyhow::Error) -> bool {
+    use io::ErrorKind::{InvalidData, InvalidInput, UnexpectedEof};
+    // The other I/O errors are about getting at the data; these are about what is in it.
+    let machine = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| !matches!(e.kind(), InvalidData | InvalidInput | UnexpectedEof))
+    });
+    // lily's ffmpeg fallback reports its own deadline only in words.
+    !machine
+        && !e.is::<embed::ModelFailed>()
+        && !format!("{e:#}").contains("killed after")
+        && disk_has_room()
+}
+
+/// A full disk makes tools fail in any words, or succeed with half a file.
+fn disk_has_room() -> bool {
+    let cache = cache_dir();
+    let Some(dir) = cache.ancestors().find(|d| d.exists()) else {
+        return true;
+    };
+    let Ok(dir) = CString::new(dir.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: `statvfs` fills the plain struct it is handed, from a NUL-terminated path.
+    let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
+    let failed = unsafe { libc::statvfs(dir.as_ptr(), &mut fs) } != 0;
+    failed || fs.f_bavail.saturating_mul(fs.f_frsize) > 64 << 20
+}
+
+/// Makes `out` in the cache from `source` with `render`, unless that already failed for good: the
+/// tool isn't run again until the file (`thumbs_dir` goes by its mtime) or the parsers change.
+fn render_once(
+    source: &Path,
+    out: &Path,
+    render: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let failed = out.with_extension(format!("failed-{PARSERS}"));
+    anyhow::ensure!(!failed.exists(), "it couldn't be rendered before");
+    // A file that can't be opened would only make the tool fail in words.
+    std::fs::File::open(source)?;
+    let res = render();
+    if res.as_ref().is_err_and(lasting) {
+        let _ = std::fs::write(failed, "");
+    }
+    res
 }
 
 const CODE: &[&str] = &[
@@ -348,12 +424,15 @@ pub fn thumbs_dir(path: &Path) -> PathBuf {
         .and_then(|m| m.modified())
         .ok()
         .hash(&mut h);
-    let cache = std::env::var_os("XDG_CACHE_HOME")
+    cache_dir().join(format!("where-gemma/thumbs/{:016x}", h.finish()))
+}
+
+fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
-        });
-    cache.join(format!("where-gemma/thumbs/{:016x}", h.finish()))
+        })
 }
 
 /// The image the preview shows for a hit, if it has one: the image itself, a
@@ -447,6 +526,73 @@ mod tests {
         let chatty = "cat; head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2";
         let out = sh(chatty, Duration::from_secs(60)).unwrap();
         assert_eq!((out.stdout.len(), out.stderr.len()), (1_000_000, 1_000_000));
+    }
+
+    #[test]
+    fn a_tool_cut_short_is_not_the_files_fault() {
+        let sh = |script: &str| {
+            run_tool(
+                Command::new("sh").args(["-c", script]),
+                Duration::from_secs(60),
+            )
+        };
+        for script in [
+            "kill -TERM $$",
+            "kill -KILL $$",
+            "echo 'x: Cannot allocate memory' >&2; exit 1",
+            "echo 'x: No space left on device' >&2; exit 1",
+        ] {
+            let err = sh(script).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Interrupted, "{script}");
+            assert!(!lasting(&err.into()), "{script}");
+        }
+        // A tool that fails or crashes on its input says so itself.
+        for script in ["exit 1", "kill -SEGV $$"] {
+            assert!(!sh(script).unwrap().status.success(), "{script}");
+        }
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Other,
+        ] {
+            let wrapped = anyhow::Error::new(io::Error::from(kind)).context("reading");
+            assert!(!lasting(&wrapped), "{kind:?}");
+        }
+        assert!(!lasting(&anyhow::anyhow!(
+            "image decode was killed after 60 s"
+        )));
+        assert!(lasting(&anyhow::anyhow!("too large")));
+        assert!(lasting(
+            &io::Error::from(io::ErrorKind::UnexpectedEof).into()
+        ));
+    }
+
+    #[test]
+    fn a_render_that_failed_is_not_run_again() {
+        let dir = std::env::temp_dir().join(format!("wg-render-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("clip.mp4");
+        std::fs::write(&source, "x").unwrap();
+        let mut runs = 0;
+        let mut render = |out: &str, from: &Path, err: fn() -> anyhow::Error| {
+            let res = render_once(from, &dir.join(out), || {
+                runs += 1;
+                Err(err())
+            });
+            assert!(res.is_err());
+            runs
+        };
+        let no_decoder = || anyhow::anyhow!("no decoder");
+        let no_tool = || io::Error::from(io::ErrorKind::NotFound).into();
+        assert_eq!(render("t0.jpg", &source, no_decoder), 1);
+        assert_eq!(render("t0.jpg", &source, no_decoder), 1);
+        // Each picture is its own, and a missing tool or file isn't remembered.
+        assert_eq!(render("t10.jpg", &source, no_tool), 2);
+        assert_eq!(render("t10.jpg", &source, no_tool), 3);
+        assert_eq!(render("t20.jpg", &dir.join("gone.mp4"), no_decoder), 3);
+        assert_eq!(render("t20.jpg", &source, no_decoder), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

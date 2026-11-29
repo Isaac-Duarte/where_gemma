@@ -6,6 +6,7 @@ pub mod eval;
 pub mod extract;
 pub mod filter;
 pub mod indexer;
+pub mod schema;
 pub mod store;
 
 /// Runs `f`, making a panic an error, so it costs one file or one model call rather than the

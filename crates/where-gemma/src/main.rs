@@ -57,6 +57,7 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("index") => {
             let core = Core::open(&data_dir().join("index.db"))?;
+            core.adopt_model()?;
             core.control.set_effort(config::get().effort());
             indexer::run(
                 &core.store,
@@ -174,6 +175,7 @@ fn gui(req: Option<Cmd>) -> Result<()> {
     });
 
     let core = Arc::new(Core::open_any(&data_dir().join("index.db"))?);
+    core.adopt_model()?;
     core.control.set_effort(config::get().effort());
     core.control.set_limits(config::get().limits());
     core.control.set_schedule(config::get().schedule());

@@ -283,30 +283,19 @@ impl Indexer<'_> {
     }
 
     fn changed(&self, path: &Path) -> bool {
-        let stored = self
-            .conn
-            .query_row(
-                "SELECT mtime, size, mods FROM files WHERE path = ?1",
-                [path.to_string_lossy()],
-                |r| {
-                    Ok(Stamp {
-                        mtime: r.get(0)?,
-                        size: r.get(1)?,
-                        mods: r.get(2)?,
-                    })
-                },
-            )
-            .ok();
-        stored != stat(path)
+        self.store.stamp(&self.conn, path) != stat(path)
     }
 
     /// Text-only files join the pending batch; media is embedded now. Errors and panics are per
     /// file; only `Unavailable` is returned.
     fn index(&mut self, path: &Path) -> Result<()> {
+        // The stamp of what is being read, to remember a failure by.
+        let mut read = None;
         let res = catching(|| {
             let Some(stamp) = stat(path) else {
                 return Ok(None);
             };
+            read = Some(stamp);
             let mut pieces = extract::pieces(path)?;
             let title = path.file_name().unwrap_or_default().to_string_lossy();
             if pieces.iter().all(|p| p.media.is_none()) {
@@ -329,6 +318,8 @@ impl Indexer<'_> {
                 })
                 .collect();
             let vecs = self.embedder.embed_parts(inputs)?;
+            // From here on a failure is the index's, not the file's.
+            read = None;
             let code = extract::in_code_index(path);
             self.store
                 .put(&mut self.conn, path, stamp, code, &pieces, &vecs)?;
@@ -342,7 +333,7 @@ impl Indexer<'_> {
                     self.flush()?;
                 }
             }
-            res => self.finish(path, res.map(drop))?,
+            res => self.finish(path, read, res.map(drop))?,
         }
         Ok(())
     }
@@ -362,25 +353,32 @@ impl Indexer<'_> {
         });
         for (doc, vecs) in docs.iter().zip(vecs) {
             let code = extract::in_code_index(&doc.path);
+            let read = vecs.is_err().then_some(doc.stamp);
             let res = vecs.and_then(|v| {
                 catching(|| {
                     self.store
                         .put(&mut self.conn, &doc.path, doc.stamp, code, &doc.pieces, &v)
                 })
             });
-            self.finish(&doc.path, res)?;
+            self.finish(&doc.path, read, res)?;
         }
         Ok(())
     }
 
     /// Counts the file as handled, unless the model was `Unavailable`: then it is neither
-    /// skipped nor done, and the error goes up.
-    fn finish(&mut self, path: &Path, res: Result<()>) -> Result<()> {
+    /// skipped nor done, and the error goes up. `read` is given when reading or embedding (not
+    /// storing) failed: if that was the file's own doing, it isn't tried again.
+    fn finish(&mut self, path: &Path, read: Option<Stamp>, res: Result<()>) -> Result<()> {
         if let Err(e) = res {
             if e.is::<Unavailable>() {
                 return Err(e);
             }
             eprintln!("where-gemma: skip {}: {e:#}", path.display());
+            if let Some(stamp) = read.filter(|_| extract::lasting(&e))
+                && let Err(e) = self.store.fail(&mut self.conn, path, stamp)
+            {
+                eprintln!("where-gemma: can't remember that: {e:#}");
+            }
         }
         self.ctl.step();
         Ok(())
@@ -515,6 +513,8 @@ pub fn start(store: Arc<Store>, embedder: Embedder, ctl: Arc<Control>) {
 mod tests {
     use super::*;
     use crate::config::power::{Limits, Power};
+    use crate::index::filter::Filter;
+    use crate::index::store::Scope;
     use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
 
@@ -643,7 +643,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wg-panic-{}", std::process::id()));
         let files = dir.join("files");
         std::fs::create_dir_all(&files).unwrap();
-        // `panics.txt` panics in extraction; `short.txt` gets a vector that panics in `put`.
+        // `panics.txt` panics in extraction, which is remembered; `short.txt` gets a vector that
+        // panics in `put`, which is the index failing and isn't.
         for name in ["a.txt", "panics.txt", "short.txt", "z.txt"] {
             std::fs::write(files.join(name), "some words").unwrap();
         }
@@ -666,8 +667,85 @@ mod tests {
         ix.reconcile(std::slice::from_ref(&files)).unwrap();
         let mut left: Vec<_> = store.known(&ix.conn).unwrap().into_keys().collect();
         left.sort();
-        assert_eq!(left, [files.join("a.txt"), files.join("z.txt")]);
+        let kept = ["a.txt", "panics.txt", "z.txt"].map(|n| files.join(n));
+        assert_eq!(left, kept);
         assert_eq!((ctl.status().done, ctl.status().total), (4, 4));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_file_is_not_retried_until_something_changes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("wg-remember-{}", std::process::id()));
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let blob = files.join("blob.txt");
+        std::fs::write(&blob, "\0binary").unwrap();
+        std::fs::write(files.join("a.txt"), "some words").unwrap();
+        // Can't be opened, which says nothing about what is in it.
+        let locked = files.join("locked.txt");
+        std::fs::write(&locked, "some words").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root (as in CI's container) opens it anyway: then there is no such file to try.
+        let again = usize::from(std::fs::File::open(&locked).is_err());
+        if again == 0 {
+            std::fs::remove_file(&locked).unwrap();
+        }
+        let embedder = Embedder::fake(|inputs| {
+            let mut vec = vec![0.; embed::DIMS];
+            vec[0] = 1.;
+            Ok(vec![vec; inputs.len()])
+        });
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let ctl = Control::default();
+        let mut ix = Indexer {
+            store: &store,
+            conn: store.conn().unwrap(),
+            embedder: &embedder,
+            ctl: &ctl,
+            pending: Vec::new(),
+        };
+        // How many files a walk tries.
+        let walk = |ix: &mut Indexer| {
+            ix.reconcile(std::slice::from_ref(&files)).unwrap();
+            ix.ctl.status().total
+        };
+        let found = |ix: &Indexer| {
+            let none = Filter::default();
+            let quick = store.quick(&ix.conn, "blob", Scope::Files, &none, 9);
+            let mut query = vec![0.; embed::DIMS];
+            query[0] = 1.;
+            let meant = store.search(&ix.conn, &query, "", Scope::Files, &none, None, 9);
+            let meant = meant.unwrap().into_iter().map(|h| h.path);
+            (quick.unwrap().names.len(), meant.collect::<Vec<_>>())
+        };
+
+        assert_eq!(walk(&mut ix), 2 + again);
+        assert_eq!(found(&ix), (1, vec![files.join("a.txt")]), "by name only");
+        assert_eq!(walk(&mut ix), again, "only the locked one is tried again");
+        // The file, the modality mask and the parsers.
+        for change in [
+            "",
+            "UPDATE files SET mods = 8",
+            "UPDATE files SET failed = 'old'",
+        ] {
+            match change {
+                "" => std::fs::write(&blob, "\0binary still").unwrap(),
+                sql => drop(
+                    ix.conn
+                        .execute(&format!("{sql} WHERE path LIKE '%blob.txt'"), []),
+                ),
+            }
+            assert_eq!(walk(&mut ix), 1 + again, "{change}");
+            assert_eq!(walk(&mut ix), again, "{change}");
+        }
+        // Readable now: indexed like any other, and no longer marked.
+        std::fs::write(&blob, "readable words at long last").unwrap();
+        assert_eq!(walk(&mut ix), 1 + again);
+        assert_eq!(found(&ix).1.len(), 1, "a near-copy folds into a.txt");
+        let marked = "SELECT COUNT(*) FROM files WHERE failed IS NOT NULL";
+        let marked: i64 = ix.conn.query_row(marked, [], |r| r.get(0)).unwrap();
+        assert_eq!(marked, 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
