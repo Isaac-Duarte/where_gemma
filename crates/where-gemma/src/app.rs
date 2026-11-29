@@ -3,7 +3,7 @@
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 
@@ -12,6 +12,7 @@ use crate::config::{self, data_dir, schedule};
 use crate::index::control::Control;
 use crate::index::embed::{self, Embedder};
 use crate::index::extract;
+use crate::index::filter::{self, Filter};
 use crate::index::store::{Hit, Quick, Scope, Store};
 
 const RESULTS: usize = 40;
@@ -164,24 +165,42 @@ impl Core {
 
     /// Name and keyword matches, without the model.
     pub fn quick(&self, query: &str) -> Result<Quick> {
-        let (scope, q) = parse_query(query);
+        let (scope, filter, q) = parse_query(query);
+        let conn = self.store.conn()?;
+        if q.is_empty() && !filter.is_empty() {
+            return Ok(Quick {
+                names: Vec::new(),
+                words: self.store.filtered(&conn, scope, &filter, results(scope))?,
+            });
+        }
         let q: String = q.chars().take(2000).collect();
-        self.store
-            .quick(&self.store.conn()?, &q, scope, results(scope))
+        self.store.quick(&conn, &q, scope, &filter, results(scope))
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<Hit>> {
-        let (scope, q) = parse_query(query);
+        let (scope, filter, q) = parse_query(query);
         if q.is_empty() {
-            return Ok(Vec::new());
+            if filter.is_empty() {
+                return Ok(Vec::new());
+            }
+            return self
+                .store
+                .filtered(&self.store.conn()?, scope, &filter, results(scope));
         }
         let q: String = q.chars().take(2000).collect();
         let v = self
             .embedder
             .embed(vec![embed::query_prompt(&q, scope == Scope::Code)])?
             .remove(0);
-        self.store
-            .search(&self.store.conn()?, &v, &q, scope, None, results(scope))
+        self.store.search(
+            &self.store.conn()?,
+            &v,
+            &q,
+            scope,
+            &filter,
+            None,
+            results(scope),
+        )
     }
 
     /// Search by example: the file's first piece, embedded as a document.
@@ -209,8 +228,36 @@ impl Core {
             true => Scope::Code,
             false => Scope::Files,
         };
-        self.store
-            .search(&self.store.conn()?, &v, "", scope, Some(path), RESULTS)
+        self.store.search(
+            &self.store.conn()?,
+            &v,
+            "",
+            scope,
+            &Filter::default(),
+            Some(path),
+            RESULTS,
+        )
+    }
+
+    /// Search by example from raw clipboard image bytes.
+    pub fn search_like_image(&self, bytes: &[u8], scope: Scope) -> Result<Vec<Hit>> {
+        anyhow::ensure!(
+            embed::supports(embed::Modality::Image),
+            "image search needs an mmproj file beside the model"
+        );
+        let v = self
+            .embedder
+            .embed_parts(vec![vec![embed::Part::ImageBytes(bytes.to_vec())]])?
+            .remove(0);
+        self.store.search(
+            &self.store.conn()?,
+            &v,
+            "",
+            scope,
+            &Filter::default(),
+            None,
+            results(scope),
+        )
     }
 }
 
@@ -237,10 +284,14 @@ pub fn time_left(left: Duration) -> String {
     }
 }
 
-/// The scope a query's prefix asks for, and its words.
-fn parse_query(query: &str) -> (Scope, &str) {
-    let (scope, words) = Scope::split(query).unwrap_or((Scope::Files, query));
-    (scope, words.trim())
+/// The scope and inline filters a query names, and its remaining search words.
+pub(crate) fn parse_query(query: &str) -> (Scope, Filter, String) {
+    let (scope, rest) = Scope::split(query).unwrap_or((Scope::Files, query));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let (filter, words) = filter::parse(rest, now);
+    (scope, filter, words)
 }
 
 fn results(scope: Scope) -> usize {

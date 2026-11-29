@@ -1,11 +1,12 @@
 //! Asking for results as the query changes: names first, then the model's, one search at a time.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::*;
 
-use super::{Chip, Launcher, Step};
+use super::{Chip, Launcher, Step, commands};
 use crate::app::Core;
 use crate::index::embed::{self, Unavailable};
 use crate::index::store::{Hit, Quick, Scope};
@@ -111,6 +112,13 @@ impl Launcher {
         self.open_error = None;
         self.stepped = false;
         let value = self.value(cx);
+        self.palette =
+            commands::match_palette(&value, self.scope.as_ref(), &self.core.plugins.list());
+        if self.palette.is_some() {
+            self.clear(cx);
+            self.selected = 0;
+            return;
+        }
         if let Some((only, rest)) = Scope::split(&value) {
             // What another scope found must not show as this one's.
             if self.scope != Some(Chip::Only(only)) {
@@ -131,7 +139,10 @@ impl Launcher {
             self.set_query(rest.to_string(), window, cx);
         }
         // Typing replaces a search by example with a search by words.
-        if matches!(self.scope, Some(Chip::Similar(_))) {
+        if matches!(
+            self.scope,
+            Some(Chip::Similar(_) | Chip::SimilarImage { .. })
+        ) {
             if self.value(cx).trim().is_empty() {
                 return;
             }
@@ -144,7 +155,7 @@ impl Launcher {
     fn list_plugins_sync(&mut self, query: &str) {
         let hits = match &self.scope {
             Some(Chip::Plugin { id, .. }) => self.core.plugins.query_builtins(Some(id), query),
-            Some(Chip::Only(_) | Chip::Similar(_)) => Vec::new(),
+            Some(Chip::Only(_) | Chip::Similar(_) | Chip::SimilarImage { .. }) => Vec::new(),
             None => self.core.plugins.query_builtins(None, query),
         };
         if hits != self.builtin_hits {
@@ -157,6 +168,9 @@ impl Launcher {
     pub(super) fn search(&mut self, cx: &mut Context<Self>) {
         if let Some(Chip::Similar(path)) = self.scope.clone() {
             return self.search_like(path, cx);
+        }
+        if let Some(Chip::SimilarImage { bytes, scope, .. }) = self.scope.clone() {
+            return self.search_like_image(bytes, scope, cx);
         }
         let query = self.value(cx).trim().to_string();
         let plugin_scope = match &self.scope {
@@ -222,6 +236,10 @@ impl Launcher {
             Some(Chip::Only(only)) => format!("{}{query}", only.prefix()),
             _ => query.clone(),
         };
+        let (_, filter, stripped) = crate::app::parse_query(&full);
+        if stripped.is_empty() && filter.is_empty() {
+            return self.clear(cx);
+        }
         let q = full.clone();
         let search = Box::new(move |core: &Core| {
             if core.model_missing {
@@ -241,7 +259,7 @@ impl Launcher {
                 Err(e) => Err((Trouble::search(&e), Some(without_model(quick)))),
             }
         });
-        self.run(cx, query, Some(full), search);
+        self.run(cx, stripped, Some(full), search);
     }
 
     /// Shows files like `path`, as a step that Backspace undoes if there was something to
@@ -255,11 +273,46 @@ impl Launcher {
                 selected: self.path_at(self.selected).map(Path::to_path_buf),
             });
         }
+        self.palette = None;
         self.set_query(String::new(), window, cx);
         self.open_error = None;
         self.scope = Some(Chip::Similar(path.clone()));
         self.clear(cx);
         self.search_like(path, cx);
+    }
+
+    /// Shows files visually similar to raw clipboard image bytes.
+    pub(super) fn example_image(
+        &mut self,
+        id: u64,
+        bytes: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_scope = match &self.scope {
+            Some(Chip::Only(s)) if *s != Scope::Programs => *s,
+            Some(Chip::SimilarImage { scope, .. }) => *scope,
+            _ => Scope::Files,
+        };
+        let query = self.value(cx);
+        if self.scope.is_some() || !query.trim().is_empty() {
+            self.back.push(Step {
+                scope: self.scope.take(),
+                query,
+                selected: self.path_at(self.selected).map(Path::to_path_buf),
+            });
+        }
+        self.palette = None;
+        self.set_query(String::new(), window, cx);
+        self.open_error = None;
+        let bytes = Arc::new(bytes);
+        self.scope = Some(Chip::SimilarImage {
+            id,
+            bytes: bytes.clone(),
+            scope: target_scope,
+        });
+        self.clear(cx);
+        self.search_like_image(bytes, target_scope, cx);
     }
 
     fn search_like(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -288,7 +341,33 @@ impl Launcher {
         self.run(cx, String::new(), None, search);
     }
 
+    fn search_like_image(&mut self, bytes: Arc<Vec<u8>>, scope: Scope, cx: &mut Context<Self>) {
+        self.picked = false;
+        let search = Box::new(move |core: &Core| {
+            let found = match core.model_missing {
+                true => Err(anyhow::anyhow!(
+                    "Finding similar files needs the model file."
+                )),
+                false => core.search_like_image(&bytes, scope),
+            };
+            match found {
+                Ok(rest) => Ok(Found {
+                    names: Vec::new(),
+                    rest,
+                }),
+                Err(e) => {
+                    let mut trouble = Trouble::search(&e);
+                    trouble.headline = format!("{e:#}");
+                    trouble.detail.clear();
+                    Err((trouble, Some(Found::default())))
+                }
+            }
+        });
+        self.run(cx, String::new(), None, search);
+    }
+
     pub(super) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
         match self.back.pop() {
             Some(step) => {
                 self.scope = step.scope;
@@ -298,7 +377,10 @@ impl Launcher {
             }
             // Nothing to return to: the chip goes, the words stay.
             None => {
-                if matches!(self.scope.take(), Some(Chip::Similar(_))) {
+                if matches!(
+                    self.scope.take(),
+                    Some(Chip::Similar(_) | Chip::SimilarImage { .. })
+                ) {
                     self.clear(cx);
                 }
             }

@@ -226,10 +226,14 @@ nothing wrong the bar is just the field; while indexing, paused or waiting it sa
 | Click | Open; in the grid, select (double-click opens) |
 | `Enter` | Open, at the match when the app can; on an app, launch it |
 | `Ctrl+Enter` | Show the file in Dolphin |
-| `Tab` | Files similar to the selected one |
+| `Ctrl+C` / `Ctrl+Shift+C` | Copy image (for image files) or file path (`Ctrl+Shift+C` always copies the path) |
+| `Ctrl+V` | Paste a clipboard image (or file) to search for visually similar files |
+| `Tab` | Files similar to the selected one (or autofill in the `:` palette) |
+| `:` (or click `:`) | Command & prefix palette with clickable examples; `:` mid-query autofills filters |
+| `ext:`/`type:`, `in:`, `last:`, `after:`, `before:` | Inline filters (e.g. `ext:pdf,md in:"My Notes" last:7d after:2025-01-01`); filter-only queries list newest first without the GPU |
 | `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:` | At the start: search only that (becomes a chip) |
 | `Backspace` on an empty field | Remove the chip, back to the search before |
-| `Esc` | Remove the chip, else close |
+| `Esc` | Dismiss palette, remove the chip, else close |
 
 To search by example from outside, right-click a file in Dolphin → **Find similar files**, or drop
 a file on the launcher. Every command but `daemon` talks to the running instance over
@@ -269,7 +273,7 @@ toolbox run -c gpui-kit-build bash -lc 'GLSLC=/run/host/usr/bin/glslc cargo buil
 ```
 
 Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `unzip`,
-`xdg-open`, `xdg-mime`, `gio`, `busctl`, `dbus-send`, `konsole` (terminal apps).
+`xdg-open`, `xdg-mime`, `gio`, `busctl`, `dbus-send`, `wl-copy` (wl-clipboard), `konsole` (terminal apps).
 
 ## Not yet
 

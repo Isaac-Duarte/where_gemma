@@ -206,7 +206,7 @@ fn style(t: &mut Theme, p: Palette) {
 }
 
 /// A key the footer names.
-pub fn keycap(key: &'static str, p: Palette) -> Div {
+pub fn keycap(key: impl Into<SharedString>, p: Palette) -> Div {
     div()
         .px_1p5()
         .rounded(px(4.))
@@ -216,7 +216,7 @@ pub fn keycap(key: &'static str, p: Palette) -> Div {
         .font_family(MONO)
         .font_weight(FontWeight::MEDIUM)
         .text_size(px(11.))
-        .child(key)
+        .child(key.into())
 }
 
 /// The filled track of a segmented control; its children are `segment`s.
@@ -275,14 +275,17 @@ icon_assets!(
         AppWindow,
         AudioLines,
         Calculator,
+        Calendar,
         CircleMinus,
         Clock,
         Command,
         FileCode,
         FileImage,
         Film,
+        Folder,
         Plug,
         Puzzle,
+        Tag,
         Terminal
     ]
 );

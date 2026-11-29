@@ -11,6 +11,7 @@ use rusqlite::{Connection, Statement, params};
 
 use crate::index::embed::{DIMS, Modality};
 use crate::index::extract::{self, Piece};
+use crate::index::filter::Filter;
 
 /// Matryoshka prefix kept in RAM for the shortlist.
 const SHORT: usize = 256;
@@ -314,14 +315,24 @@ impl Store {
 
     /// Matches that need no model, for while the user types: files by name, and files by the
     /// words in their text.
-    pub fn quick(&self, conn: &Connection, query: &str, scope: Scope, k: usize) -> Result<Quick> {
+    pub fn quick(
+        &self,
+        conn: &Connection,
+        query: &str,
+        scope: Scope,
+        filter: &Filter,
+        k: usize,
+    ) -> Result<Quick> {
         let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
         let mut seen = HashSet::new();
-        let within = self.ids_in(scope);
+        let within = self.allowed_ids(conn, scope, filter)?;
         let mut words: Vec<Hit> = fts(conn, query, true, within.as_ref())?
             .into_iter()
             .filter_map(|id| chunk(&mut stmt, id))
-            .filter(|c| scope.holds(Scope::of(&c.hit.path, c.code)))
+            .filter(|c| {
+                scope.holds(Scope::of(&c.hit.path, c.code))
+                    && filter.matches(&c.hit.path, c.hit.mtime)
+            })
             .map(|c| c.hit)
             // A picture's or recording's text is only its name, which `named` matches itself.
             .filter(|h| h.path.file_name() != Some(h.text.as_ref()))
@@ -329,7 +340,7 @@ impl Store {
             .collect();
         let mut first =
             conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
-        let names = named(conn, query, scope)?
+        let names = named(conn, query, scope, filter)?
             .into_iter()
             .take(k)
             .filter_map(|(file, path)| {
@@ -346,6 +357,69 @@ impl Store {
         Ok(Quick { names, words })
     }
 
+    /// Files matching `scope` and `filter`, newest first, without invoking the model.
+    pub fn filtered(
+        &self,
+        conn: &Connection,
+        scope: Scope,
+        filter: &Filter,
+        k: usize,
+    ) -> Result<Vec<Hit>> {
+        let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
+        let mut first =
+            conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
+        let mut files =
+            conn.prepare_cached("SELECT id, path, mtime, code FROM files ORDER BY mtime DESC")?;
+        let mut rows = files.query([])?;
+        let mut hits = Vec::new();
+        while let Some(r) = rows.next()? {
+            let file_id: i64 = r.get(0)?;
+            let path = PathBuf::from(r.get::<_, String>(1)?);
+            let mtime: i64 = r.get(2)?;
+            let code: bool = r.get(3)?;
+            if !scope.holds(Scope::of(&path, code)) || !filter.matches(&path, mtime) {
+                continue;
+            }
+            if let Ok(chunk_id) = first.query_row([file_id], |r| r.get::<_, i64>(0))
+                && let Some(mut hit) = chunk(&mut stmt, chunk_id).map(|c| c.hit)
+            {
+                hit.loc.clear();
+                hits.push(hit);
+                if hits.len() >= k {
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Chunk ids eligible under `scope` and `filter`. `None` means only `scope.holds` applies.
+    fn allowed_ids(
+        &self,
+        conn: &Connection,
+        scope: Scope,
+        filter: &Filter,
+    ) -> Result<Option<HashSet<i64>>> {
+        if filter.is_empty() {
+            return Ok(self.ids_in(scope));
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.id, f.path, f.mtime, f.code FROM chunks c JOIN files f ON f.id = c.file_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut ids = HashSet::new();
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let path = PathBuf::from(r.get::<_, String>(1)?);
+            let mtime: i64 = r.get(2)?;
+            let code: bool = r.get(3)?;
+            if scope.holds(Scope::of(&path, code)) && filter.matches(&path, mtime) {
+                ids.insert(id);
+            }
+        }
+        Ok(Some(ids))
+    }
+
     /// The chunks of a media scope, for cuts that must be made among them: they are too few
     /// to survive a cut across the whole index. The other scopes are filtered after it.
     fn ids_in(&self, scope: Scope) -> Option<HashSet<i64>> {
@@ -360,16 +434,22 @@ impl Store {
 
     /// Best chunk per file, best files first. `query_vec` is a full `DIMS` vector;
     /// `words` feed the keyword and name boosts; `exclude` drops one file (search by example).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal retrieval entry taking connection, vector, query, scope, filter, exclude, and limit"
+    )]
     pub fn search(
         &self,
         conn: &Connection,
         query_vec: &[f32],
         words: &str,
         scope: Scope,
+        filter: &Filter,
         exclude: Option<&Path>,
         k: usize,
     ) -> Result<Vec<Hit>> {
         let q = short(query_vec);
+        let within = self.allowed_ids(conn, scope, filter)?;
         // A long video is many chunks, so a long list needs a longer shortlist.
         let shortlist = SHORTLIST.max(4 * k);
         let mut ids: Vec<i64> = {
@@ -380,7 +460,12 @@ impl Store {
                 .0
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| scope.holds(mem.scopes[*i]))
+                .filter(|(i, _)| {
+                    scope.holds(mem.scopes[*i])
+                        && within
+                            .as_ref()
+                            .is_none_or(|allowed| allowed.contains(&mem.ids[*i]))
+                })
                 .map(|(i, v)| (dot(&q, v), mem.ids[i]))
                 .collect();
             let n = scored.len().min(shortlist);
@@ -389,7 +474,6 @@ impl Store {
             }
             scored[..n].iter().map(|s| s.1).collect()
         };
-        let within = self.ids_in(scope);
         let keyword_hits: HashSet<i64> = fts(conn, words, false, within.as_ref())?
             .into_iter()
             .collect();
@@ -397,7 +481,7 @@ impl Store {
         let mut name_hits = HashSet::new();
         let mut of_file =
             conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 LIMIT ?2")?;
-        for (file, path) in named(conn, words, scope)?.into_iter().take(NAMED) {
+        for (file, path) in named(conn, words, scope, filter)?.into_iter().take(NAMED) {
             for id in of_file.query_map(params![file, NAMED_CHUNKS], |r| r.get(0))? {
                 ids.push(id?);
             }
@@ -415,7 +499,9 @@ impl Store {
             else {
                 continue; // removed since the shortlist was taken
             };
-            if !scope.holds(Scope::of(&hit.path, is_code)) || exclude.is_some_and(|e| hit.path == e)
+            if !scope.holds(Scope::of(&hit.path, is_code))
+                || !filter.matches(&hit.path, hit.mtime)
+                || exclude.is_some_and(|e| hit.path == e)
             {
                 continue;
             }
@@ -559,7 +645,12 @@ fn fts(
 /// (id, path) of the files whose name has, for every query word, a word starting with it.
 /// Shortest name (the closest match) first, then newest.
 // shortcut: reads every file row on each keystroke; index the names (FTS5) if a big library lags.
-fn named(conn: &Connection, query: &str, scope: Scope) -> Result<Vec<(i64, PathBuf)>> {
+fn named(
+    conn: &Connection,
+    query: &str,
+    scope: Scope,
+    filter: &Filter,
+) -> Result<Vec<(i64, PathBuf)>> {
     let terms: Vec<String> = query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -573,6 +664,7 @@ fn named(conn: &Connection, query: &str, scope: Scope) -> Result<Vec<(i64, PathB
     let mut found = Vec::new();
     while let Some(r) = rows.next()? {
         let path = PathBuf::from(r.get::<_, String>(1)?);
+        let mtime: i64 = r.get(2)?;
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -582,8 +674,11 @@ fn named(conn: &Connection, query: &str, scope: Scope) -> Result<Vec<(i64, PathB
             name.split(|c: char| !c.is_alphanumeric())
                 .any(|w| w.starts_with(t.as_str()))
         };
-        if terms.iter().all(has) && scope.holds(Scope::of(&path, scope == Scope::Code)) {
-            let rank = (name.len(), -r.get::<_, i64>(2)?);
+        if terms.iter().all(has)
+            && scope.holds(Scope::of(&path, scope == Scope::Code))
+            && filter.matches(&path, mtime)
+        {
+            let rank = (name.len(), -mtime);
             found.push((rank, r.get::<_, i64>(0)?, path));
         }
     }
@@ -691,8 +786,9 @@ mod tests {
             (4, 3, 3)
         );
 
+        let none = Filter::default();
         let hits = store
-            .search(&conn, &unit(1), "", Scope::Files, None, 10)
+            .search(&conn, &unit(1), "", Scope::Files, &none, None, 10)
             .unwrap();
         assert_eq!(hits[0].path, Path::new("/d/b.md"));
         assert_eq!(hits.len(), 3, "code stays out of the document index");
@@ -709,7 +805,7 @@ mod tests {
             )
             .unwrap();
         let hits = store
-            .search(&conn, &unit(1), "", Scope::Files, None, 10)
+            .search(&conn, &unit(1), "", Scope::Files, &none, None, 10)
             .unwrap();
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].similar.len(), 1);
@@ -720,7 +816,7 @@ mod tests {
         mid[0] = 0.5f32.sqrt();
         mid[1] = 0.5f32.sqrt();
         let hits = store
-            .search(&conn, &mid, "apples", Scope::Files, None, 10)
+            .search(&conn, &mid, "apples", Scope::Files, &none, None, 10)
             .unwrap();
         assert_eq!(hits[0].path, Path::new("/d/a.md"));
 
@@ -782,9 +878,10 @@ mod tests {
                 .map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned())
                 .collect()
         };
+        let none = Filter::default();
         let quick = |q: &str, code| {
             let scope = if code { Scope::Code } else { Scope::Files };
-            let found = store.quick(&conn, q, scope, 10).unwrap();
+            let found = store.quick(&conn, q, scope, &none, 10).unwrap();
             (names(&found.names), names(&found.words))
         };
         let only = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -807,7 +904,10 @@ mod tests {
         assert_eq!(quick("  ", false), (only(&[]), only(&[])));
         // A name hit points at a passage only if one has the words.
         let loc = |q: &str| {
-            store.quick(&conn, q, Scope::Files, 10).unwrap().names[0]
+            store
+                .quick(&conn, q, Scope::Files, &none, 10)
+                .unwrap()
+                .names[0]
                 .loc
                 .clone()
         };
@@ -831,7 +931,7 @@ mod tests {
         // In the semantic search the name boost beats a weak vector match, not a strong one.
         let top = |vec: &[f32]| {
             let hits = store
-                .search(&conn, vec, "checklist", Scope::Files, None, 10)
+                .search(&conn, vec, "checklist", Scope::Files, &none, None, 10)
                 .unwrap();
             hits[0].path.clone()
         };
@@ -925,6 +1025,7 @@ mod tests {
         put(in_repo, true, "beach", weak.clone());
         drop(put);
         // Reopened, so the scopes are read back as well as added.
+        let none = Filter::default();
         for store in [&Store::open(&db).unwrap(), &store] {
             for (scope, file) in [
                 (Scope::Images, "/d/beach.jpg"),
@@ -933,9 +1034,9 @@ mod tests {
             ] {
                 let only = vec![PathBuf::from(file)];
                 let paths = |hits: Vec<Hit>| hits.into_iter().map(|h| h.path).collect::<Vec<_>>();
-                let found = store.search(&conn, &unit(0), "beach", scope, None, 40);
+                let found = store.search(&conn, &unit(0), "beach", scope, &none, None, 40);
                 assert_eq!(paths(found.unwrap()), only, "{scope:?} by meaning");
-                let quick = store.quick(&conn, "beach", scope, 40).unwrap();
+                let quick = store.quick(&conn, "beach", scope, &none, 40).unwrap();
                 assert_eq!(paths(quick.names), only, "{scope:?} by name");
                 // By words in its text alone.
                 let word = if scope == Scope::Images {
@@ -943,12 +1044,94 @@ mod tests {
                 } else {
                     "title"
                 };
-                let quick = store.quick(&conn, word, scope, 40).unwrap();
+                let quick = store.quick(&conn, word, scope, &none, 40).unwrap();
                 assert_eq!(paths(quick.words), only, "{scope:?} by words");
             }
-            let all = store.search(&conn, &weak, "", Scope::Files, None, 1000);
+            let all = store.search(&conn, &weak, "", Scope::Files, &none, None, 1000);
             assert!(all.unwrap().iter().all(|h| !h.path.starts_with(&dir)));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn filters_narrow_search_quick_and_filtered() {
+        let dir = std::env::temp_dir().join(format!("wg-filter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let _ = std::fs::remove_file(&db);
+        let store = Store::open(&db).unwrap();
+        let mut conn = store.conn().unwrap();
+        let mut put = |path: &str, mtime: i64, text: &str, vec: Vec<f32>| {
+            let piece = Piece {
+                loc: "p1".into(),
+                text: text.into(),
+                media: None,
+            };
+            let stamp = Stamp {
+                mtime,
+                size: 1,
+                mods: 0,
+            };
+            store
+                .put(&mut conn, Path::new(path), stamp, false, &[piece], &[vec])
+                .unwrap();
+        };
+        // Flood the 256-d shortlist with non-matching .md files to verify pre-filtering.
+        for i in 0..SHORTLIST + 30 {
+            let mut vec = unit(0);
+            vec[1 + i % 200] = 0.4;
+            put(&format!("/docs/note-{i}.md"), 100, "invoice summary", vec);
+        }
+        let weak: Vec<f32> = (0..DIMS).map(|i| f32::from(i == 700)).collect();
+        put("/downloads/dentist_old.pdf", 500, "invoice", weak.clone());
+        put("/downloads/dentist_new.pdf", 900, "invoice", weak.clone());
+        put("/docs/dentist_doc.pdf", 950, "invoice", weak.clone());
+        drop(put);
+
+        let (f, _) = crate::index::filter::parse("ext:pdf in:downloads after:1970", 1_000);
+        let mut f_recent = f.clone();
+        f_recent.after = Some(600);
+        f_recent.before = Some(950);
+
+        let hits = store
+            .search(
+                &conn,
+                &unit(0),
+                "invoice",
+                Scope::Files,
+                &f_recent,
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.path.as_path()).collect::<Vec<_>>(),
+            [Path::new("/downloads/dentist_new.pdf")]
+        );
+
+        let quick = store
+            .quick(&conn, "dentist", Scope::Files, &f_recent, 10)
+            .unwrap();
+        assert_eq!(
+            quick
+                .names
+                .iter()
+                .map(|h| h.path.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("/downloads/dentist_new.pdf")]
+        );
+
+        // Filter-only (no query words) returns matches newest first with loc cleared.
+        let ordered = store.filtered(&conn, Scope::Files, &f, 10).unwrap();
+        assert_eq!(
+            ordered.iter().map(|h| h.path.as_path()).collect::<Vec<_>>(),
+            [
+                Path::new("/downloads/dentist_new.pdf"),
+                Path::new("/downloads/dentist_old.pdf")
+            ]
+        );
+        assert!(ordered.iter().all(|h| h.loc.is_empty()));
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

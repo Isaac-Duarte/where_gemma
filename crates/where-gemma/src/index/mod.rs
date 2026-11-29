@@ -4,5 +4,6 @@ pub mod control;
 pub mod embed;
 pub mod eval;
 pub mod extract;
+pub mod filter;
 pub mod indexer;
 pub mod store;

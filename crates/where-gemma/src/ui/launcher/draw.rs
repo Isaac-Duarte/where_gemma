@@ -10,10 +10,12 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::commands::CommandAction;
 use super::search::Trouble;
 use super::{
-    BAR_H, Body, CONTEXT, Chip, Close, FIRST_RUN_FOLDERS, FOOT_H, FindSimilar, LIST_W, Launcher,
-    ROW_H, SelectNext, SelectPrev, StepBack, TileLeft, TileRight, close,
+    BAR_H, Body, CONTEXT, Chip, Close, CopyPath, CopySelected, FIRST_RUN_FOLDERS, FOOT_H,
+    FindSimilar, LIST_W, Launcher, ROW_H, SelectNext, SelectPrev, StepBack, TileLeft, TileRight,
+    close,
 };
 use crate::config;
 use crate::config::power::Mode;
@@ -37,6 +39,7 @@ impl Launcher {
                 Chip::Only(Scope::Files) => "Files".to_string(),
                 Chip::Plugin { name, .. } => name.clone(),
                 Chip::Similar(path) => format!("Similar to {}", file_name(path)),
+                Chip::SimilarImage { .. } => "Similar to clipboard image".to_string(),
             };
             h_flex()
                 .id("scope")
@@ -69,7 +72,8 @@ impl Launcher {
                 .on_click(cx.listener(|this, _, window, cx| this.step_back(window, cx)))
         });
         let notice = (body == Body::None).then(|| self.notice()).flatten();
-        let chip_shown = notice.is_some();
+        let chip_shown = notice.is_some() || body == Body::None;
+        let launcher = cx.entity().downgrade();
         h_flex()
             .h(px(BAR_H - 2.))
             .flex_none()
@@ -94,6 +98,11 @@ impl Launcher {
                         Input::new(&self.input)
                             .appearance(false)
                             .aria_label("Search your apps and files")
+                            .on_paste(move |item, window, cx| {
+                                launcher
+                                    .update(cx, |this, cx| this.handle_paste(item, window, cx))
+                                    .unwrap_or(false)
+                            })
                             .py_1()
                             .text_size(px(20.))
                             .line_height(px(28.)),
@@ -102,6 +111,23 @@ impl Launcher {
                 ),
             )
             .children(notice.map(|n| self.status_chip(n, cx)))
+            .when(body == Body::None, |bar| {
+                bar.child(
+                    div()
+                        .id("commands-hint")
+                        .role(Role::Button)
+                        .aria_label("Show commands and prefixes")
+                        .flex_none()
+                        .rounded(px(4.))
+                        .hover(|el| el.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_query(":".into(), window, cx);
+                            this.input.update(cx, |input, cx| input.focus(window, cx));
+                            this.typed(window, cx);
+                        }))
+                        .child(theme::keycap(":", p)),
+                )
+            })
             .when(body == Body::Results, |bar| {
                 bar.child(
                     div()
@@ -241,7 +267,8 @@ impl Launcher {
     /// What the band under the name matches is headed.
     pub(super) fn rest_title(&self) -> &'static str {
         match self.scope {
-            Some(Chip::Similar(_)) => "Similar files",
+            Some(Chip::Similar(_) | Chip::SimilarImage { .. }) => "Similar files",
+            _ if self.query.is_empty() && !self.by_words => "Filtered",
             _ if self.by_words => "Words",
             Some(Chip::Only(Scope::Code)) => "Meaning · code",
             Some(Chip::Only(Scope::Images)) => "Meaning · images",
@@ -525,6 +552,23 @@ impl Launcher {
                     el.child(div().min_w_0().truncate().child(foot))
                 })
         });
+        if let Some(pal) = &self.palette {
+            let enter_verb = pal.commands.get(self.selected).map(|cmd| match cmd.action {
+                CommandAction::Filter(_) => "Prefill",
+                _ => "Use",
+            });
+            return bar
+                .child(div().flex_1().min_w_0().children(status))
+                .children(enter_verb.map(|verb| {
+                    key("↵", verb.into())
+                        .text_color(p.ink)
+                        .font_weight(FontWeight::MEDIUM)
+                }))
+                .when(!pal.commands.is_empty(), |bar| {
+                    bar.child(key("Tab", "Autofill".into()))
+                })
+                .child(key("Esc", "Dismiss".into()));
+        }
         let plugin = self.plugin_hit(self.selected);
         let app = self.app(self.selected);
         let selected = self.hit(self.selected);
@@ -572,6 +616,10 @@ impl Launcher {
         });
         let plugin_secondary =
             plugin.and_then(|ph| ph.item.secondary.as_ref().map(|s| s.verb.clone()));
+        let copy_verb = selected.map(|hit| match preview::kind(&hit.path) {
+            preview::Kind::Image => "Copy image",
+            _ => "Copy path",
+        });
         bar.child(left)
             .children(verb.map(|verb| {
                 key("↵", verb)
@@ -579,6 +627,7 @@ impl Launcher {
                     .font_weight(FontWeight::MEDIUM)
             }))
             .children(plugin_secondary.map(|verb| key("Ctrl ↵", verb)))
+            .children(copy_verb.map(|verb| key("Ctrl C", verb.into())))
             .when(selected.is_some(), |bar| {
                 bar.child(key("Ctrl ↵", "Show in folder".into()))
                     .when(!self.core.model_missing, |bar| {
@@ -590,41 +639,50 @@ impl Launcher {
     fn results(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let nothing = self.rows() == 0 && !self.searching() && self.trouble.is_none();
-        let panes = match &self.shown {
-            _ if nothing => self.nothing(cx),
-            _ if self.grid_shown() => self.tiles(cx),
-            shown => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64);
-                let file = shown.as_ref().map(|(hit, source, image)| {
-                    let key = (hit.path.clone(), hit.loc.clone());
-                    preview::pane(
-                        preview::Shown {
-                            hit,
-                            image: image.clone(),
-                            details: self.details.get(&key).and_then(Option::as_ref),
-                            source: source.clone(),
-                            query: &self.query,
-                            now,
-                        },
-                        p,
-                    )
-                });
-                let pane = match (self.plugin_hit(self.selected), self.app(self.selected)) {
-                    (Some(ph), _) => Some(self.plugin_pane(ph, p, cx)),
-                    (None, Some(app)) => Some(self.app_pane(app, p, cx)),
-                    (None, None) => file,
-                };
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(self.list(cx))
-                    .child(match pane {
-                        Some(pane) => pane,
-                        None => div().flex_1().h_full().bg(p.well),
-                    })
+        let panes = if let Some(pal) = &self.palette {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_start()
+                .child(self.palette_list(pal, cx))
+                .child(self.palette_pane(pal, p, cx))
+        } else {
+            match &self.shown {
+                _ if nothing => self.nothing(cx),
+                _ if self.grid_shown() => self.tiles(cx),
+                shown => {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let file = shown.as_ref().map(|(hit, source, image)| {
+                        let key = (hit.path.clone(), hit.loc.clone());
+                        preview::pane(
+                            preview::Shown {
+                                hit,
+                                image: image.clone(),
+                                details: self.details.get(&key).and_then(Option::as_ref),
+                                source: source.clone(),
+                                query: &self.query,
+                                now,
+                            },
+                            p,
+                        )
+                    });
+                    let pane = match (self.plugin_hit(self.selected), self.app(self.selected)) {
+                        (Some(ph), _) => Some(self.plugin_pane(ph, p, cx)),
+                        (None, Some(app)) => Some(self.app_pane(app, p, cx)),
+                        (None, None) => file,
+                    };
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_start()
+                        .child(self.list(cx))
+                        .child(match pane {
+                            Some(pane) => pane,
+                            None => div().flex_1().h_full().bg(p.well),
+                        })
+                }
             }
         };
         v_flex()
@@ -634,7 +692,9 @@ impl Launcher {
             .child(panes)
             // With nothing found and nothing to report, there is no footer to fill.
             .when(
-                !nothing || self.notice().is_some_and(|n| !n.chip.is_empty()),
+                self.palette.is_some()
+                    || !nothing
+                    || self.notice().is_some_and(|n| !n.chip.is_empty()),
                 |results| results.child(self.footer(cx)),
             )
     }
@@ -833,11 +893,20 @@ impl Render for Launcher {
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.vertical(false, cx)))
             .on_action(cx.listener(|this, _: &TileLeft, _, cx| this.sideways(false, cx)))
             .on_action(cx.listener(|this, _: &TileRight, _, cx| this.sideways(true, cx)))
-            .on_action(cx.listener(|this, _: &Close, window, cx| match this.scope {
-                Some(_) => this.step_back(window, cx),
-                None => close(window, cx),
+            .on_action(cx.listener(|this, _: &Close, window, cx| {
+                if this.palette.is_some() {
+                    this.dismiss_palette(window, cx);
+                } else if this.scope.is_some() {
+                    this.step_back(window, cx);
+                } else {
+                    close(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FindSimilar, window, cx| {
+                if this.palette.is_some() {
+                    this.apply_command(this.selected, window, cx);
+                    return;
+                }
                 match this.hit(this.selected) {
                     Some(hit) if !this.core.model_missing => {
                         this.example(hit.path.clone(), window, cx)
@@ -848,6 +917,16 @@ impl Render for Launcher {
                     // Nothing to be similar to: Tab moves on to a panel's buttons.
                     _ => cx.propagate(),
                 }
+            }))
+            .on_action(cx.listener(|this, _: &CopySelected, window, cx| {
+                if !this.input.read(cx).selected_range().is_empty() {
+                    cx.propagate();
+                } else {
+                    this.copy_selected(false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyPath, window, cx| {
+                this.copy_selected(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &StepBack, window, cx| {
                 if this.scope.is_some() && this.value(cx).is_empty() {

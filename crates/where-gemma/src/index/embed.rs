@@ -57,6 +57,7 @@ pub fn supported_mask(ms: &[Modality]) -> i64 {
 pub enum Part {
     Text(String),
     Image(PathBuf),
+    ImageBytes(Vec<u8>),
     /// 16 kHz mono.
     Audio(Vec<f32>),
 }
@@ -373,6 +374,14 @@ fn lily_part(part: Part) -> Result<MultimodalPart> {
             let v = preprocess_image_rgb(&rgb, cfg, DEFAULT_IMAGE_MAX_SOFT_TOKENS, None)?;
             MultimodalPart::Image(v)
         }
+        Part::ImageBytes(bytes) => {
+            let cfg = mm
+                .and_then(|c| c.vision.as_ref())
+                .context("no vision encoder")?;
+            let rgb = decode_rgb_bytes(&bytes).context("decoding clipboard image")?;
+            let v = preprocess_image_rgb(&rgb, cfg, DEFAULT_IMAGE_MAX_SOFT_TOKENS, None)?;
+            MultimodalPart::Image(v)
+        }
         Part::Audio(samples) => {
             let cfg = mm
                 .and_then(|c| c.audio.as_ref())
@@ -385,11 +394,25 @@ fn lily_part(part: Part) -> Result<MultimodalPart> {
 /// Upright 8-bit RGB. `image` decodes in process and applies EXIF orientation (lily's
 /// decoder doesn't); what it can't read (AVIF) goes to lily's ffmpeg fallback.
 fn decode_rgb(path: &Path) -> Result<RgbImage> {
-    let limits = ImageLimits::default();
     let reader = image::ImageReader::open(path)?.with_guessed_format()?;
     if !reader.format().is_some_and(|f| f.reading_enabled()) {
-        return decode_image_rgb(&std::fs::read(path)?, &limits);
+        return decode_image_rgb(&std::fs::read(path)?, &ImageLimits::default());
     }
+    decode_reader(reader)
+}
+
+fn decode_rgb_bytes(bytes: &[u8]) -> Result<RgbImage> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    if !reader.format().is_some_and(|f| f.reading_enabled()) {
+        return decode_image_rgb(bytes, &ImageLimits::default());
+    }
+    decode_reader(reader)
+}
+
+fn decode_reader<R: std::io::BufRead + std::io::Seek>(
+    reader: image::ImageReader<R>,
+) -> Result<RgbImage> {
+    let limits = ImageLimits::default();
     let mut decoder = reader.into_decoder()?;
     let (w, h) = decoder.dimensions();
     anyhow::ensure!(
@@ -462,12 +485,24 @@ mod tests {
         let app1 = [&b"Exif\0\0"[..], tiff.get_ref()].concat();
         let len = (app1.len() as u16 + 2).to_be_bytes();
         let jpg = [&jpg[..2], &[0xFF, 0xE1], &len, &app1, &jpg[2..]].concat();
+        let mem = decode_rgb_bytes(&jpg).unwrap();
+        assert_eq!((mem.width, mem.height, mem.data.len()), (2, 4, 24));
         let path = std::env::temp_dir().join(format!("wg-upright-{}.jpg", std::process::id()));
         std::fs::write(&path, jpg).unwrap();
         let rgb = decode_rgb(&path);
         std::fs::remove_file(&path).unwrap();
         let rgb = rgb.unwrap();
         assert_eq!((rgb.width, rgb.height, rgb.data.len()), (2, 4, 24));
+
+        let mut png = Vec::new();
+        image::RgbImage::new(3, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mem_png = decode_rgb_bytes(&png).unwrap();
+        assert_eq!(
+            (mem_png.width, mem_png.height, mem_png.data.len()),
+            (3, 2, 18)
+        );
     }
 
     #[test]

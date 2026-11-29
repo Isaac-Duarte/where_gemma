@@ -1,0 +1,783 @@
+//! Discoverable command and filter palette triggered by a leading `:` or mid-query `:`.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::{Chip, LIST_W, Launcher, ROW_H};
+use crate::index::store::Scope;
+use crate::plugins::PluginInfo;
+use crate::ui::launcher::draw::band;
+use crate::ui::theme::{self, Palette, RADIUS_ROW, palette};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommandGroup {
+    Scope,
+    Filter,
+    Plugin,
+}
+
+impl CommandGroup {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Scope => "Scopes",
+            Self::Filter => "Filters",
+            Self::Plugin => "Plugins",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CommandAction {
+    Scope(Scope),
+    Plugin {
+        id: String,
+        name: String,
+        prefix: String,
+    },
+    Filter(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Command {
+    pub(super) id: String,
+    pub(super) group: CommandGroup,
+    pub(super) title: String,
+    pub(super) prefix: String,
+    pub(super) aliases: Vec<String>,
+    pub(super) summary: String,
+    pub(super) detail: String,
+    pub(super) examples: Vec<(String, String)>,
+    pub(super) icon: IconName,
+    pub(super) action: CommandAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PaletteMode {
+    Leading,
+    Trailing { prefix_end: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PaletteState {
+    pub(super) mode: PaletteMode,
+    pub(super) filter_text: String,
+    pub(super) commands: Vec<Command>,
+}
+
+/// Returns `Some(PaletteState)` when the launcher input is in command/autofill mode:
+/// - Leading `:` shows scopes, filters, and plugins (even with 0 matches, so `:zzz` won't search).
+/// - Trailing `:` after whitespace suggests filters (`:la` -> `last:`), falling through when none match.
+pub(super) fn match_palette(
+    input: &str,
+    scope: Option<&Chip>,
+    plugins: &[PluginInfo],
+) -> Option<PaletteState> {
+    let trimmed = input.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(':') {
+        let q = rest.trim().to_lowercase();
+        let filters_first = matches!(scope, Some(Chip::Only(s)) if *s != Scope::Programs);
+        let all = catalog(plugins, filters_first);
+        let commands = filter_commands(all, &q, false, filters_first);
+        return Some(PaletteState {
+            mode: PaletteMode::Leading,
+            filter_text: q,
+            commands,
+        });
+    }
+
+    let allow_trailing = match scope {
+        None => true,
+        Some(Chip::Only(s)) => *s != Scope::Programs,
+        Some(Chip::Plugin { .. } | Chip::Similar(_) | Chip::SimilarImage { .. }) => false,
+    };
+    if !allow_trailing {
+        return None;
+    }
+
+    let (ws_idx, ws_ch) = input.char_indices().rfind(|(_, c)| c.is_whitespace())?;
+    let prefix_end = ws_idx + ws_ch.len_utf8();
+    let tail = &input[prefix_end..];
+    let after = tail.strip_prefix(':')?;
+    let q = after.to_lowercase();
+    let all = catalog(plugins, true);
+    let commands = filter_commands(all, &q, true, true);
+    if commands.is_empty() {
+        return None;
+    }
+    Some(PaletteState {
+        mode: PaletteMode::Trailing { prefix_end },
+        filter_text: q,
+        commands,
+    })
+}
+
+fn filter_commands(
+    all: Vec<Command>,
+    q: &str,
+    filters_only: bool,
+    filters_first: bool,
+) -> Vec<Command> {
+    let mut ranked: Vec<(u8, usize, Command)> = Vec::new();
+    for (idx, cmd) in all.into_iter().enumerate() {
+        if filters_only && cmd.group != CommandGroup::Filter {
+            continue;
+        }
+        if q.is_empty() {
+            ranked.push((0, idx, cmd));
+        } else if let Some(tier) = match_tier(&cmd, q) {
+            ranked.push((tier, idx, cmd));
+        }
+    }
+    ranked.sort_by_key(|(tier, idx, cmd)| (group_bucket(cmd.group, filters_first), *tier, *idx));
+    ranked.into_iter().map(|(_, _, cmd)| cmd).collect()
+}
+
+fn group_bucket(group: CommandGroup, filters_first: bool) -> u8 {
+    match (group, filters_first) {
+        (CommandGroup::Filter, true) => 0,
+        (CommandGroup::Scope, true) => 1,
+        (CommandGroup::Scope, false) => 0,
+        (CommandGroup::Filter, false) => 1,
+        (CommandGroup::Plugin, _) => 2,
+    }
+}
+
+fn match_tier(cmd: &Command, q: &str) -> Option<u8> {
+    let title = cmd.title.to_lowercase();
+    let pfx = cmd.prefix.to_lowercase();
+    let pfx_bare = pfx.trim_end_matches([':', '=']);
+    let alias_starts = cmd.aliases.iter().any(|a| {
+        let a = a.to_lowercase();
+        a.starts_with(q) || a.trim_end_matches([':', '=']).starts_with(q)
+    });
+    if pfx_bare.starts_with(q) || pfx.starts_with(q) || title.starts_with(q) || alias_starts {
+        return Some(0);
+    }
+    let alias_contains = cmd.aliases.iter().any(|a| a.to_lowercase().contains(q));
+    if pfx.contains(q) || title.contains(q) || alias_contains {
+        return Some(1);
+    }
+    if cmd.summary.to_lowercase().contains(q) || cmd.group.title().to_lowercase().contains(q) {
+        return Some(2);
+    }
+    None
+}
+
+fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
+    let scopes = vec![
+        Command {
+            id: "scope:code".into(),
+            group: CommandGroup::Scope,
+            title: "Code".into(),
+            prefix: "code:".into(),
+            aliases: vec!["c:".into()],
+            summary: "Search source files & git repos".into(),
+            detail: "Searches indexed code files and everything inside git repositories using code-tuned retrieval prompts.".into(),
+            examples: vec![
+                ("code: retry with backoff".into(), "Semantic code search".into()),
+                ("c: main ext:rs".into(), "Rust files named main".into()),
+            ],
+            icon: IconName::FileCode,
+            action: CommandAction::Scope(Scope::Code),
+        },
+        Command {
+            id: "scope:images".into(),
+            group: CommandGroup::Scope,
+            title: "Images".into(),
+            prefix: "images:".into(),
+            aliases: vec!["image:".into(), "i:".into()],
+            summary: "Search photos & screenshots in a grid".into(),
+            detail: "Searches images by visual content and EXIF metadata, displayed as a thumbnail grid.".into(),
+            examples: vec![
+                ("images: sunset over water".into(), "Visual image search".into()),
+                ("i: ext:png last:7d".into(), "PNGs from the last 7 days".into()),
+            ],
+            icon: IconName::FileImage,
+            action: CommandAction::Scope(Scope::Images),
+        },
+        Command {
+            id: "scope:audio".into(),
+            group: CommandGroup::Scope,
+            title: "Audio".into(),
+            prefix: "audio:".into(),
+            aliases: vec!["a:".into()],
+            summary: "Search music & voice recordings".into(),
+            detail: "Searches audio files by acoustic content and embedded tags.".into(),
+            examples: vec![("audio: acoustic guitar".into(), "Find matching audio".into())],
+            icon: IconName::AudioLines,
+            action: CommandAction::Scope(Scope::Audio),
+        },
+        Command {
+            id: "scope:video".into(),
+            group: CommandGroup::Scope,
+            title: "Video".into(),
+            prefix: "video:".into(),
+            aliases: vec!["videos:".into(), "v:".into()],
+            summary: "Search video clips & keyframes".into(),
+            detail: "Searches videos by keyframes, audio track, tags, and subtitles, jumping to the matched timestamp on Enter.".into(),
+            examples: vec![("video: birthday cake".into(), "Search video moments".into())],
+            icon: IconName::Film,
+            action: CommandAction::Scope(Scope::Video),
+        },
+        Command {
+            id: "scope:programs".into(),
+            group: CommandGroup::Scope,
+            title: "Programs".into(),
+            prefix: "programs:".into(),
+            aliases: vec!["program:".into(), "apps:".into(), "app:".into(), "p:".into()],
+            summary: "Browse & launch installed apps".into(),
+            detail: "Lists desktop applications matching by name, generic name, keywords, or comment.".into(),
+            examples: vec![
+                ("p:".into(), "List all installed programs".into()),
+                ("p: browser".into(), "Filter apps by keyword".into()),
+            ],
+            icon: IconName::AppWindow,
+            action: CommandAction::Scope(Scope::Programs),
+        },
+    ];
+
+    let filters = vec![
+        Command {
+            id: "filter:ext".into(),
+            group: CommandGroup::Filter,
+            title: "File type".into(),
+            prefix: "ext:".into(),
+            aliases: vec!["type:".into()],
+            summary: "Filter by file extension".into(),
+            detail: "Keep files matching one or more extensions (comma-separated). Works alone or alongside a semantic query.".into(),
+            examples: vec![
+                ("ext:pdf".into(), "Newest PDF files".into()),
+                ("ext:md,txt notes".into(), "Markdown or text notes".into()),
+            ],
+            icon: IconName::Tag,
+            action: CommandAction::Filter("ext:"),
+        },
+        Command {
+            id: "filter:in".into(),
+            group: CommandGroup::Filter,
+            title: "Folder / path".into(),
+            prefix: "in:".into(),
+            aliases: Vec::new(),
+            summary: "Filter by path substring".into(),
+            detail: "Keep files whose full path contains the text. Wrap paths with spaces in quotes like in:\"My Notes\".".into(),
+            examples: vec![
+                ("in:downloads last:7d".into(), "Recent files in Downloads".into()),
+                ("invoice in:taxes".into(), "Semantic search inside taxes".into()),
+            ],
+            icon: IconName::Folder,
+            action: CommandAction::Filter("in:"),
+        },
+        Command {
+            id: "filter:last".into(),
+            group: CommandGroup::Filter,
+            title: "Modified recently".into(),
+            prefix: "last:".into(),
+            aliases: Vec::new(),
+            summary: "Relative modification window".into(),
+            detail: "Keep files modified within the last hours (h), days (d), weeks (w), months (m), or years (y).".into(),
+            examples: vec![
+                ("last:7d".into(), "Modified in the last 7 days".into()),
+                ("last:24h ext:rs".into(), "Rust files edited today".into()),
+            ],
+            icon: IconName::Clock,
+            action: CommandAction::Filter("last:"),
+        },
+        Command {
+            id: "filter:after".into(),
+            group: CommandGroup::Filter,
+            title: "Modified after".into(),
+            prefix: "after:".into(),
+            aliases: Vec::new(),
+            summary: "Modified on or after date".into(),
+            detail: "Keep files modified on or after YYYY, YYYY-MM, or YYYY-MM-DD (UTC midnight).".into(),
+            examples: vec![
+                ("after:2025-01-01".into(), "Files from 2025 onward".into()),
+                ("tax after:2024 before:2025".into(), "Tax files from 2024".into()),
+            ],
+            icon: IconName::Calendar,
+            action: CommandAction::Filter("after:"),
+        },
+        Command {
+            id: "filter:before".into(),
+            group: CommandGroup::Filter,
+            title: "Modified before".into(),
+            prefix: "before:".into(),
+            aliases: Vec::new(),
+            summary: "Modified strictly before date".into(),
+            detail: "Keep files modified before YYYY, YYYY-MM, or YYYY-MM-DD (UTC midnight).".into(),
+            examples: vec![("before:2024-01-01 ext:pdf".into(), "Older PDFs before 2024".into())],
+            icon: IconName::Calendar,
+            action: CommandAction::Filter("before:"),
+        },
+    ];
+
+    let plugin_cmds: Vec<Command> = plugins
+        .iter()
+        .map(|p| {
+            let prefix = p.prefixes.first().cloned().unwrap_or_default();
+            let aliases = p.prefixes.iter().skip(1).cloned().collect();
+            if p.id == "calc" {
+                Command {
+                    id: format!("plugin:{}", p.id),
+                    group: CommandGroup::Plugin,
+                    title: p.name.clone(),
+                    prefix: prefix.clone(),
+                    aliases,
+                    summary: "Math, unit & base conversions".into(),
+                    detail: "Evaluate arithmetic, percentages, unit conversions, and hex/binary/octal literals. Also runs automatically when unscoped.".into(),
+                    examples: vec![
+                        ("= 1280 * 1.75".into(), "Arithmetic".into()),
+                        ("= 42 lb to kg".into(), "Unit conversion".into()),
+                        ("= 72 F to C".into(), "Temperature conversion".into()),
+                        ("= 255 to hex".into(), "Base conversion".into()),
+                    ],
+                    icon: IconName::Calculator,
+                    action: CommandAction::Plugin {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        prefix,
+                    },
+                }
+            } else {
+                let examples = p
+                    .prefixes
+                    .first()
+                    .map(|pfx| vec![(format!("{pfx} "), format!("Query {}", p.name))])
+                    .unwrap_or_default();
+                Command {
+                    id: format!("plugin:{}", p.id),
+                    group: CommandGroup::Plugin,
+                    title: p.name.clone(),
+                    prefix: prefix.clone(),
+                    aliases,
+                    summary: if p.builtin {
+                        "Built-in plugin".into()
+                    } else if p.unscoped {
+                        "External plugin (also unscoped)".into()
+                    } else {
+                        "External plugin".into()
+                    },
+                    detail: format!("Query the {} plugin directly using its prefix.", p.name),
+                    examples,
+                    icon: IconName::Puzzle,
+                    action: CommandAction::Plugin {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        prefix,
+                    },
+                }
+            }
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(scopes.len() + filters.len() + plugin_cmds.len());
+    if filters_first {
+        out.extend(filters);
+        out.extend(scopes);
+    } else {
+        out.extend(scopes);
+        out.extend(filters);
+    }
+    out.extend(plugin_cmds);
+    out
+}
+
+/// Maps row index `ix` to its element index inside `palette_list`, accounting for group headers.
+pub(super) fn palette_child_index(groups: &[CommandGroup], ix: usize) -> usize {
+    if ix == 0 {
+        return 0;
+    }
+    let end = ix.min(groups.len().saturating_sub(1));
+    let headers = (0..=end)
+        .filter(|&k| k == 0 || groups[k] != groups[k - 1])
+        .count();
+    ix + headers
+}
+
+impl Launcher {
+    pub(super) fn palette_list(&self, pal: &PaletteState, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = palette(cx);
+        let mut rows = Vec::new();
+        let mut prev: Option<CommandGroup> = None;
+        for (ix, cmd) in pal.commands.iter().enumerate() {
+            if prev != Some(cmd.group) {
+                rows.push(band(cmd.group.title(), "", p).into_any_element());
+                prev = Some(cmd.group);
+            }
+            rows.push(self.palette_row(ix, cmd, cx).into_any_element());
+        }
+        v_flex()
+            .id("results")
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .w(px(LIST_W))
+            .flex_none()
+            .h_full()
+            .p_2()
+            .gap_0p5()
+            .border_r_1()
+            .border_color(p.line)
+            .when(pal.commands.is_empty(), |col| {
+                col.child(
+                    div()
+                        .px_2p5()
+                        .py_2()
+                        .text_size(px(13.))
+                        .text_color(p.ink3)
+                        .child("No matching command"),
+                )
+            })
+            .children(rows)
+    }
+
+    fn palette_row(&self, ix: usize, cmd: &Command, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = palette(cx);
+        let selected = ix == self.selected;
+        let meta = if selected { p.select_ink2 } else { p.ink3 };
+        let glyph = if selected { p.select_ink } else { p.ink2 };
+        h_flex()
+            .id(("cmd", ix))
+            .role(Role::ListBoxOption)
+            .aria_selected(selected)
+            .flex_none()
+            .h(px(ROW_H))
+            .px_2p5()
+            .gap_2p5()
+            .items_center()
+            .rounded(px(RADIUS_ROW))
+            .when(selected, |row| row.bg(p.select).text_color(p.select_ink))
+            .when(!selected, |row| row.hover(|row| row.bg(p.chip)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.pick(ix, cx);
+                this.apply_command(ix, window, cx);
+            }))
+            .child(
+                theme::icon(cmd.icon)
+                    .size(px(18.))
+                    .flex_none()
+                    .text_color(glyph),
+            )
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_0p5()
+                    .line_height(px(17.))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(cmd.title.clone()),
+                            )
+                            .when(!cmd.prefix.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(theme::MONO)
+                                        .text_size(px(12.))
+                                        .text_color(meta)
+                                        .child(cmd.prefix.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(meta)
+                            .truncate()
+                            .child(cmd.summary.clone()),
+                    ),
+            )
+    }
+
+    pub(super) fn palette_pane(
+        &self,
+        pal: &PaletteState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let base = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(p.well)
+            .p_5()
+            .gap_4();
+
+        let shortcuts = v_flex()
+            .gap_1p5()
+            .pt_2()
+            .border_t_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.ink3)
+                    .child("Shortcuts"),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_x_4()
+                    .gap_y_1p5()
+                    .text_size(px(12.))
+                    .text_color(p.ink2)
+                    .children(
+                        [
+                            ("Ctrl C", "Copy image / path"),
+                            ("Ctrl Shift C", "Copy path"),
+                            ("Ctrl V", "Similar to clipboard image"),
+                            ("Tab", "Similar files"),
+                            ("Ctrl ↵", "Show in folder / secondary"),
+                        ]
+                        .into_iter()
+                        .map(|(keys, desc)| {
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(theme::keycap(keys, p))
+                                .child(desc)
+                        }),
+                    ),
+            );
+
+        let Some(cmd) = pal.commands.get(self.selected) else {
+            return base
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("No matching command"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(p.ink3)
+                                .child("Try :ext, :in, :last, :code, or :="),
+                        ),
+                )
+                .child(shortcuts);
+        };
+
+        let mut tags = Vec::new();
+        if !cmd.prefix.is_empty() {
+            tags.push(cmd.prefix.clone());
+        }
+        tags.extend(cmd.aliases.iter().cloned());
+
+        base.child(
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(
+                    theme::icon(cmd.icon)
+                        .size(px(28.))
+                        .flex_none()
+                        .text_color(p.ink2),
+                )
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(cmd.title.clone()),
+                        )
+                        .when(!tags.is_empty(), |col| {
+                            col.child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .children(tags.into_iter().map(|t| theme::keycap(t, p))),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(13.))
+                .line_height(px(19.))
+                .text_color(p.ink2)
+                .child(cmd.detail.clone()),
+        )
+        .when(!cmd.examples.is_empty(), |pane| {
+            pane.child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ink3)
+                            .child("Examples · click to try"),
+                    )
+                    .children(cmd.examples.iter().enumerate().map(|(i, (ex, desc))| {
+                        let prefill = ex.clone();
+                        h_flex()
+                            .id(("example", i))
+                            .role(Role::Button)
+                            .px_3()
+                            .py_2()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(RADIUS_ROW))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.line)
+                            .hover(move |row| row.bg(p.chip))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.prefill_example(prefill.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO)
+                                    .text_size(px(13.))
+                                    .text_color(p.ink)
+                                    .truncate()
+                                    .child(ex.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink3)
+                                    .child(desc.clone()),
+                            )
+                    })),
+            )
+        })
+        .when(cmd.examples.is_empty(), |pane| pane.child(div().flex_1()))
+        .child(shortcuts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CommandAction, CommandGroup, PaletteMode, PaletteState, match_palette, palette_child_index,
+    };
+    use crate::index::store::Scope;
+    use crate::plugins::PluginInfo;
+    use crate::ui::launcher::Chip;
+
+    fn plugins() -> Vec<PluginInfo> {
+        vec![
+            PluginInfo {
+                id: "calc".into(),
+                name: "Calculator".into(),
+                prefixes: vec!["=".into(), "calc:".into()],
+                unscoped: true,
+                builtin: true,
+            },
+            PluginInfo {
+                id: "quick-uuid".into(),
+                name: "Quick UUID".into(),
+                prefixes: vec!["uuid:".into()],
+                unscoped: false,
+                builtin: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn leading_colon_lists_scopes_filters_and_plugins_and_handles_misses() {
+        let pal = match_palette(":", None, &plugins()).unwrap();
+        assert_eq!(pal.mode, PaletteMode::Leading);
+        assert!(pal.commands.iter().any(|c| c.id == "scope:code"));
+        assert!(pal.commands.iter().any(|c| c.id == "filter:ext"));
+        assert!(pal.commands.iter().any(|c| c.id == "plugin:calc"));
+        assert!(pal.commands.iter().any(|c| c.id == "plugin:quick-uuid"));
+
+        // Non-matching `:zzz` stays in Leading mode with 0 commands instead of searching files.
+        let miss = match_palette(":zzz", None, &plugins()).unwrap();
+        assert_eq!(miss.mode, PaletteMode::Leading);
+        assert!(miss.commands.is_empty());
+    }
+
+    #[test]
+    fn leading_colon_ranks_prefixes_and_puts_filters_first_when_scoped() {
+        let unscoped = match_palette(":", None, &plugins()).unwrap();
+        assert_eq!(unscoped.commands[0].group, CommandGroup::Scope);
+
+        let scoped = match_palette(":", Some(&Chip::Only(Scope::Code)), &plugins()).unwrap();
+        assert_eq!(scoped.commands[0].group, CommandGroup::Filter);
+
+        let ext = match_palette(":ex", None, &plugins()).unwrap();
+        assert_eq!(ext.commands[0].prefix, "ext:");
+        assert_eq!(ext.commands[0].action, CommandAction::Filter("ext:"));
+    }
+
+    #[test]
+    fn trailing_colon_autofills_filters_only_and_falls_through_on_non_filters() {
+        let pal = match_palette("invoice :la", None, &plugins()).unwrap();
+        assert_eq!(
+            pal.mode,
+            PaletteMode::Trailing {
+                prefix_end: "invoice ".len()
+            }
+        );
+        assert_eq!(pal.commands.len(), 1);
+        assert_eq!(pal.commands[0].prefix, "last:");
+
+        let bare = match_palette("invoice :", Some(&Chip::Only(Scope::Code)), &plugins()).unwrap();
+        assert!(
+            bare.commands
+                .iter()
+                .all(|c| c.group == CommandGroup::Filter)
+        );
+        assert_eq!(bare.commands.len(), 5);
+
+        // Literal `:` tokens that don't match a filter fall through to normal search.
+        assert_eq!(
+            match_palette(":hover", Some(&Chip::Only(Scope::Code)), &plugins()),
+            Some(PaletteState {
+                mode: PaletteMode::Leading,
+                filter_text: "hover".into(),
+                commands: Vec::new(),
+            })
+        );
+        assert_eq!(
+            match_palette("css :hover", Some(&Chip::Only(Scope::Code)), &plugins()),
+            None
+        );
+        // Programs/plugin scopes don't offer file filters on trailing `:`.
+        assert_eq!(
+            match_palette("term :ex", Some(&Chip::Only(Scope::Programs)), &plugins()),
+            None
+        );
+    }
+
+    #[test]
+    fn palette_child_index_tracks_group_headers() {
+        let groups = [
+            CommandGroup::Scope,
+            CommandGroup::Scope,
+            CommandGroup::Filter,
+            CommandGroup::Plugin,
+        ];
+        assert_eq!(palette_child_index(&groups, 0), 0);
+        assert_eq!(palette_child_index(&groups, 1), 2);
+        assert_eq!(palette_child_index(&groups, 2), 4);
+        assert_eq!(palette_child_index(&groups, 3), 6);
+    }
+}

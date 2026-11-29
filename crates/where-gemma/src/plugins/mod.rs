@@ -19,6 +19,15 @@ use worker::{Mode, Worker, run_oneshot};
 const WORKER_IDLE_REAP: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginInfo {
+    pub id: String,
+    pub name: String,
+    pub prefixes: Vec<String>,
+    pub unscoped: bool,
+    pub builtin: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginScope {
     pub id: String,
     pub name: String,
@@ -172,6 +181,30 @@ impl Registry {
 
     pub fn has_external(&self) -> bool {
         !self.external.read().unwrap().is_empty()
+    }
+
+    pub fn list(&self) -> Vec<PluginInfo> {
+        let mut out: Vec<PluginInfo> = self
+            .builtins
+            .iter()
+            .map(|b| PluginInfo {
+                id: b.id().to_string(),
+                name: b.name().to_string(),
+                prefixes: b.prefixes().iter().map(|s| s.to_string()).collect(),
+                unscoped: b.unscoped(),
+                builtin: true,
+            })
+            .collect();
+        for p in self.external.read().unwrap().iter() {
+            out.push(PluginInfo {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                prefixes: p.prefixes.clone(),
+                unscoped: p.unscoped,
+                builtin: false,
+            });
+        }
+        out
     }
 
     pub fn is_oneshot(&self, id: &str) -> bool {

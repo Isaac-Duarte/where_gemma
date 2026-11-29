@@ -14,6 +14,7 @@ use gpui_kit::*;
 use crate::app::Core;
 use crate::config::{self, Settings};
 use crate::desktop::apps::{self, App as Program};
+use crate::index::filter;
 use crate::index::store::{Hit, Scope};
 use crate::plugins::PluginHit;
 use crate::ui::notice::{Notice, notice};
@@ -23,6 +24,7 @@ use crate::ui::theme;
 use where_gemma_plugin::Action;
 
 mod catalog;
+mod commands;
 mod draw;
 mod grid;
 mod plugins;
@@ -41,7 +43,9 @@ actions!(
         TileRight,
         Close,
         FindSimilar,
-        StepBack
+        StepBack,
+        CopySelected,
+        CopyPath
     ]
 );
 const CONTEXT: &str = "Launcher";
@@ -106,6 +110,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("backspace", StepBack, Some(FIELD)),
         KeyBinding::new("left", TileLeft, Some(FIELD)),
         KeyBinding::new("right", TileRight, Some(FIELD)),
+        KeyBinding::new("ctrl-c", CopySelected, Some(FIELD)),
+        KeyBinding::new("ctrl-c", CopySelected, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-c", CopyPath, Some(FIELD)),
+        KeyBinding::new("ctrl-shift-c", CopyPath, Some(CONTEXT)),
     ]);
 }
 
@@ -164,7 +172,7 @@ pub fn find(core: Arc<Core>, query: String, cx: &mut App) {
     };
     let _ = handle.update(cx, |_, window, cx| {
         launcher.update(cx, |l, cx| {
-            (l.scope, l.back) = (None, Vec::new());
+            (l.scope, l.palette, l.back) = (None, None, Vec::new());
             l.set_query(query, window, cx);
             l.typed(window, cx);
         })
@@ -259,6 +267,11 @@ enum Chip {
         prefix: String,
     },
     Similar(PathBuf),
+    SimilarImage {
+        id: u64,
+        bytes: Arc<Vec<u8>>,
+        scope: Scope,
+    },
 }
 
 /// Where Backspace on an empty field returns to.
@@ -284,6 +297,7 @@ pub struct Launcher {
     input: Entity<InputState>,
     placeholder: String,
     scope: Option<Chip>,
+    palette: Option<commands::PaletteState>,
     back: Vec<Step>,
     /// Built-in and external plugin matches, merged at the top of the list.
     builtin_hits: Vec<PluginHit>,
@@ -386,6 +400,7 @@ impl Launcher {
             input,
             placeholder: String::new(),
             scope: None,
+            palette: None,
             back: Vec::new(),
             builtin_hits: Vec::new(),
             external_hits: Vec::new(),
@@ -445,9 +460,12 @@ impl Launcher {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
-    /// The rows that can be selected: plugins, then apps, then files.
+    /// The rows that can be selected: commands while palette is open, else plugins, apps, files.
     fn rows(&self) -> usize {
-        self.plugin_hits.len() + self.apps.len() + self.hits.len()
+        match &self.palette {
+            Some(pal) => pal.commands.len(),
+            None => self.plugin_hits.len() + self.apps.len() + self.hits.len(),
+        }
     }
 
     pub(super) fn plugin_hit(&self, ix: usize) -> Option<&PluginHit> {
@@ -477,6 +495,10 @@ impl Launcher {
 
     /// The list's child that is row `ix`: the band headers sit between rows.
     fn child_of(&self, ix: usize) -> usize {
+        if let Some(pal) = &self.palette {
+            let groups: Vec<_> = pal.commands.iter().map(|c| c.group).collect();
+            return commands::palette_child_index(&groups, ix);
+        }
         let plugin_ids: Vec<&str> = self
             .plugin_hits
             .iter()
@@ -508,12 +530,16 @@ impl Launcher {
         self.relist(|this| this.plugin_hits = merged);
     }
 
-    /// Lists the apps for what the field and chip say now; a file scope has none.
+    /// Lists the apps for what the field and chip say now; a file scope or active filter has none.
     fn list_apps(&mut self, cx: &mut Context<Self>) {
         let all = self.programs();
+        let value = self.value(cx);
         let (apps, good) = match cx.try_global::<Catalog>() {
-            Some(catalog) if all || self.scope.is_none() => {
-                apps::find(&catalog.apps, &self.value(cx), all)
+            Some(catalog)
+                if self.palette.is_none()
+                    && (all || (self.scope.is_none() && !filter::has_filter_syntax(&value))) =>
+            {
+                apps::find(&catalog.apps, &value, all)
             }
             _ => (Vec::new(), false),
         };
@@ -552,7 +578,11 @@ impl Launcher {
     }
 
     fn grid_shown(&self) -> bool {
-        matches!(self.scope, Some(Chip::Only(only)) if only.is_grid())
+        self.palette.is_none()
+            && matches!(
+                self.scope,
+                Some(Chip::Only(only) | Chip::SimilarImage { scope: only, .. }) if only.is_grid()
+            )
     }
 
     fn reveal_selected(&self) {
@@ -640,6 +670,10 @@ impl Launcher {
 
     /// Opens off the UI thread: finding the default app and D-Bus calls can stall.
     fn open_selected(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.apply_command(self.selected, window, cx);
+            return;
+        }
         if let Some(ph) = self.plugin_hit(self.selected).cloned() {
             let action = match reveal {
                 true => ph.item.secondary.map(|s| s.action),
@@ -704,6 +738,134 @@ impl Launcher {
         });
     }
 
+    fn apply_command(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pal) = &self.palette else {
+            return;
+        };
+        let Some(cmd) = pal.commands.get(ix).cloned() else {
+            return;
+        };
+        let mode = pal.mode;
+        self.palette = None;
+        match cmd.action {
+            commands::CommandAction::Scope(scope) => {
+                self.scope = Some(Chip::Only(scope));
+                self.set_query(String::new(), window, cx);
+                self.clear(cx);
+                self.search(cx);
+            }
+            commands::CommandAction::Plugin { id, name, prefix } => {
+                self.scope = Some(Chip::Plugin { id, name, prefix });
+                self.set_query(String::new(), window, cx);
+                self.clear(cx);
+                self.search(cx);
+            }
+            commands::CommandAction::Filter(tok) => {
+                let next = match mode {
+                    commands::PaletteMode::Leading => tok.to_string(),
+                    commands::PaletteMode::Trailing { prefix_end } => {
+                        let old = self.value(cx);
+                        format!("{}{tok}", old.get(..prefix_end).unwrap_or(""))
+                    }
+                };
+                self.set_query(next, window, cx);
+                self.search(cx);
+            }
+        }
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn prefill_example(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.scope = None;
+        self.back.clear();
+        self.palette = None;
+        self.set_query(text, window, cx);
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        self.typed(window, cx);
+    }
+
+    fn dismiss_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pal) = self.palette.take() else {
+            return;
+        };
+        match pal.mode {
+            commands::PaletteMode::Leading => {
+                self.set_query(String::new(), window, cx);
+            }
+            commands::PaletteMode::Trailing { prefix_end } => {
+                let old = self.value(cx);
+                let kept = old.get(..prefix_end).unwrap_or("").trim_end().to_string();
+                self.set_query(kept, window, cx);
+            }
+        }
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        self.search(cx);
+        cx.notify();
+    }
+
+    fn copy_selected(&mut self, path_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            return;
+        }
+        if let Some(ph) = self.plugin_hit(self.selected).cloned() {
+            let text = match ph.item.action {
+                Action::Copy { text } => text,
+                Action::Open { target } => target,
+                Action::Launch { argv } => argv.join(" "),
+                Action::Callback => ph.item.title,
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            close(window, cx);
+            return;
+        }
+        if let Some(app) = self.app(self.selected) {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                app.file.to_string_lossy().into_owned(),
+            ));
+            close(window, cx);
+            return;
+        }
+        let Some(hit) = self.hit(self.selected) else {
+            return;
+        };
+        let path = hit.path.clone();
+        if !path_only && preview::kind(&path) == preview::Kind::Image {
+            self.launch_in_bg(window, cx, move || {
+                crate::desktop::open::copy_image(&path)?;
+                Ok(None)
+            });
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                path.to_string_lossy().into_owned(),
+            ));
+            close(window, cx);
+        }
+    }
+
+    fn handle_paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        for entry in &item.entries {
+            match entry {
+                ClipboardEntry::Image(img) => {
+                    self.example_image(img.id, img.bytes.clone(), window, cx);
+                    return true;
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    if let Some(path) = paths.0.first() {
+                        self.example(path.clone(), window, cx);
+                        return true;
+                    }
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        false
+    }
+
     /// Asks for the model, saves the choice and starts the app over to load it.
     fn choose_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let core = self.core.clone();
@@ -743,15 +905,26 @@ impl Launcher {
         .detach();
     }
 
-    fn input_empty(&self, cx: &App) -> bool {
-        self.input.read(cx).value().trim().is_empty()
-    }
-
     fn body(&self, cx: &App) -> Body {
-        let empty = self.input_empty(cx);
-        let like = matches!(self.scope, Some(Chip::Similar(_)));
+        let raw = self.value(cx);
+        let (_, pending_filter, pending_words) = crate::app::parse_query(&raw);
+        let empty = raw.trim().is_empty()
+            || (self.palette.is_none()
+                && !self.programs()
+                && !self.plugin_scoped()
+                && self.rows() == 0
+                && !self.searching()
+                && self.trouble.is_none()
+                && self.open_error.is_none()
+                && pending_filter.is_empty()
+                && pending_words.is_empty());
+        let like = matches!(
+            self.scope,
+            Some(Chip::Similar(_) | Chip::SimilarImage { .. })
+        );
         let first_run = self.core.control.first_run();
-        let results = self.rows() > 0
+        let results = self.palette.is_some()
+            || self.rows() > 0
             || self.trouble.is_some()
             || self.open_error.is_some()
             || (self.slow && self.searching())
@@ -784,14 +957,18 @@ impl Launcher {
 
     fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let says = match &self.scope {
-            Some(Chip::Similar(_)) => "Backspace to go back".to_string(),
+            Some(Chip::Similar(_) | Chip::SimilarImage { .. }) => {
+                "Backspace to go back".to_string()
+            }
             Some(Chip::Only(Scope::Code)) => "Describe the code".to_string(),
             Some(Chip::Only(Scope::Images)) => "Describe the image".to_string(),
             Some(Chip::Only(Scope::Audio)) => "Describe the recording".to_string(),
             Some(Chip::Only(Scope::Video)) => "Describe the video".to_string(),
             Some(Chip::Only(Scope::Programs)) => "Type a program's name".to_string(),
             Some(Chip::Plugin { name, .. }) => format!("Search {name}"),
-            _ if !self.core.model_missing => "Describe what you are looking for".to_string(),
+            _ if !self.core.model_missing => {
+                "Search files, apps, or type : for commands".to_string()
+            }
             _ if self.core.store.chunk_count() > 0 => "Search file names".to_string(),
             _ => "Add the model to start searching".to_string(),
         };
@@ -855,6 +1032,7 @@ impl Launcher {
         let ix = ix.saturating_sub(self.plugin_hits.len() + self.apps.len());
         match &self.scope {
             Some(Chip::Similar(example)) => Source::Like(file_name(example)),
+            Some(Chip::SimilarImage { .. }) => Source::Like("clipboard image".into()),
             _ if ix < self.names => Source::Name,
             _ if self.by_words => Source::Words,
             _ => Source::Meaning,

@@ -2,11 +2,13 @@
 //! and revealing it in the file manager.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
+use image::ImageDecoder as _;
 
 use crate::desktop::data_dirs;
 use crate::index::embed::Modality;
@@ -395,6 +397,62 @@ pub fn reveal(path: &Path) -> Result<()> {
     ]))
 }
 
+/// Copies an image file to the Wayland clipboard as PNG using `wl-copy`.
+pub fn copy_image(path: &Path) -> Result<()> {
+    let bytes = png_bytes(path)?;
+    let mut child = Command::new("wl-copy")
+        .args(["--type", "image/png"])
+        .stdin(Stdio::piped())
+        // `wl-copy` forks a background server inheriting stdout/stderr, so keep both null
+        // or `wait()` hangs until another app replaces the clipboard.
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!("wl-copy is needed to copy images (Ctrl+Shift+C copies the path)")
+            } else {
+                anyhow::Error::new(e).context("starting wl-copy")
+            }
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&bytes)?;
+    }
+    let status = child.wait()?;
+    anyhow::ensure!(status.success(), "wl-copy failed");
+    Ok(())
+}
+
+fn png_bytes(path: &Path) -> Result<Vec<u8>> {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+    {
+        return Ok(std::fs::read(path)?);
+    }
+    let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    if reader.format().is_some_and(|f| f.reading_enabled()) {
+        let mut decoder = reader.into_decoder()?;
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut img = image::DynamicImage::from_decoder(decoder)?;
+        img.apply_orientation(orientation);
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png)?;
+        return Ok(out.into_inner());
+    }
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .context("ffmpeg")?;
+    anyhow::ensure!(out.status.success(), "couldn't read image");
+    Ok(out.stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Plan, Spot, command, fallback, launch, scope_name, split_exec, spot, words};
@@ -610,5 +668,35 @@ mod tests {
     fn a_missing_program_is_reported() {
         let err = launch(&["/nonexistent/wg-viewer"]).unwrap_err();
         assert_eq!(err.to_string(), "couldn't start wg-viewer");
+    }
+
+    #[test]
+    fn png_bytes_passes_through_png_and_transcodes_jpeg() {
+        let dir = std::env::temp_dir().join(format!("wg-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw_png = dir.join("a.png");
+        let mut png_buf = Vec::new();
+        image::RgbImage::new(2, 2)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_buf),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(&raw_png, &png_buf).unwrap();
+        assert_eq!(super::png_bytes(&raw_png).unwrap(), png_buf);
+
+        let raw_jpg = dir.join("b.jpg");
+        let mut jpg_buf = Vec::new();
+        image::RgbImage::new(3, 2)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpg_buf),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        std::fs::write(&raw_jpg, &jpg_buf).unwrap();
+        let converted = super::png_bytes(&raw_jpg).unwrap();
+        assert!(converted.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
