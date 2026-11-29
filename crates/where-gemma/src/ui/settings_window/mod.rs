@@ -659,10 +659,16 @@ impl View {
     }
 
     fn open_file(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        // Off the UI thread, as finding the app can stall.
-        let task = cx
-            .background_executor()
-            .spawn(async { open::open(&config::path(), "") });
+        self.start(cx, || open::open(&config::path(), ""));
+    }
+
+    /// Runs `work`, which starts a program, off the UI thread: finding and starting it can stall.
+    fn start(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    ) {
+        let task = cx.background_executor().spawn(async move { work() });
         cx.spawn(async move |this, cx| {
             if let Err(e) = task.await {
                 let _ = this.update(cx, |this, cx| {

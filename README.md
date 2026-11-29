@@ -92,9 +92,13 @@ you start from here come first among equal matches (counted in
   `NoDisplay`, other-desktop and missing (`TryExec`) ones are left out. Names, descriptions and
   keywords follow your language. Installs and removals show the next time the launcher opens.
 - **Icons:** from the icon theme set in KDE, what it inherits, and `hicolor`; SVG and PNG.
-- **Starting:** over D-Bus for apps that ask for it, else their `Exec` line (never through a shell),
-  in a systemd scope of their own, so restarting where-gemma doesn't close them. Terminal apps open
-  in KDE's default terminal (Konsole unless you chose another).
+- **Starting:** over D-Bus for apps that ask for it, else their `Exec` line (never through a shell).
+  Terminal apps open in KDE's default terminal (Konsole unless you chose another).
+- **Restarts:** a program where-gemma runs for you (an app's `Exec` line, a result's viewer or
+  editor, a page or terminal from a plugin) is moved into a systemd scope of its own before it runs,
+  so restarting where-gemma closes neither it nor anything it starts. (Apps started over D-Bus were
+  never part of it.) If systemd takes over a second to move it, the program starts anyway and is
+  moved when systemd gets to it; processes it started before then close with where-gemma.
 
 ## Settings and session actions
 
@@ -139,8 +143,9 @@ Window switching is a KRunner thing where-gemma does not do.
   `plugin.toml` (`name`, `prefixes`, optional `unscoped = true`, `mode = "worker"` or `"oneshot"`,
   `exec = [...]`, optional `timeout_ms`) and an executable speaking NDJSON lines over stdio.
   External workers start lazily on demand, never block the UI thread (150 ms query timeout by
-  default), and exit automatically after 60 s idle so they cost zero CPU on battery. See
-  `examples/plugins/quick-uuid/` for a working example.
+  default), and exit automatically after 60 s idle so they cost zero CPU on battery. A plugin
+  starts a program by returning a `launch` or `open` action; one its own process starts stays in
+  where-gemma's service and closes with it. See `examples/plugins/quick-uuid/` for a working example.
 
 ## Install
 
@@ -317,8 +322,8 @@ Default Applications), at the matched place when that app has a way to be told:
 | Line in code, text and markdown | Zed, VS Code and VSCodium, Kate, KWrite |
 
 Any other app (Dragon, Elisa and Haruna included), and slides, sheets and chapters, open the file
-from the start. With no default app at all, an installed one from the table is used. Apps start as
-their own systemd user units, so restarting where-gemma doesn't close them.
+from the start. With no default app at all, an installed one from the table is used. They start
+outside where-gemma's service (see **Restarts** under [Apps](#apps)).
 
 Code files are never run by `Enter`: they open in an editor (your text editor when the type's
 default app can't jump to a line), or are only shown in the file manager.

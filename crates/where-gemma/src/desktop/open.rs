@@ -2,11 +2,12 @@
 //! and revealing it in the file manager.
 
 use std::ffi::{OsStr, OsString};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use image::ImageDecoder as _;
@@ -287,9 +288,14 @@ pub(super) fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Starts the program itself, then asks systemd to move it into a scope of its own without
-/// waiting: never wait on the user manager, which has taken 30 s to act on a busy session.
-// shortcut: an app started just before our service restarts, and not yet moved, dies with it.
+/// The longest a launch is held for systemd. A move takes a few ms, but a busy user manager has
+/// taken 30 s.
+const ADOPT_WAIT: Duration = Duration::from_secs(1);
+
+/// Starts the program itself, in a systemd scope of its own before it runs, so nothing it starts
+/// is in our service. Blocks for up to `ADOPT_WAIT`, so never on the UI thread.
+// shortcut: if systemd takes longer, the program runs anyway, and what it starts before the move
+// stays ours and dies with the service; wait longer if that bites.
 pub fn launch(argv: &[impl AsRef<OsStr>]) -> Result<()> {
     launch_as(argv, None, None)
 }
@@ -419,12 +425,49 @@ pub(super) fn launch_as(
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
-    let mut child = command.spawn().with_context(|| {
+    let mut child = spawn_scoped(command, app).with_context(|| {
         let name = program.file_name().unwrap_or_default().to_string_lossy();
         format!("couldn't start {name}")
     })?;
-    let pid = child.id().to_string();
-    let adopt = Command::new("busctl")
+    // Reap it, so it isn't left a zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Spawns `command`, holding the child between `fork` and `exec` while it is moved: whatever is
+/// forked before a move stays behind.
+fn spawn_scoped(mut command: Command, app: Option<&str>) -> std::io::Result<Child> {
+    let (mut pid_in, pid_out) = std::io::pipe()?;
+    let (go_in, mut go_out) = std::io::pipe()?;
+    // SAFETY: only getpid, write and read, which are async-signal-safe; nothing allocates.
+    unsafe {
+        command.pre_exec(move || {
+            (&pid_out).write_all(&std::process::id().to_ne_bytes())?;
+            (&go_in).read_exact(&mut [0])
+        });
+    }
+    // `spawn` returns only after the child's `exec`, so the move needs a thread of its own.
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let mut pid = [0; 4];
+            if pid_in.read_exact(&mut pid).is_ok() {
+                adopt(u32::from_ne_bytes(pid), app);
+                let _ = go_out.write_all(&[0]);
+            }
+        });
+        let child = command.spawn();
+        // Closes `pid_out`, so the thread isn't left reading if there never was a child.
+        drop(command);
+        child
+    })
+}
+
+/// Asks systemd to move `pid` into a scope, and waits up to `ADOPT_WAIT` until it is there: the
+/// call returns once the job is only queued.
+fn adopt(pid: u32, app: Option<&str>) {
+    let pid = pid.to_string();
+    let scope = scope_name(app, &pid);
+    let Ok(mut ask) = Command::new("busctl")
         .args([
             "--user",
             "--quiet",
@@ -434,7 +477,7 @@ pub(super) fn launch_as(
             "org.freedesktop.systemd1.Manager",
             "StartTransientUnit",
             "ssa(sv)a(sa(sv))",
-            &scope_name(app, &pid),
+            &scope,
             "fail",
             "1",
             "PIDs",
@@ -444,15 +487,21 @@ pub(super) fn launch_as(
             "0",
         ])
         .stdin(Stdio::null())
-        .spawn();
-    // Reap both, so neither is left a zombie.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-        if let Ok(mut adopt) = adopt {
-            let _ = adopt.wait();
-        }
-    });
-    Ok(())
+        .spawn()
+    else {
+        return;
+    };
+    let cgroup = format!("/proc/{pid}/cgroup");
+    let until = Instant::now() + ADOPT_WAIT;
+    while Instant::now() < until
+        && !std::fs::read_to_string(&cgroup).is_ok_and(|c| c.trim_end().ends_with(&scope))
+        // Refused, or no systemd to ask: nothing to wait for.
+        && !matches!(ask.try_wait(), Ok(Some(status)) if !status.success())
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Reap it too.
+    std::thread::spawn(move || ask.wait());
 }
 
 /// `app-<launcher>-<id>-<n>.scope`, the id escaped as systemd does: a `-` in it would end it.
@@ -509,6 +558,7 @@ fn uri_list(path: &Path) -> String {
     format!("{}\r\n", file_uri(path))
 }
 
+// Not `launch`ed: the server it leaves is our helper, and like text we copy ourselves goes with us.
 fn wl_copy(mime: &str, bytes: &[u8], missing: &str) -> Result<()> {
     let mut child = Command::new("wl-copy")
         .args(["--type", mime])
@@ -587,8 +637,11 @@ fn png_bytes(path: &Path) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Plan, Spot, command, fallback, launch, scope_name, split_exec, spot, words};
+    use super::{ADOPT_WAIT, Plan, Spot, command, fallback, launch, launch_as, scope_name};
+    use super::{split_exec, spot, words};
+    use std::ffi::OsStr;
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     fn argv(id: &str, exec: &str, spot: Spot, path: &str) -> Option<Vec<String>> {
         let argv = command(id, exec, spot, Path::new(path))?;
@@ -794,6 +847,41 @@ mod tests {
             r"app-wheregemma-org.kde.foo\x2dbar\x20\xc3\xa9-7.scope"
         );
         assert!(scope_name(Some(&"-".repeat(400)), "4194304").len() < 255);
+    }
+
+    /// Build in the toolbox, then run the test binary on the host with `--ignored`.
+    #[test]
+    #[ignore = "needs a systemd user session"]
+    fn what_a_program_forks_at_once_is_outside_our_cgroup() {
+        let file = std::env::temp_dir().join(format!("wg-fork-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        // The child is forked first thing; `$0` is where its PID goes.
+        let script = OsStr::new("sleep 30 & echo $! >\"$0\"; wait");
+        let argv = [OsStr::new("sh"), OsStr::new("-c"), script, file.as_os_str()];
+        // A `-` is escaped in the unit's name, which the cgroup's has to match.
+        let asked = Instant::now();
+        launch_as(&argv, Some("wg-test"), None).unwrap();
+        let took = asked.elapsed();
+        let child: i32 = (0..500)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                std::fs::read_to_string(&file)
+                    .ok()?
+                    .strip_suffix('\n')?
+                    .parse()
+                    .ok()
+            })
+            .expect("the program never ran");
+        // Long enough for a late move to have happened.
+        std::thread::sleep(Duration::from_millis(500));
+        let theirs = std::fs::read_to_string(format!("/proc/{child}/cgroup")).unwrap();
+        let ours = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        // SAFETY: only signals the `sleep` started above, which ends the shell and its scope.
+        unsafe { libc::kill(child, libc::SIGKILL) };
+        std::fs::remove_file(&file).unwrap();
+        assert_ne!(theirs, ours, "left in our cgroup");
+        assert!(theirs.contains(r"/app-wheregemma-wg\x2dtest-"), "{theirs}");
+        assert!(took < ADOPT_WAIT, "the move wasn't seen: {took:?}");
     }
 
     #[test]

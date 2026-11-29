@@ -542,10 +542,7 @@ impl View {
                         .outline()
                         .label("Change in System Settings…")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Err(e) = open::launch(&["systemsettings", "kcm_keys"]) {
-                                this.note = Some((format!("{e:#}"), true));
-                                cx.notify();
-                            }
+                            this.start(cx, || open::launch(&["systemsettings", "kcm_keys"]));
                         })),
                 ),
         )
