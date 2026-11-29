@@ -192,6 +192,16 @@ impl Store {
         Ok(())
     }
 
+    /// How many files are indexed, in all or under `dir`.
+    pub fn file_count(&self, conn: &Connection, dir: Option<&Path>) -> Result<usize> {
+        let under = dir.map_or_else(String::new, |d| {
+            format!("{}/", d.to_string_lossy().trim_end_matches('/'))
+        });
+        let n = under.chars().count() as i64;
+        let sql = "SELECT COUNT(*) FROM files WHERE substr(path, 1, ?2) = ?1";
+        Ok(conn.query_row(sql, params![under, n], |r| r.get(0))?)
+    }
+
     /// Removes a file, or everything under a directory.
     pub fn remove(&self, conn: &Connection, path: &Path) -> Result<()> {
         let removed = self.remove_rows(conn, path)?;
@@ -560,6 +570,13 @@ mod tests {
                 &[unit(3)],
             )
             .unwrap();
+
+        let count = |dir: Option<&str>| store.file_count(&conn, dir.map(Path::new)).unwrap();
+        // `/dx` isn't under `/d`.
+        assert_eq!(
+            (count(None), count(Some("/d")), count(Some("/d/"))),
+            (4, 3, 3)
+        );
 
         let hits = store.search(&conn, &unit(1), "", false, None, 10).unwrap();
         assert_eq!(hits[0].path, Path::new("/d/b.md"));

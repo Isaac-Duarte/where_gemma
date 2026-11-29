@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName;
 
 use crate::config::Effort;
 use crate::indexer::Status;
-use crate::menu::effort_label;
+use crate::menu::{effort_label, effort_text};
 use crate::power::Mode;
 use crate::schedule;
 use crate::settings::{GENERAL_TAB, INDEXING_TAB};
@@ -145,6 +145,155 @@ pub fn notice(s: &Status, effort: Effort, model_missing: bool) -> Option<Notice>
     })
 }
 
+/// The tray menu's header: the state, large, with a line under it.
+#[derive(Debug, PartialEq)]
+pub struct Header {
+    pub title: String,
+    pub detail: String,
+    pub tone: Tone,
+    /// `None` while there is a progress ring instead.
+    pub icon: Option<IconName>,
+    pub progress: Option<u8>,
+}
+
+/// The first state that applies, in the same order as `notice`. `files` is how many are
+/// searchable, once counted; `resume_at` the battery level that ends a low-battery pause.
+pub fn header(
+    s: &Status,
+    effort: Effort,
+    model_missing: bool,
+    files: Option<usize>,
+    resume_at: f64,
+) -> Header {
+    let say = |title: &str, detail: &str, tone, icon| Header {
+        title: title.into(),
+        detail: detail.into(),
+        tone,
+        icon: Some(icon),
+        progress: None,
+    };
+    let searchable = files.map_or_else(String::new, |n| {
+        format!("{} files searchable", crate::thousands(n))
+    });
+    let block = s.scheduled.map(|b| (b, schedule::clock(b.until)));
+    if model_missing {
+        return say(
+            "Model file missing",
+            "Names and words only",
+            Tone::Error,
+            IconName::TriangleAlert,
+        );
+    }
+    match s.mode {
+        Mode::UserPaused => {
+            return say("Paused", "Until you resume", Tone::Plain, IconName::Pause);
+        }
+        Mode::Snoozed => {
+            let until = s.snoozed.map(schedule::clock).unwrap_or_default();
+            let title = format!("Snoozed until {until}");
+            return say(&title, "Resumes by itself", Tone::Plain, IconName::Moon);
+        }
+        Mode::Unplugged => {
+            let detail = "Starts when plugged in";
+            return say("Paused on battery", detail, Tone::Warn, IconName::Plug);
+        }
+        Mode::LowPaused => {
+            return say(
+                &format!("Paused: battery {:.0}%", s.power.percent),
+                &format!("Resumes at {resume_at:.0}% or plugged in"),
+                Tone::Warn,
+                IconName::BatteryLow,
+            );
+        }
+        Mode::ScheduledOff => {
+            let until = block.map(|(_, until)| until).unwrap_or_default();
+            let title = format!("Off until {until}");
+            return say(&title, &searchable, Tone::Plain, IconName::CircleMinus);
+        }
+        Mode::Full | Mode::Light => {}
+    }
+    if s.waiting {
+        let title = "Waiting for the GPU";
+        return say(title, "Retries by itself", Tone::Warn, IconName::Clock);
+    }
+    let progress = s.progress();
+    let running = |title: String, detail: String, icon| Header {
+        title,
+        detail,
+        tone: Tone::Plain,
+        icon: progress.is_none().then_some(icon),
+        progress,
+    };
+    let level = effort_label(effort);
+    // A pick of the user's own shows ahead of what the battery makes of it.
+    if let (Some(_), Some((b, until))) = (progress, &block)
+        && b.overridden
+    {
+        return running(
+            format!("Indexing at {level}"),
+            format!("Your choice until {until}"),
+            IconName::CircleCheck,
+        );
+    }
+    if s.mode == Mode::Light {
+        let (title, detail) = if s.power.on_battery {
+            ("On battery: light indexing", "Media waits for mains power")
+        } else {
+            ("Power saver: light indexing", "Media waits until it is off")
+        };
+        return running(title.into(), detail.into(), IconName::BatteryLow);
+    }
+    if progress.is_none() {
+        return running("Up to date".into(), searchable, IconName::CircleCheck);
+    }
+    let left = s.eta.map(crate::time_left);
+    if block.is_some() {
+        let detail = left.map_or_else(|| "Estimating time…".into(), capitalized);
+        return running(
+            format!("Indexing at {level}"),
+            detail,
+            IconName::CircleCheck,
+        );
+    }
+    let title = left.map_or_else(
+        || "Indexing".into(),
+        |left| format!("Indexing, {}", left.trim_end_matches(" left")),
+    );
+    let (done, total) = (crate::thousands(s.done), crate::thousands(s.total));
+    running(
+        title,
+        format!("{done} of {total} files"),
+        IconName::CircleCheck,
+    )
+}
+
+fn capitalized(line: String) -> String {
+    let mut chars = line.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// The line under the tray menu's effort control: what a pick there does now. `normal` is the
+/// effort outside the schedule; `next` the time and effort of the block that starts next.
+pub fn caption(s: &Status, normal: Effort, next: Option<(String, Option<Effort>)>) -> String {
+    let named = |effort: Option<Effort>| effort.map_or("off", effort_label);
+    match s.mode {
+        Mode::UserPaused | Mode::Snoozed | Mode::LowPaused => "Applies when it resumes.".into(),
+        Mode::Unplugged => "Applies when plugged in.".into(),
+        _ => match s.scheduled {
+            Some(b) if b.overridden => "Then the schedule.".into(),
+            Some(b) if b.effort.is_none() => "Off by schedule. Pick to run.".into(),
+            Some(_) => format!("Set by schedule. Normal: {}.", effort_label(normal)),
+            None => match next {
+                Some((at, effort)) => format!("Schedule: {} from {at}.", named(effort)),
+                None => effort_text(normal).into(),
+            },
+        },
+    }
+}
+
 /// "10 min", rounded as `time_left` rounds.
 fn brief(left: Duration) -> String {
     let min = left.as_secs_f64() / 60.;
@@ -231,6 +380,96 @@ mod tests {
         assert_eq!(
             (missing.chip.as_str(), missing.tone),
             ("Model missing", Tone::Error)
+        );
+    }
+
+    #[test]
+    fn the_menu_header_names_the_first_state_that_applies() {
+        let said = |s: &Status| {
+            let h = header(s, Effort::High, false, Some(14_800), 25.);
+            (h.title, h.detail)
+        };
+        let running = status(Mode::Full, 2_064, 14_800);
+        assert_eq!(
+            said(&running),
+            both("Indexing, about 10 min", "2,064 of 14,800 files")
+        );
+        let idle = status(Mode::Full, 40, 40);
+        assert_eq!(said(&idle), both("Up to date", "14,800 files searchable"));
+        assert_eq!(
+            said(&status(Mode::LowPaused, 2, 40)),
+            both("Paused: battery 17%", "Resumes at 25% or plugged in")
+        );
+        assert_eq!(
+            said(&status(Mode::Light, 2, 40)).0,
+            "On battery: light indexing"
+        );
+        // A pause outranks waiting for the GPU, which outranks a pass.
+        let waiting = |mode| Status {
+            waiting: true,
+            ..status(mode, 2, 40)
+        };
+        assert_eq!(said(&waiting(Mode::UserPaused)).0, "Paused");
+        assert_eq!(said(&waiting(Mode::Full)).0, "Waiting for the GPU");
+
+        let now = SystemTime::now();
+        let until = schedule::clock(now);
+        let block = |overridden| Status {
+            scheduled: Some(Scheduled {
+                index: 0,
+                until: now,
+                effort: None,
+                overridden,
+            }),
+            ..running
+        };
+        assert_eq!(
+            said(&block(false)),
+            both("Indexing at High", "About 10 min left")
+        );
+        assert_eq!(
+            said(&block(true)),
+            both("Indexing at High", &format!("Your choice until {until}"))
+        );
+    }
+
+    #[test]
+    fn the_effort_caption_says_what_a_pick_does_now() {
+        let said = |s: &Status, next| caption(s, Effort::Medium, next);
+        let idle = status(Mode::Full, 0, 0);
+        assert_eq!(said(&idle, None), "Rests as long as it works.");
+        assert_eq!(
+            said(&idle, Some(("18:00".into(), None))),
+            "Schedule: off from 18:00."
+        );
+        let block = |mode, effort, overridden| Status {
+            scheduled: Some(Scheduled {
+                index: 0,
+                until: SystemTime::now(),
+                effort,
+                overridden,
+            }),
+            ..status(mode, 0, 0)
+        };
+        assert_eq!(
+            said(&block(Mode::Full, Some(Effort::High), false), None),
+            "Set by schedule. Normal: Medium."
+        );
+        assert_eq!(
+            said(&block(Mode::ScheduledOff, None, false), None),
+            "Off by schedule. Pick to run."
+        );
+        assert_eq!(
+            said(&block(Mode::Full, None, true), None),
+            "Then the schedule."
+        );
+        assert_eq!(
+            said(&block(Mode::Snoozed, None, true), None),
+            "Applies when it resumes."
+        );
+        assert_eq!(
+            said(&status(Mode::Unplugged, 0, 0), None),
+            "Applies when plugged in."
         );
     }
 

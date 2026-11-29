@@ -216,6 +216,42 @@ pub fn keycap(key: &'static str, p: Palette) -> Div {
         .child(key)
 }
 
+/// The filled track of a segmented control; its children are `segment`s.
+pub fn track(p: Palette) -> Div {
+    h_flex().gap_0p5().p_0p5().rounded(px(8.)).bg(p.chip)
+}
+
+/// One choice of a segmented control, filled while `on`. The caller makes it focusable and says
+/// what a click does; a click is also what Enter and Space give a focused one.
+pub fn segment(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    on: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    // The ring has to stand out from the fill under it.
+    let ring = if on { p.select_ink2 } else { p.ink };
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .flex()
+        .justify_center()
+        .items_center()
+        .h(px(30.))
+        .rounded(px(RADIUS_ROW))
+        .border_2()
+        .border_color(transparent_black())
+        .text_size(px(13.))
+        .when(on, |s| {
+            s.bg(p.select)
+                .text_color(p.select_ink)
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .focus_visible(move |s| s.border_color(ring))
+        .child(label)
+}
+
 /// A ring at `percent`. A new id per value: the ring jumps to it, where under one id it would
 /// animate there frame by frame.
 pub fn ring(percent: u8, size: f32, p: Palette) -> ProgressCircle {
@@ -224,15 +260,6 @@ pub fn ring(percent: u8, size: f32, p: Palette) -> ProgressCircle {
         .color(p.ink)
         .accessibility_label("Indexing progress")
         .size(px(size))
-}
-
-/// A status line, with a ring while a pass of any size runs.
-pub fn status_row(line: String, progress: Option<u8>, p: Palette) -> Div {
-    h_flex()
-        .gap_2()
-        .items_center()
-        .when_some(progress, |row, percent| row.child(ring(percent, 14., p)))
-        .child(div().min_w_0().child(line))
 }
 
 pub fn icon(name: IconName) -> Icon {
@@ -314,6 +341,7 @@ mod tests {
                 (p.marker_ink, p.marker),
                 (p.warn, p.warn_bg),
                 (p.error, p.error_bg),
+                (p.warn, p.surface),
             ] {
                 assert!(contrast(text, on) >= 4.5, "dark {}: {text:?}", p.dark);
             }

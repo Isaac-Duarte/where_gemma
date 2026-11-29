@@ -273,14 +273,6 @@ impl Control {
         });
     }
 
-    pub fn plugged_in_only(&self) -> bool {
-        self.state.lock().unwrap().limits.plugged_in_only
-    }
-
-    pub fn set_plugged_in_only(&self, on: bool) {
-        self.update(|s| s.limits.plugged_in_only = on);
-    }
-
     pub fn first_run(&self) -> bool {
         self.first_run.load(Ordering::Relaxed)
     }
@@ -308,6 +300,23 @@ impl Control {
     pub fn shown_effort(&self) -> Option<Effort> {
         let s = self.state.lock().unwrap();
         (!s.off()).then(|| s.effective())
+    }
+
+    /// The effort outside the schedule.
+    pub fn normal_effort(&self) -> Effort {
+        self.state.lock().unwrap().effort
+    }
+
+    /// The block that comes into force next: the minute of the day it does, and its effort.
+    pub fn next_block(&self) -> Option<(u16, Option<Effort>)> {
+        let s = self.state.lock().unwrap();
+        let now = schedule::minute_of_day(SystemTime::now());
+        schedule::next_start(&s.schedule, now).map(|(i, at)| (at, s.schedule[i].effort))
+    }
+
+    /// Takes back what was picked during the block in force.
+    pub fn use_schedule(&self) {
+        self.update(|s| s.over = None);
     }
 
     /// The effort outside the schedule, as configured.
@@ -1088,7 +1097,10 @@ mod tests {
         let embedder = Embedder::fake(|inputs| Ok(vec![vec![0.; embed::DIMS]; inputs.len()]));
         let store = Store::open(&dir.join("index.db")).unwrap();
         let ctl = Control::default();
-        ctl.set_plugged_in_only(true);
+        ctl.set_limits(Limits {
+            plugged_in_only: true,
+            ..Limits::default()
+        });
         ctl.set_power(Power {
             on_battery: true,
             ..Power::default()
@@ -1183,6 +1195,10 @@ mod tests {
         assert_eq!(ctl.mode(), Mode::Full);
         assert!(!ctl.pick_effort(Low), "not saved during a block");
         assert_eq!(ctl.shown_effort(), Some(Low));
+        // Taking the pick back returns to the block.
+        ctl.use_schedule();
+        assert_eq!((ctl.mode(), ctl.shown_effort()), (Mode::ScheduledOff, None));
+        assert!(!ctl.pick_effort(Low));
         ctl.set_schedule(Vec::new());
         assert!(ctl.pick_effort(High));
     }

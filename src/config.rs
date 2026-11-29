@@ -28,7 +28,6 @@ const HEADER: &str = "\
 # battery_full_above, battery_pause_below: percent (default 80 and 20). On battery, indexing is
 #          light below the first and stops below the second.
 # plugged_in_only: true indexes nothing while on battery (default false). Searching still works.
-#          Also in the tray menu.
 # theme:   \"dark\" (default), \"light\" or \"system\" (follows the desktop's colour scheme).
 # [[schedule]]: daily blocks, local time, that set the effort or switch indexing off; outside
 #          them `effort` applies. They may cross midnight, and the first match wins. Put them at

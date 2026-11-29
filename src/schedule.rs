@@ -28,15 +28,26 @@ impl Block {
     }
 }
 
-/// The first block covering `minute`, and the minute it stops being in force: its end, or the
-/// start of an earlier-listed one.
+/// The first block covering `minute`: the one in force.
+fn first(blocks: &[Block], minute: u16) -> Option<usize> {
+    blocks.iter().position(|b| b.covers(minute))
+}
+
+/// The block in force at `minute`, and the minute it stops being so: its end, or the start of an
+/// earlier-listed one.
 pub fn current(blocks: &[Block], minute: u16) -> Option<(usize, u16)> {
-    let first = |m| blocks.iter().position(|b| b.covers(m));
-    let i = first(minute)?;
+    let i = first(blocks, minute)?;
     let end = (1..DAY)
         .map(|d| (minute + d) % DAY)
-        .find(|&m| first(m) != Some(i))?;
+        .find(|&m| first(blocks, m) != Some(i))?;
     Some((i, end))
+}
+
+/// The next block to come into force after `minute`, and when.
+pub fn next_start(blocks: &[Block], minute: u16) -> Option<(usize, u16)> {
+    (1..=DAY)
+        .map(|d| (minute + d) % DAY)
+        .find_map(|m| Some((first(blocks, m)?, m)))
 }
 
 /// Either clock form, "18:00" or "6:00 PM", and TOML's "18:00:00".
@@ -173,6 +184,11 @@ mod tests {
         assert_eq!(at("10:00"), until(2, "12:00"));
         assert_eq!(at("12:30"), until(0, "13:00"));
         assert_eq!(at("13:00"), until(2, "18:00"));
+        // What comes next, also around midnight.
+        let next = |time| next_start(&blocks, minutes(time).unwrap()).map(|(i, m)| (i, hhmm(m)));
+        assert_eq!(next("08:00"), until(2, "09:00"));
+        assert_eq!(next("18:00"), until(1, "22:00"));
+        assert_eq!(next_start(&[], 0), None);
 
         assert_eq!(minutes("8:05"), Some(485));
         assert_eq!(minutes("22:00:00"), Some(1320));

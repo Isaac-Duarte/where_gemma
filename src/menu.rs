@@ -10,33 +10,65 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
-use gpui_kit::component::separator::Separator;
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
-};
+use gpui_kit::component::button::{Button, ButtonGroup};
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
 
 use crate::config::{self, Effort};
+use crate::notice::{self, Tone};
 use crate::outputs::{self, Output};
 use crate::power::Mode;
 use crate::theme::{self, Palette, palette};
-use crate::{Core, launcher, settings, tray};
+use crate::{Core, launcher, schedule, settings, tray};
 
-actions!(tray_menu, [Next, Prev, Close]);
+actions!(tray_menu, [NextRow, PrevRow, Left, Right, Close]);
 const CONTEXT: &str = "TrayMenu";
-const WIDTH: f32 = 320.;
+const WIDTH: f32 = 304.;
 /// Between the panel and the bar or screen edge.
 const GAP: f32 = 6.;
+/// Of an output's height, what a bar may take; the menu is never taller than the rest.
+// shortcut: the bar's real height isn't known here; raise this if a taller one cuts the menu off.
+const BAR_ROOM: f32 = 64.;
+
+/// The rows the keys move between, top to bottom.
+const SEARCH: usize = 0;
+const PAUSE: usize = 1;
+const SNOOZE: usize = 2;
+const EFFORT: usize = 3;
+/// "Use schedule", there while a pick overrides a block.
+const LINK: usize = 4;
+const SETTINGS: usize = 5;
+const QUIT: usize = 6;
+/// Places in each row.
+const PLACES: [usize; 7] = [1, 1, 3, 3, 1, 1, 1];
+/// Minutes, what the button says, and what it is called.
+const SNOOZES: [(u64, &str, &str); 3] = [
+    (30, "30 min", "Snooze for 30 minutes"),
+    (60, "1 h", "Snooze for 1 hour"),
+    (180, "3 h", "Snooze for 3 hours"),
+];
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys(["down", "right", "tab"].map(|key| KeyBinding::new(key, Next, Some(CONTEXT))));
-    cx.bind_keys(["up", "left", "shift-tab"].map(|key| KeyBinding::new(key, Prev, Some(CONTEXT))));
-    cx.bind_keys([KeyBinding::new("escape", Close, Some(CONTEXT))]);
+    cx.bind_keys(["down", "tab"].map(|key| KeyBinding::new(key, NextRow, Some(CONTEXT))));
+    cx.bind_keys(["up", "shift-tab"].map(|key| KeyBinding::new(key, PrevRow, Some(CONTEXT))));
+    cx.bind_keys([
+        KeyBinding::new("left", Left, Some(CONTEXT)),
+        KeyBinding::new("right", Right, Some(CONTEXT)),
+        KeyBinding::new("escape", Close, Some(CONTEXT)),
+    ]);
+}
+
+/// The row below `row`, or above it, going around; past the link while there is none.
+fn step(row: usize, down: bool, link: bool) -> usize {
+    let next = (row + if down { 1 } else { PLACES.len() - 1 }) % PLACES.len();
+    if next == LINK && !link {
+        step(next, down, link)
+    } else {
+        next
+    }
 }
 
 struct OpenMenu(AnyWindowHandle);
@@ -74,6 +106,7 @@ fn open(core: Arc<Core>, at: (i32, i32), cx: &mut App) -> Result<()> {
         .into_iter()
         .find(|d| d.uuid().is_ok_and(|id| id == uuid))
         .with_context(|| format!("gpui has no display {}", output.name))?;
+    let height = output.height as f32;
     let edge = if bottom { Anchor::BOTTOM } else { Anchor::TOP };
     let options = WindowOptions {
         kind: WindowKind::LayerShell(LayerShellOptions {
@@ -99,7 +132,7 @@ fn open(core: Arc<Core>, at: (i32, i32), cx: &mut App) -> Result<()> {
     // Not `gpui_kit::open_window`: its Root frames the window and paints it, all screen of it.
     let handle = cx.open_window(options, |window, cx| {
         theme::follow(window, cx);
-        cx.new(|cx| Menu::new(core, left, bottom, window, cx))
+        cx.new(|cx| Menu::new(core, left, bottom, height, window, cx))
     })?;
     cx.set_global(OpenMenu(handle.into()));
     Ok(())
@@ -127,6 +160,12 @@ struct Menu {
     /// The panel's left edge.
     left: f32,
     bottom: bool,
+    /// The panel's greatest height.
+    max_height: f32,
+    /// How many files are searchable, counted once as the menu opens.
+    files: Option<usize>,
+    /// One handle per place in each row.
+    rows: [Vec<FocusHandle>; 7],
     focus: FocusHandle,
     _blur: Subscription,
     _ticker: Task<()>,
@@ -137,69 +176,265 @@ impl Menu {
         core: Arc<Core>,
         left: f32,
         bottom: bool,
+        height: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        let rows = PLACES.map(|places| (0..places).map(|_| cx.focus_handle()).collect::<Vec<_>>());
+        window.focus(&rows[SEARCH][0], cx);
         let blur = cx.observe_window_activation(window, |_, window, _| {
             if !window.is_window_active() {
                 window.remove_window();
             }
         });
+        let store = core.store.clone();
+        let count = cx
+            .background_executor()
+            .spawn(async move { store.file_count(&store.conn()?, None) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(files) = count.await {
+                let _ = this.update(cx, |this: &mut Self, cx| {
+                    this.files = Some(files);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         tray::refresh();
         Self {
             _ticker: launcher::watch_status(core.clone(), cx),
             core,
             left,
             bottom,
-            focus,
+            max_height: height - BAR_ROOM - 2. * GAP,
+            files: None,
+            rows,
+            focus: cx.focus_handle(),
             _blur: blur,
         }
     }
 
-    fn effort(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pick = cx.listener(|this, &effort: &Effort, _, cx| {
-            // During a schedule block the pick is only until it ends, so nothing to save.
-            if this.core.control.pick_effort(effort)
-                && let Err(e) = config::save_key("effort", effort.name())
-            {
-                eprintln!("where-gemma: effort not saved: {e:#}");
-            }
-            tray::refresh();
-            cx.notify();
-        });
+    /// The row and place in it that has the keys.
+    fn at(&self, window: &Window) -> Option<(usize, usize)> {
+        self.rows.iter().enumerate().find_map(|(row, places)| {
+            let place = places.iter().position(|f| f.is_focused(window))?;
+            Some((row, place))
+        })
+    }
+
+    fn move_row(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let status = self.core.control.status();
+        let link = status.scheduled.is_some_and(|b| b.overridden);
+        let row = self
+            .at(window)
+            .map_or(SEARCH, |(row, _)| step(row, down, link));
+        // The effort row starts on the level in force.
         let shown = self.core.control.shown_effort();
-        row("Effort").child(effort_buttons(shown, palette(cx), pick))
+        let place = match row {
+            EFFORT => Effort::ALL.iter().position(|&e| Some(e) == shown),
+            _ => None,
+        };
+        window.focus(&self.rows[row][place.unwrap_or(0)], cx);
+        cx.notify();
     }
 
-    /// Pauses that end by themselves; picking one closes the menu, like Pause.
-    fn snooze(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pick = cx.listener(|this, &minutes: &u64, window, _| {
-            this.core.control.snooze(Duration::from_secs(minutes * 60));
-            tray::refresh();
-            window.remove_window();
+    fn move_place(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((row, place)) = self.at(window) {
+            let next = if right {
+                (place + 1).min(PLACES[row] - 1)
+            } else {
+                place.saturating_sub(1)
+            };
+            window.focus(&self.rows[row][next], cx);
+            cx.notify();
+        }
+    }
+
+    /// The menu stays open, so that the header shows what came of it.
+    fn changed(&self, cx: &mut Context<Self>) {
+        tray::refresh();
+        cx.notify();
+    }
+
+    fn header(&self, p: Palette) -> Div {
+        let limits = config::get().limits();
+        let header = notice::header(
+            &self.core.control.status(),
+            self.core.control.effort(),
+            self.core.model_missing,
+            self.files,
+            // Past the level that paused it by the same margin `power::next` asks.
+            limits.pause_below + 5.,
+        );
+        let (bg, fg) = match header.tone {
+            Tone::Plain => (p.well, p.ink),
+            Tone::Warn => (p.warn_bg, p.warn),
+            Tone::Error => (p.error_bg, p.error),
+        };
+        let glyph = match (header.progress, header.icon) {
+            (Some(percent), _) => Some(theme::ring(percent, 32., p).into_any_element()),
+            (None, Some(icon)) => Some(theme::icon(icon).size(px(32.)).into_any_element()),
+            (None, None) => None,
+        };
+        h_flex()
+            .flex_none()
+            .gap_3()
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(bg)
+            .text_color(fg)
+            .children(glyph.map(|glyph| div().flex_none().child(glyph)))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(header.title))
+                    .child(div().text_size(px(12.)).child(header.detail)),
+            )
+    }
+
+    /// A full-width row: what it does, and a hint at the far end.
+    fn row(&self, row: usize, label: &'static str, p: Palette) -> Stateful<Div> {
+        h_flex()
+            .id(("row", row))
+            .role(Role::Button)
+            .aria_label(label)
+            .track_focus(&self.rows[row][0])
+            .flex_none()
+            .h(px(36.))
+            .px(px(10.))
+            .justify_between()
+            .rounded(px(theme::RADIUS_ROW))
+            .hover(|s| s.bg(p.chip))
+            .focus(|s| s.bg(p.chip))
+            .child(label)
+    }
+
+    fn pause(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let status = self.core.control.status();
+        let held = matches!(
+            status.mode,
+            Mode::UserPaused | Mode::Snoozed | Mode::ScheduledOff
+        );
+        let label = if held {
+            "Resume indexing"
+        } else {
+            "Pause indexing"
+        };
+        // Resuming during an off block runs it until the block ends.
+        let until = status
+            .scheduled
+            .filter(|_| held && self.core.control.shown_effort().is_none())
+            .map(|b| format!("until {}", schedule::clock(b.until)));
+        self.row(PAUSE, label, p)
+            .children(until.map(|until| hint(until, p)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.core.control.set_user_paused(!held);
+                this.changed(cx);
+            }))
+    }
+
+    /// Pauses that end by themselves.
+    fn snooze(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let choices = SNOOZES
+            .iter()
+            .enumerate()
+            .map(|(i, &(minutes, label, name))| {
+                theme::segment(("snooze", i), label, false, p)
+                    .aria_label(name)
+                    .track_focus(&self.rows[SNOOZE][i])
+                    .w(px(60.))
+                    .hover(|s| s.bg(p.surface))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.core.control.snooze(Duration::from_secs(minutes * 60));
+                        this.changed(cx);
+                    }))
+            });
+        h_flex()
+            .flex_none()
+            .h(px(36.))
+            .pl(px(10.))
+            .pr_1()
+            .justify_between()
+            .child("Snooze")
+            .child(theme::track(p).children(choices))
+    }
+
+    fn effort(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let status = self.core.control.status();
+        let label = status.scheduled.map_or_else(
+            || "Indexing effort".to_string(),
+            |b| format!("Effort until {}", schedule::clock(b.until)),
+        );
+        let shown = self.core.control.shown_effort();
+        let choices = Effort::ALL.into_iter().enumerate().map(|(i, effort)| {
+            theme::segment(
+                ("effort", i),
+                effort_label(effort),
+                shown == Some(effort),
+                p,
+            )
+            .track_focus(&self.rows[EFFORT][i])
+            .flex_1()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // During a schedule block the pick is only until it ends, so nothing to save.
+                if this.core.control.pick_effort(effort)
+                    && let Err(e) = config::save_key("effort", effort.name())
+                {
+                    eprintln!("where-gemma: effort not saved: {e:#}");
+                }
+                this.changed(cx);
+            }))
         });
-        let lengths = [(30, "30 min"), (60, "1 h"), (180, "3 h")];
-        row("Snooze").child(segmented("snooze", lengths, None, palette(cx), pick))
+        let next = self
+            .core
+            .control
+            .next_block()
+            .map(|(at, effort)| (schedule::show(at), effort));
+        let caption = notice::caption(&status, self.core.control.normal_effort(), next);
+        let link = status.scheduled.is_some_and(|b| b.overridden).then(|| {
+            div()
+                .id("use-schedule")
+                .role(Role::Button)
+                .aria_label("Use schedule")
+                .track_focus(&self.rows[LINK][0])
+                .flex_none()
+                .px_1()
+                .rounded(px(4.))
+                .underline()
+                .text_color(p.ink)
+                .hover(|s| s.bg(p.chip))
+                .focus(|s| s.bg(p.chip))
+                .child("Use schedule")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.core.control.use_schedule();
+                    // The link goes away; leave the keys on the row it was under.
+                    window.focus(&this.rows[EFFORT][0], cx);
+                    this.changed(cx);
+                }))
+        });
+        v_flex()
+            .flex_none()
+            .px(px(10.))
+            .py_2()
+            .gap(px(6.))
+            .border_t_1()
+            .border_b_1()
+            .border_color(p.line)
+            .child(hint(label, p))
+            .child(theme::track(p).children(choices))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .child(hint(caption, p))
+                    .children(link.map(|link| link.text_size(px(12.)))),
+            )
     }
+}
 
-    fn plugged_in_only(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = "Only when plugged in";
-        row(label).child(
-            Switch::new("plugged-in-only")
-                .checked(self.core.control.plugged_in_only())
-                .accessibility_label(label)
-                .on_click(cx.listener(|this, &on: &bool, _, cx| {
-                    this.core.control.set_plugged_in_only(on);
-                    if let Err(e) = config::save_key("plugged_in_only", on) {
-                        eprintln!("where-gemma: plugged_in_only not saved: {e:#}");
-                    }
-                    tray::refresh();
-                    cx.notify();
-                })),
-        )
-    }
+fn hint(text: String, p: Palette) -> Div {
+    div().text_size(px(12.)).text_color(p.ink3).child(text)
 }
 
 pub fn effort_label(effort: Effort) -> &'static str {
@@ -240,45 +475,58 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
     ButtonGroup::new(id).outline().small().children(buttons)
 }
 
-/// A labelled control.
-fn row(label: &'static str) -> Div {
-    h_flex()
-        .px_3()
-        .py_1()
-        .items_center()
-        .justify_between()
-        .child(label)
-}
-
-/// A full-width row.
-fn item(id: &'static str, icon: IconName, label: &'static str, p: Palette) -> Button {
-    Button::new(id).ghost().w_full().child(
-        h_flex()
-            .w_full()
-            .gap_3()
-            .items_center()
-            .child(Icon::new(icon).text_color(p.ink3))
-            .child(label),
-    )
+/// What a level does.
+pub fn effort_text(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => "Long rests, small batches.",
+        Effort::Medium => "Rests as long as it works.",
+        Effort::High => "No rests: fastest, warmest.",
+    }
 }
 
 impl Render for Menu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (left, bottom) = (self.left, self.bottom);
-        let mode = self.core.control.status().mode;
-        let paused = matches!(mode, Mode::UserPaused | Mode::Snoozed | Mode::ScheduledOff);
-        let (pause_icon, pause_label) = if paused {
-            (IconName::Play, "Resume indexing")
-        } else {
-            (IconName::Pause, "Pause indexing")
-        };
-        let separator = || Separator::horizontal().my_1();
         let p = palette(cx);
-
+        let body = v_flex()
+            .id("body")
+            .flex_1()
+            .min_h_0()
+            .gap_0p5()
+            // Only where an output is shorter than the menu: the header stays.
+            .overflow_y_scroll()
+            .child(
+                self.row(SEARCH, "Search files", p)
+                    .child(
+                        div()
+                            .font_family(theme::MONO)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(11.))
+                            .child("Ctrl Space"),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.remove_window();
+                        launcher::show(this.core.clone(), cx);
+                    })),
+            )
+            .child(self.pause(p, cx))
+            .child(self.snooze(p, cx))
+            .child(self.effort(p, cx))
+            .child(self.row(SETTINGS, "Settings…", p).on_click(cx.listener(
+                |this, _, window, cx| {
+                    window.remove_window();
+                    settings::show(this.core.clone(), cx);
+                },
+            )))
+            .child(
+                self.row(QUIT, "Quit where-gemma", p)
+                    .on_click(|_, _, cx| cx.quit()),
+            );
         let panel = v_flex()
             .absolute()
             .left(px(left))
             .w(px(WIDTH))
+            .max_h(px(self.max_height))
             .map(|panel| {
                 if bottom {
                     panel.bottom(px(GAP))
@@ -286,7 +534,7 @@ impl Render for Menu {
                     panel.top(px(GAP))
                 }
             })
-            .p_1p5()
+            .p(px(6.))
             .gap_0p5()
             .bg(p.surface)
             .border_1()
@@ -295,63 +543,24 @@ impl Render for Menu {
             .shadow_lg()
             .occlude()
             .on_mouse_down_out(|_, window, _| window.remove_window())
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_xs()
-                    .text_color(p.ink3)
-                    .child(theme::status_row(
-                        self.core.status_line(),
-                        self.core.control.status().progress(),
-                        p,
-                    )),
-            )
-            .child(separator())
-            .child(
-                item("search", IconName::Search, "Search", p).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        window.remove_window();
-                        launcher::show(this.core.clone(), cx);
-                    },
-                )),
-            )
-            .child(
-                item("pause", pause_icon, pause_label, p).on_click(cx.listener(
-                    move |this, _, window, _| {
-                        this.core.control.set_user_paused(!paused);
-                        tray::refresh();
-                        window.remove_window();
-                    },
-                )),
-            )
-            .child(self.snooze(cx))
-            .child(self.effort(cx))
-            .when_some(self.core.schedule_note(), |panel, note| {
-                panel.child(div().px_3().text_xs().text_color(p.ink3).child(note))
-            })
-            .child(self.plugged_in_only(cx))
-            .child(
-                item("settings", IconName::Settings, "Settings…", p).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        window.remove_window();
-                        settings::show(this.core.clone(), cx);
-                    },
-                )),
-            )
-            .child(separator())
-            .child(item("quit", IconName::Close, "Quit", p).on_click(|_, _, cx| cx.quit()));
+            .child(self.header(p))
+            .child(body);
 
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &Next, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &Prev, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &NextRow, window, cx| this.move_row(true, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &PrevRow, window, cx| this.move_row(false, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Left, window, cx| this.move_place(false, window, cx)))
+            .on_action(cx.listener(|this, _: &Right, window, cx| this.move_place(true, window, cx)))
             .on_action(cx.listener(|_, _: &Close, window, _| window.remove_window()))
             .size_full()
             // No Root here to set these.
             .font_family(cx.theme().font_family.clone())
-            .text_sm()
+            .text_size(px(14.))
+            .line_height(px(20.))
             .text_color(p.ink)
             .child(panel)
     }
@@ -360,7 +569,16 @@ impl Render for Menu {
 #[cfg(test)]
 mod tests {
     // Not `*`: gpui's own `test` attribute would come with it.
-    use super::{GAP, Output, WIDTH, locate};
+    use super::{EFFORT, GAP, LINK, Output, QUIT, SEARCH, SETTINGS, WIDTH, locate, step};
+
+    #[test]
+    fn keys_go_around_the_rows_past_a_link_that_is_not_there() {
+        assert_eq!(step(EFFORT, true, true), LINK);
+        assert_eq!(step(EFFORT, true, false), SETTINGS);
+        assert_eq!(step(SETTINGS, false, false), EFFORT);
+        assert_eq!(step(QUIT, true, false), SEARCH);
+        assert_eq!(step(SEARCH, false, false), QUIT);
+    }
 
     #[test]
     fn menu_opens_under_the_click_on_its_output() {

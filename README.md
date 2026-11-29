@@ -73,10 +73,12 @@ yourself as before.
 **Tray:** the tooltip shows the indexing state (Full / Light on battery / Paused on battery / Paused
 until plugged in / Off until 18:00 (schedule) / Snoozed until 18:30 / Paused, and progress with the
 time left). A left-click opens the launcher; a right-click opens the app's own menu under the icon:
-that state (with a progress ring), Search, Pause/Resume indexing, Snooze (30 min / 1 h / 3 h),
-Effort (Low / Medium / High), Only when plugged in, Settings… and Quit. `↑/↓` or `Tab` move, `Enter`
-picks; `Esc`, a click elsewhere off the bar or a second right-click closes it. The icon stays
-Active: bars like Waybar hide Passive items entirely, which would leave no way to pause or quit.
+the state in large type, Search, Pause/Resume indexing, Snooze (30 min / 1 h / 3 h), Effort (Low /
+Medium / High, with a line saying what a pick does now, and **Use schedule** to undo one made during
+a block), Settings… and Quit. Pause, snooze and effort keep the menu open. `↑/↓` or `Tab` move between
+rows, `←/→` within Snooze and Effort, `Enter` picks; `Esc`, a click elsewhere off the bar or a second
+right-click closes it. The icon stays Active: bars like Waybar hide Passive items entirely, which
+would leave no way to pause or quit.
 
 **Settings:** the tray menu's **Settings…** opens a window with the tabs **Folders** (folders,
 exclusions), **Indexing** (effort; when to index: plugged in only and the schedule; battery levels)
@@ -113,8 +115,7 @@ as the call took, and low three times as long (at most 60 s at once), also sendi
 batches; high never rests. Searches and `eval` are always full speed. Change it in the tray
 menu, which applies at once, or in Settings.
 
-**Only when plugged in** (`plugged_in_only`, off by default; a switch in the tray menu and in
-Settings) indexes nothing at all on battery. Files changed meanwhile are picked up on AC, and
+**Only when plugged in** (`plugged_in_only`, off by default; a switch in Settings) indexes nothing at all on battery. Files changed meanwhile are picked up on AC, and
 searching works either way.
 
 **Snooze** (tray menu) pauses indexing for 30 minutes, 1 or 3 hours, then resumes by itself;
