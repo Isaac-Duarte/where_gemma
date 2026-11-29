@@ -105,6 +105,21 @@ impl Launcher {
             })
     }
 
+    fn click_notice(&mut self, click: Click, window: &mut Window, cx: &mut Context<Self>) {
+        match click {
+            Click::Nothing => {}
+            Click::Resume => {
+                self.core.control.set_user_paused(false);
+                tray::refresh();
+                cx.notify();
+            }
+            Click::Settings(tab) => {
+                close(window, cx);
+                settings_window::show_tab(self.core.clone(), tab, cx);
+            }
+        }
+    }
+
     /// The collapsed bar's state chip.
     fn status_chip(&self, notice: Notice, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette(cx);
@@ -113,34 +128,38 @@ impl Launcher {
             Tone::Warn => (p.warn_bg, p.warn),
             Tone::Error => (p.error_bg, p.error),
         };
-        let click = notice.click;
+        let icon = glyph(&notice, fg, p);
+        let Notice {
+            chip: text,
+            foot,
+            click,
+            ..
+        } = notice;
+        let icon_only = text.is_empty();
         h_flex()
             .id("status")
             .flex_none()
             .h(px(36.))
-            .px_3()
-            .gap_2()
             .items_center()
             .rounded(px(RADIUS_ROW))
-            .bg(bg)
-            .text_color(fg)
-            .text_size(px(13.))
-            .font_weight(FontWeight::MEDIUM)
-            .children(glyph(&notice, fg, p))
-            .child(notice.chip)
+            .when(icon_only, |chip| {
+                chip.w(px(36.))
+                    .justify_center()
+                    .aria_label(foot)
+                    .hover(move |chip| chip.bg(p.chip))
+            })
+            .when(!icon_only, |chip| {
+                chip.px_3()
+                    .gap_2()
+                    .bg(bg)
+                    .text_color(fg)
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .children(icon)
+            .when(!icon_only, |chip| chip.child(text))
             .when(click != Click::Nothing, |chip| chip.role(Role::Button))
-            .on_click(cx.listener(move |this, _, window, cx| match click {
-                Click::Nothing => {}
-                Click::Resume => {
-                    this.core.control.set_user_paused(false);
-                    tray::refresh();
-                    cx.notify();
-                }
-                Click::Settings(tab) => {
-                    close(window, cx);
-                    settings_window::show_tab(this.core.clone(), tab, cx);
-                }
-            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.click_notice(click, window, cx)))
     }
 
     fn banner(&self, trouble: &Trouble, cx: &mut Context<Self>) -> Div {
@@ -450,12 +469,34 @@ impl Launcher {
                 .when(!app, |bar| bar.child(key("Ctrl ↵", "Show folder".into())));
         }
         let status = self.notice().map(|n| {
+            let icon = glyph(&n, p.ink3, p);
+            let Notice {
+                chip, foot, click, ..
+            } = n;
+            let icon_only = chip.is_empty();
             h_flex()
+                .id("footer-status")
                 .min_w_0()
                 .gap_2()
                 .items_center()
-                .children(glyph(&n, p.ink3, p))
-                .child(div().min_w_0().truncate().child(n.foot))
+                .when(icon_only, |el| {
+                    el.h(px(24.))
+                        .w(px(24.))
+                        .justify_center()
+                        .rounded(px(4.))
+                        .aria_label(foot.clone())
+                        .when(click != Click::Nothing, |el| {
+                            el.role(Role::Button)
+                                .hover(move |el| el.bg(p.chip))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.click_notice(click, window, cx)
+                                }))
+                        })
+                })
+                .children(icon)
+                .when(!icon_only, |el| {
+                    el.child(div().min_w_0().truncate().child(foot))
+                })
         });
         let app = self.apps.get(self.selected);
         let selected = self.hit(self.selected);
@@ -556,9 +597,10 @@ impl Launcher {
             .children(self.trouble.as_ref().map(|t| self.banner(t, cx)))
             .child(panes)
             // With nothing found and nothing to report, there is no footer to fill.
-            .when(!nothing || self.notice().is_some(), |results| {
-                results.child(self.footer(cx))
-            })
+            .when(
+                !nothing || self.notice().is_some_and(|n| !n.chip.is_empty()),
+                |results| results.child(self.footer(cx)),
+            )
     }
 
     fn first_run(&self, cx: &mut Context<Self>) -> Div {

@@ -82,7 +82,7 @@ pub fn notice(s: &Status, effort: Effort, model_missing: bool) -> Option<Notice>
         }
         Mode::Unplugged => {
             return held(
-                "Paused on battery".into(),
+                String::new(),
                 "Paused on battery · starts when plugged in".into(),
                 Tone::Warn,
                 IconName::Plug,
@@ -368,8 +368,8 @@ mod tests {
             both("Paused · battery 17%", "Paused · battery 17%")
         );
         assert_eq!(
-            said(status(Mode::Unplugged, 0, 0)).1,
-            "Paused on battery · starts when plugged in"
+            said(status(Mode::Unplugged, 0, 0)),
+            both("", "Paused on battery · starts when plugged in")
         );
         // Pausing outranks waiting for the GPU, which outranks progress.
         let waiting = |mode| Status {
