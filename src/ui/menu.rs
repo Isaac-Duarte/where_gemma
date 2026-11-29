@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
 
-use crate::Core;
+use crate::app::Core;
 use crate::config::power::Mode;
 use crate::config::schedule;
 use crate::config::{self, Effort};
@@ -144,7 +144,7 @@ fn open(core: Arc<Core>, outputs: &[Output], at: (i32, i32), cx: &mut App) -> Re
         ))),
         titlebar: None,
         window_background: WindowBackgroundAppearance::Transparent,
-        app_id: Some(crate::APP_ID.into()),
+        app_id: Some(crate::app::APP_ID.into()),
         is_resizable: false,
         ..Default::default()
     };

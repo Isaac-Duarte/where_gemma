@@ -4,3 +4,4 @@ pub mod open;
 pub mod outputs;
 pub mod shortcut;
 pub mod tray;
+pub mod upower;

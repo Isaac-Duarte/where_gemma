@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 
-use crate::Core;
+use crate::app::Core;
 use crate::index::indexer;
 
 pub fn run(dir: &Path) -> Result<()> {

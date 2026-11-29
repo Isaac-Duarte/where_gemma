@@ -8,7 +8,7 @@ use async_channel::{Receiver, Sender};
 use futures_lite::{StreamExt as _, future};
 use zbus::object_server::SignalEmitter;
 
-use crate::{APP_ID, Cmd, Core};
+use crate::app::{APP_ID, Cmd, Core};
 
 const PATH: &str = "/StatusNotifierItem";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";

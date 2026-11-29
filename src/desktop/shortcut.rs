@@ -8,7 +8,7 @@ use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use async_channel::Sender;
 use futures_lite::StreamExt as _;
 
-use crate::{APP_ID, Cmd};
+use crate::app::{APP_ID, Cmd};
 
 static BOUND: OnceLock<String> = OnceLock::new();
 

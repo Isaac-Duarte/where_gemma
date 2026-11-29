@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName;
 use crate::config::Effort;
 use crate::config::power::Mode;
 use crate::config::schedule;
-use crate::index::indexer::Status;
+use crate::index::control::Status;
 use crate::ui::menu::{effort_label, effort_text};
 use crate::ui::settings_window::{GENERAL_TAB, INDEXING_TAB};
 
@@ -131,7 +131,7 @@ pub fn notice(s: &Status, effort: Effort, model_missing: bool) -> Option<Notice>
     let (chip, foot) = match s.eta {
         Some(left) => (
             format!("{short} · {}", brief(left)),
-            format!("{name} · {}", crate::time_left(left)),
+            format!("{name} · {}", crate::app::time_left(left)),
         ),
         None => (short.into(), format!("{name} · estimating…")),
     };
@@ -173,7 +173,7 @@ pub fn header(
         progress: None,
     };
     let searchable = files.map_or_else(String::new, |n| {
-        format!("{} files searchable", crate::thousands(n))
+        format!("{} files searchable", crate::app::thousands(n))
     });
     let block = s.scheduled.map(|b| (b, schedule::clock(b.until)));
     if model_missing {
@@ -246,7 +246,7 @@ pub fn header(
     if progress.is_none() {
         return running("Up to date".into(), searchable, IconName::CircleCheck);
     }
-    let left = s.eta.map(crate::time_left);
+    let left = s.eta.map(crate::app::time_left);
     if block.is_some() {
         let detail = left.map_or_else(|| "Estimating time…".into(), capitalized);
         return running(
@@ -259,7 +259,10 @@ pub fn header(
         || "Indexing".into(),
         |left| format!("Indexing, {}", left.trim_end_matches(" left")),
     );
-    let (done, total) = (crate::thousands(s.done), crate::thousands(s.total));
+    let (done, total) = (
+        crate::app::thousands(s.done),
+        crate::app::thousands(s.total),
+    );
     running(
         title,
         format!("{done} of {total} files"),
@@ -314,7 +317,7 @@ mod tests {
 
     use super::*;
     use crate::config::power::Power;
-    use crate::index::indexer::Scheduled;
+    use crate::index::control::Scheduled;
 
     fn status(mode: Mode, done: usize, total: usize) -> Status {
         Status {
