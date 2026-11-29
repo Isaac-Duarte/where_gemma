@@ -34,6 +34,9 @@ const FIELD: &str = "Launcher > Input";
 
 const PANEL_W: f32 = 880.;
 const BAR_H: f32 = 60.;
+/// The least height that holds the field's right-click menu: Linux has no native popup, so
+/// gpui draws it inside the window.
+const MENU_H: f32 = 180.;
 const FULL_H: f32 = 560.;
 const FOOT_H: f32 = 44.;
 const LIST_W: f32 = 340.;
@@ -510,8 +513,14 @@ impl Launcher {
     /// Resizes the window in one step, between fixed heights. Animating it a frame at a time
     /// stalled part-open on a real Plasma session (fine in a nested KWin); don't reintroduce
     /// that untested on hardware.
-    fn fit_height(&mut self, body: Body, window: &mut Window) {
-        let to = panel_height(body);
+    fn fit_height(&mut self, body: Body, window: &mut Window, cx: &App) {
+        let mut to = panel_height(body);
+        // The field's popup has the focus, not the field: its right-click menu is open. A press
+        // on the field's frame also unfocuses the field, so that alone doesn't say.
+        let input = self.input.read(cx);
+        if input.has_selection_focus(window, cx) && !input.focus_handle(cx).is_focused(window) {
+            to = to.max(MENU_H);
+        }
         if self.height != to {
             self.height = to;
             window.resize(outer_size(to, true));

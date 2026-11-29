@@ -670,7 +670,7 @@ impl Render for Launcher {
         let p = palette(cx);
         let body = self.body(cx);
         self.expanded = body == Body::Results;
-        self.fit_height(body, window);
+        self.fit_height(body, window, cx);
         self.sync_placeholder(window, cx);
         self.request(window, cx);
         self.update_preview();
