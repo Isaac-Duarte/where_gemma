@@ -330,11 +330,11 @@ default app can't jump to a line), or are only shown in the file manager.
 
 ## Build
 
-lily comes from git (`Isaac-Duarte/aurora-lily`, branch `feat/embeddinggemma2`). To build against
+lily comes from git (`aurora-silicon/aurora-lily`); `Cargo.lock` pins the commit. To build against
 a local lily checkout instead, add a gitignored `.cargo/config.toml`:
 
 ```toml
-[patch."https://github.com/Isaac-Duarte/aurora-lily"]
+[patch."https://github.com/aurora-silicon/aurora-lily"]
 lily = { path = "/path/to/aurora-lily" }
 ```
 

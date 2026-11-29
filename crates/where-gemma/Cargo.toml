@@ -25,9 +25,9 @@ gpui-kit = "0.10"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 kamadak-exif = "0.6"
 # In-process EmbeddingGemma 2 on Vulkan. Cargo.lock pins the commit; to build against a local
-# lily checkout, add a `[patch."https://github.com/Isaac-Duarte/aurora-lily"]` entry to
+# lily checkout, add a `[patch."https://github.com/aurora-silicon/aurora-lily"]` entry to
 # .cargo/config.toml (gitignored).
-lily = { git = "https://github.com/Isaac-Duarte/aurora-lily", branch = "feat/embeddinggemma2" }
+lily = { git = "https://github.com/aurora-silicon/aurora-lily" }
 futures-lite = "2.6"
 ignore = "0.4.35"
 libc = "0.2.191"
