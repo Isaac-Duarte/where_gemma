@@ -7,6 +7,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
@@ -170,6 +171,17 @@ impl Menu {
         row("Effort").child(effort_buttons(self.core.control.shown_effort(), pick))
     }
 
+    /// Pauses that end by themselves; picking one closes the menu, like Pause.
+    fn snooze(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pick = cx.listener(|this, &minutes: &u64, window, _| {
+            this.core.control.snooze(Duration::from_secs(minutes * 60));
+            tray::refresh();
+            window.remove_window();
+        });
+        let lengths = [(30, "30 min"), (60, "1 h"), (180, "3 h")];
+        row("Snooze").child(segmented("snooze", lengths, None, pick))
+    }
+
     fn plugged_in_only(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let label = "Only when plugged in";
         row(label).child(
@@ -250,7 +262,7 @@ impl Render for Menu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (left, bottom) = (self.left, self.bottom);
         let mode = self.core.control.status().mode;
-        let paused = matches!(mode, Mode::UserPaused | Mode::ScheduledOff);
+        let paused = matches!(mode, Mode::UserPaused | Mode::Snoozed | Mode::ScheduledOff);
         let (pause_icon, pause_label) = if paused {
             (IconName::Play, "Resume indexing")
         } else {
@@ -301,6 +313,7 @@ impl Render for Menu {
                         window.remove_window();
                     },
                 )))
+                .child(self.snooze(cx))
                 .child(self.effort(cx))
                 .when_some(self.core.schedule_note(), |panel, note| {
                     panel.child(div().px_3().text_xs().text_color(muted()).child(note))

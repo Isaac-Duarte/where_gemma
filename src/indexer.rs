@@ -60,6 +60,8 @@ struct State {
     /// The block in force, as of the last look at the clock.
     block: Option<Scheduled>,
     over: Option<Override>,
+    // shortcut: in memory only, so a restart forgets it; store it if that bites.
+    snooze: Option<SystemTime>,
 }
 
 /// The schedule block in force.
@@ -83,8 +85,9 @@ struct Override {
 }
 
 impl State {
-    /// Finds the block in force at `now` and drops an override that has run out.
+    /// Finds the block in force at `now` and drops an override or snooze that has run out.
     fn settle(&mut self, now: SystemTime) {
+        self.snooze = self.snooze.filter(|until| now < *until);
         let found = schedule::current(&self.schedule, schedule::minute_of_day(now));
         self.over = self
             .over
@@ -134,6 +137,8 @@ pub struct Status {
     /// Waiting to try the GPU again.
     pub waiting: bool,
     pub scheduled: Option<Scheduled>,
+    /// When the snooze ends.
+    pub snoozed: Option<SystemTime>,
 }
 
 impl Status {
@@ -209,6 +214,7 @@ impl Default for Control {
                 schedule: Vec::new(),
                 block: None,
                 over: None,
+                snooze: None,
             }),
             tx,
             rx: Mutex::new(rx),
@@ -229,13 +235,16 @@ impl Control {
             eta: self.rate.lock().unwrap().left(done, total),
             waiting: self.waiting.load(Ordering::Relaxed),
             scheduled: s.block,
+            snoozed: s.snooze,
         }
     }
 
-    /// Pauses, or resumes: during a scheduled off block, resuming overrides it until it ends.
+    /// Pauses, or resumes, which also ends a snooze. During a scheduled off block, resuming
+    /// overrides it until it ends.
     pub fn set_user_paused(&self, paused: bool) {
         self.update(|s| {
             s.user_paused = paused;
+            s.snooze = None;
             if !paused && s.off() {
                 s.override_block(None);
             }
@@ -248,6 +257,16 @@ impl Control {
 
     pub fn set_limits(&self, limits: Limits) {
         self.update(|s| s.limits = limits);
+    }
+
+    /// Pauses for `long`, in place of any pause, rounded up to a whole minute: the clock is
+    /// looked at on those.
+    pub fn snooze(&self, long: Duration) {
+        let now = SystemTime::now();
+        self.update_at(now, |s| {
+            s.user_paused = false;
+            s.snooze = Some(schedule::whole_minute(now + long));
+        });
     }
 
     pub fn plugged_in_only(&self) -> bool {
@@ -364,8 +383,10 @@ impl Control {
             let slower = f64::from(effort.slowdown()) / f64::from(was.slowdown());
             self.rate.lock().unwrap().repace(slower);
         }
-        // The schedule only ever holds back: pausing and the battery come first.
+        // Pause and snooze come first, then the battery; the schedule only ever holds back.
         let mode = match power::next(s.mode, s.power, s.user_paused, s.limits) {
+            Mode::UserPaused => Mode::UserPaused,
+            _ if s.snooze.is_some() => Mode::Snoozed,
             m if m.runs() && s.off() => Mode::ScheduledOff,
             m => m,
         };
@@ -617,7 +638,8 @@ impl Indexer<'_> {
                     continue;
                 }
                 Mode::Light => {}
-                Mode::LowPaused | Mode::Unplugged | Mode::ScheduledOff | Mode::UserPaused => {
+                // Paused, whatever the reason.
+                _ => {
                     dirty.insert(path);
                     dirty.extend(rest);
                     break;
@@ -814,8 +836,8 @@ fn walk(dir: &Path, depth: Option<usize>, f: &mut dyn FnMut(&Path)) {
     }
 }
 
-/// Rechecks the wall clock each minute, so schedule blocks start and end on time, and soon after
-/// a suspend, which the sleep doesn't count.
+/// Rechecks the wall clock each minute, so snoozes and schedule blocks start and end on time, and
+/// soon after a suspend, which the sleep doesn't count.
 pub fn keep_time(ctl: Arc<Control>) {
     std::thread::Builder::new()
         .name("clock".into())
@@ -1150,5 +1172,36 @@ mod tests {
         assert_eq!(ctl.shown_effort(), Some(Low));
         ctl.set_schedule(Vec::new());
         assert!(ctl.pick_effort(High));
+    }
+
+    #[test]
+    fn a_snooze_pauses_until_its_minute_or_resume() {
+        let ctl = Control::default();
+        let half_hour = Duration::from_secs(30 * 60);
+        let before = SystemTime::now();
+        ctl.snooze(half_hour);
+        let until = ctl.status().snoozed.unwrap();
+        assert_eq!(until.duration_since(UNIX_EPOCH).unwrap().as_secs() % 60, 0);
+        assert!(until >= before + half_hour);
+        assert!(until <= SystemTime::now() + half_hour + Duration::from_secs(60));
+
+        // The battery and the schedule don't change what it shows; the clock ends it.
+        let unplugged = |s: &mut State| {
+            s.power.on_battery = true;
+            s.limits.plugged_in_only = true;
+        };
+        assert_eq!(ctl.update_at(before, unplugged), Mode::Snoozed);
+        assert_eq!(ctl.update_at(until, |_| {}), Mode::Unplugged);
+        assert_eq!(ctl.status().snoozed, None);
+
+        ctl.set_power(Power::default());
+        ctl.snooze(half_hour);
+        assert_eq!(ctl.mode(), Mode::Snoozed);
+        ctl.set_user_paused(false);
+        assert_eq!(ctl.mode(), Mode::Full, "Resume cancels it");
+        // A snooze replaces a pause, so it resumes by itself.
+        ctl.set_user_paused(true);
+        ctl.snooze(half_hour);
+        assert_eq!(ctl.update_at(until + half_hour, |_| {}), Mode::Full);
     }
 }

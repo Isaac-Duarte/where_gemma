@@ -42,6 +42,8 @@ pub enum Mode {
     ScheduledOff,
     /// The user paused indexing.
     UserPaused,
+    /// Paused for a while, by the user.
+    Snoozed,
 }
 
 impl Mode {

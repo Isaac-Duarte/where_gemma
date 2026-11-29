@@ -115,6 +115,10 @@ impl Core {
                 format!("Off until {} (schedule)", until.unwrap_or_default())
             }
             Mode::UserPaused => "Paused".into(),
+            Mode::Snoozed => {
+                let until = s.snoozed.map(schedule::clock);
+                format!("Snoozed until {}", until.unwrap_or_default())
+            }
         };
         if s.done < s.total {
             let count = format!("{} / {}", thousands(s.done), thousands(s.total));

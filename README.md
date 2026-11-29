@@ -64,13 +64,13 @@ it there, or later in System Settings → Keyboard → Shortcuts). It needs the 
 file; without it the shortcut is skipped and logged, and you can bind the `where-gemma` command
 yourself as before.
 
-**Tray:** the tooltip shows the indexing state (Full / Light on battery / Paused on battery /
-Paused until plugged in / Off until 18:00 (schedule) / Paused, and progress with the time left). A left-click opens the
-launcher; a right-click opens the app's own menu under the icon: that state (with a progress ring),
-Search, Pause/Resume indexing, Effort (Low / Medium / High), Only when plugged in, Settings… and
-Quit. `↑/↓` or `Tab` move, `Enter` picks; `Esc`, a click elsewhere off the bar or a second
-right-click closes it. The icon stays Active: bars like Waybar hide Passive items entirely, which
-would leave no way to pause or quit.
+**Tray:** the tooltip shows the indexing state (Full / Light on battery / Paused on battery / Paused
+until plugged in / Off until 18:00 (schedule) / Snoozed until 18:30 / Paused, and progress with the
+time left). A left-click opens the launcher; a right-click opens the app's own menu under the icon:
+that state (with a progress ring), Search, Pause/Resume indexing, Snooze (30 min / 1 h / 3 h),
+Effort (Low / Medium / High), Only when plugged in, Settings… and Quit. `↑/↓` or `Tab` move, `Enter`
+picks; `Esc`, a click elsewhere off the bar or a second right-click closes it. The icon stays
+Active: bars like Waybar hide Passive items entirely, which would leave no way to pause or quit.
 
 **Settings:** the tray menu's **Settings…** opens a window for the folders, exclusions, effort,
 battery settings, schedule, model and shortcut. Nothing changes until **Apply**, which takes effect at once
@@ -103,6 +103,10 @@ menu, which applies at once, or in Settings.
 **Only when plugged in** (`plugged_in_only`, off by default; a switch in the tray menu and in
 Settings) indexes nothing at all on battery. Files changed meanwhile are picked up on AC, and
 searching works either way.
+
+**Snooze** (tray menu) pauses indexing for 30 minutes, 1 or 3 hours, then resumes by itself;
+Resume ends it early. A restart forgets it. Pause and snooze come before the battery rules, those
+before the schedule, and the schedule before the normal `effort`.
 
 The **schedule** sets the effort, or turns indexing off, by time of day; outside its blocks
 `effort` applies, and where blocks overlap the first one wins. Edit it in Settings (one line per

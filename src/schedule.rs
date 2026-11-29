@@ -80,6 +80,13 @@ pub fn next_at(now: SystemTime, minute: u16) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64)
 }
 
+/// `at`, or the whole minute after it.
+pub fn whole_minute(at: SystemTime) -> SystemTime {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = since.as_secs() + u64::from(since.subsec_nanos() > 0);
+    UNIX_EPOCH + Duration::from_secs(secs.div_ceil(60) * 60)
+}
+
 /// `at` on the local clock, as "18:30".
 pub fn clock(at: SystemTime) -> String {
     hhmm(minute_of_day(at))
