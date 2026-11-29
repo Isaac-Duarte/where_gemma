@@ -202,6 +202,18 @@ impl Core {
         self.store.quick(&conn, &q, scope, &filter, results(scope))
     }
 
+    /// Name matches alone, without FTS5 or the model.
+    pub fn quick_names(&self, query: &str) -> Result<Vec<Hit>> {
+        let (scope, filter, q) = parse_query(query);
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.store.conn()?;
+        let q: String = q.chars().take(2000).collect();
+        self.store
+            .quick_names(&conn, &q, scope, &filter, results(scope))
+    }
+
     pub fn search(&self, query: &str) -> Result<Vec<Hit>> {
         let (scope, filter, q) = parse_query(query);
         if scope == Scope::Recent {
@@ -216,10 +228,22 @@ impl Core {
                 .filtered(&self.store.conn()?, scope, &filter, results(scope));
         }
         let q: String = q.chars().take(2000).collect();
-        let v = self
-            .embedder
-            .embed(vec![embed::query_prompt(&q, scope == Scope::Code)])?
-            .remove(0);
+        let prompt = embed::query_prompt(&q, scope == Scope::Code);
+        let v = if self.store.is_loaded() {
+            self.embedder.embed(vec![prompt])?.remove(0)
+        } else {
+            let (vecs, mem_res) = std::thread::scope(|s| {
+                let load = s.spawn(|| self.store.ensure_mem(&self.store.conn()?));
+                let vecs = self.embedder.embed(vec![prompt]);
+                let mem_res = load
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("index load failed")));
+                (vecs, mem_res)
+            });
+            let v = vecs?.remove(0);
+            mem_res?;
+            v
+        };
         self.store.search(
             &self.store.conn()?,
             &v,

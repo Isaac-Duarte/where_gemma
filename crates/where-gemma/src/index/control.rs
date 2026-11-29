@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Effort;
@@ -41,6 +41,8 @@ pub struct Control {
     // shortcut: a restart midway shows the ordinary status instead; store the fact if it matters.
     first_run: AtomicBool,
     state: Mutex<State>,
+    changed: Condvar,
+    wakers: Mutex<Vec<mpsc::Sender<()>>>,
     pub(super) tx: mpsc::Sender<Msg>,
     pub(super) rx: Mutex<mpsc::Receiver<Msg>>,
 }
@@ -216,6 +218,8 @@ impl Default for Control {
                 over: None,
                 snooze: None,
             }),
+            changed: Condvar::new(),
+            wakers: Mutex::new(Vec::new()),
             tx,
             rx: Mutex::new(rx),
         }
@@ -275,7 +279,26 @@ impl Control {
     }
 
     pub fn set_first_run(&self, first_run: bool) {
-        self.first_run.store(first_run, Ordering::Relaxed);
+        if self.first_run.swap(first_run, Ordering::Relaxed) != first_run {
+            crate::desktop::tray::refresh();
+        }
+    }
+
+    /// Registers a channel woken when indexing runnability or AC power changes.
+    pub fn wake_on_change(&self, tx: mpsc::Sender<()>) {
+        self.wakers.lock().unwrap().push(tx);
+    }
+
+    pub(super) fn set_waiting(&self, waiting: bool) {
+        if self.waiting.swap(waiting, Ordering::Relaxed) != waiting {
+            crate::desktop::tray::refresh();
+        }
+    }
+
+    pub(super) fn set_failed(&self, failed: bool) {
+        if self.failed.swap(failed, Ordering::Relaxed) != failed {
+            crate::desktop::tray::refresh();
+        }
     }
 
     /// Makes the indexer read the folders and exclusions again.
@@ -351,15 +374,15 @@ impl Control {
     /// Rests after a background model call that took `busy`, as the effort asks. A pause, another
     /// mode or another effort cuts it short.
     pub(super) fn rest(&self, busy: Duration) {
-        let now = || (self.mode(), self.effort());
-        let was = now();
+        let mut s = self.state.lock().unwrap();
+        let was = (s.mode, s.effective());
         let until = Instant::now() + was.1.rest(busy);
-        while now() == was {
+        while (s.mode, s.effective()) == was {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
-            std::thread::sleep(left.min(Duration::from_millis(250)));
+            s = self.changed.wait_timeout(s, left).unwrap().0;
         }
     }
 
@@ -367,19 +390,27 @@ impl Control {
     /// waiting or idle never counts.
     pub(super) fn begin(&self, total: usize) {
         *self.rate.lock().unwrap() = Rate::new(Instant::now());
-        self.done.store(0, Ordering::Relaxed);
-        self.total.store(total, Ordering::Relaxed);
+        let prev_done = self.done.swap(0, Ordering::Relaxed);
+        let prev_total = self.total.swap(total, Ordering::Relaxed);
+        if total > 0 || prev_done < prev_total {
+            crate::desktop::tray::refresh();
+        }
     }
 
     pub(super) fn step(&self) {
         self.rate.lock().unwrap().step(Instant::now());
-        self.done.fetch_add(1, Ordering::Relaxed);
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if done == self.total.load(Ordering::Relaxed) {
+            crate::desktop::tray::refresh();
+        }
     }
 
     /// Ends the pass, finished or cut short: nothing more is expected of it.
     pub(super) fn end(&self) {
         let done = self.done.load(Ordering::Relaxed);
-        self.total.store(done, Ordering::Relaxed);
+        if self.total.swap(done, Ordering::Relaxed) != done {
+            crate::desktop::tray::refresh();
+        }
     }
 
     pub(super) fn mode(&self) -> Mode {
@@ -391,45 +422,86 @@ impl Control {
     }
 
     fn update_at(&self, now: SystemTime, f: impl FnOnce(&mut State)) -> Mode {
-        let mut s = self.state.lock().unwrap();
-        let was = s.effective();
-        s.settle(now);
-        f(&mut s);
-        s.settle(now);
-        let effort = s.effective();
-        if effort != was {
-            let slower = f64::from(effort.slowdown()) / f64::from(was.slowdown());
-            self.rate.lock().unwrap().repace(slower);
-        }
-        // Pause and snooze come first, then the battery; the schedule only ever holds back.
-        let mode = match power::next(s.mode, s.power, s.user_paused, s.limits) {
-            Mode::UserPaused => Mode::UserPaused,
-            _ if s.snooze.is_some() => Mode::Snoozed,
-            m if m.runs() && s.off() => Mode::ScheduledOff,
-            m => m,
+        let (mode, wake_channels, refresh_tray) = {
+            let mut s = self.state.lock().unwrap();
+            let was = s.effective();
+            let prev_mode = s.mode;
+            let prev_battery = s.power.on_battery;
+            let prev_saver = s.power.saver;
+            let prev_pct = s.power.percent.round();
+            let prev_block = s.block;
+            let prev_snooze = s.snooze;
+            let prev_schedule_empty = s.schedule.is_empty();
+
+            s.settle(now);
+            f(&mut s);
+            s.settle(now);
+            let effort = s.effective();
+            if effort != was {
+                let slower = f64::from(effort.slowdown()) / f64::from(was.slowdown());
+                self.rate.lock().unwrap().repace(slower);
+            }
+            // Pause and snooze come first, then the battery; the schedule only ever holds back.
+            let mode = match power::next(s.mode, s.power, s.user_paused, s.limits) {
+                Mode::UserPaused => Mode::UserPaused,
+                _ if s.snooze.is_some() => Mode::Snoozed,
+                m if m.runs() && s.off() => Mode::ScheduledOff,
+                m => m,
+            };
+            if mode != s.mode {
+                eprintln!("where-gemma: indexing {:?} -> {mode:?}", s.mode);
+                s.mode = mode;
+                let _ = self.tx.send(None);
+            }
+            let notify_waiters = mode != prev_mode
+                || effort != was
+                || s.block != prev_block
+                || s.snooze != prev_snooze
+                || s.power.on_battery != prev_battery
+                || s.power.saver != prev_saver
+                || s.schedule.is_empty() != prev_schedule_empty;
+            if notify_waiters {
+                self.changed.notify_all();
+            }
+            let wake_channels = mode != prev_mode || s.power.on_battery != prev_battery;
+            let refresh_tray = notify_waiters
+                || (!mode.runs() && (s.power.percent.round() - prev_pct).abs() > f64::EPSILON);
+            (mode, wake_channels, refresh_tray)
         };
-        if mode != s.mode {
-            eprintln!("where-gemma: indexing {:?} -> {mode:?}", s.mode);
-            s.mode = mode;
-            let _ = self.tx.send(None);
+        if wake_channels {
+            self.wakers.lock().unwrap().retain(|tx| tx.send(()).is_ok());
+        }
+        if refresh_tray {
+            crate::desktop::tray::refresh();
         }
         mode
     }
 }
 
-/// Rechecks the wall clock each minute, so snoozes and schedule blocks start and end on time, and
-/// soon after a suspend, which the sleep doesn't count.
+/// Rechecks the wall clock each minute while a schedule or snooze is active, and sleeps until
+/// one is set otherwise.
 pub fn keep_time(ctl: Arc<Control>) {
     std::thread::Builder::new()
         .name("clock".into())
         .spawn(move || {
             loop {
-                let secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                std::thread::sleep(Duration::from_secs(60 - secs % 60));
-                ctl.tick();
+                let timed_out = {
+                    let mut s = ctl.state.lock().unwrap();
+                    while s.schedule.is_empty() && s.snooze.is_none() {
+                        s = ctl.changed.wait(s).unwrap();
+                    }
+                    let secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let wait = Duration::from_secs(60 - secs % 60);
+                    let (guard, res) = ctl.changed.wait_timeout(s, wait).unwrap();
+                    drop(guard);
+                    res.timed_out()
+                };
+                if timed_out {
+                    ctl.tick();
+                }
             }
         })
         .expect("spawn clock");

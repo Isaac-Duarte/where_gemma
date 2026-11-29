@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ mod worker;
 
 use worker::{Mode, Worker, run_oneshot};
 
-const WORKER_IDLE_REAP: Duration = Duration::from_secs(60);
+pub const WORKER_IDLE_REAP: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginInfo {
@@ -118,6 +119,7 @@ pub struct Registry {
     builtins: Vec<Box<dyn Provider>>,
     external: RwLock<Vec<Arc<ExternalPlugin>>>,
     dir: PathBuf,
+    reap_scheduled: AtomicBool,
 }
 
 impl Registry {
@@ -153,6 +155,7 @@ impl Registry {
             builtins: where_gemma_builtins::all(repo_env, browser_env),
             external: RwLock::new(Vec::new()),
             dir,
+            reap_scheduled: AtomicBool::new(false),
         };
         reg.reload();
         reg
@@ -364,6 +367,21 @@ impl Registry {
                 worker.reap_if_idle(WORKER_IDLE_REAP);
             }
         }
+    }
+
+    pub fn has_running_workers(&self) -> bool {
+        let plugins = self.external.read().unwrap().clone();
+        plugins
+            .iter()
+            .any(|p| p.worker.as_ref().is_some_and(Worker::is_running))
+    }
+
+    pub fn start_reaper(&self) -> bool {
+        !self.reap_scheduled.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn finish_reaper(&self) {
+        self.reap_scheduled.store(false, Ordering::Release);
     }
 }
 

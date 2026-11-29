@@ -109,7 +109,7 @@ pub fn spawn(core: Arc<Core>, tx: Sender<Cmd>) {
 }
 
 /// Registers with the watcher, again whenever it restarts, and signals a changed tooltip:
-/// checked every 5 s while indexing, else every 30 s.
+/// polled every 5 s only while actively indexing, and event-driven via [`refresh`] otherwise.
 async fn serve(core: Arc<Core>, tx: Sender<Cmd>) -> zbus::Result<()> {
     let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
     let item = Item {
@@ -131,20 +131,22 @@ async fn serve(core: Arc<Core>, tx: Sender<Cmd>) -> zbus::Result<()> {
     let mut line = description(&core);
     loop {
         let s = core.control.status();
-        let busy = s.done < s.total || !s.mode.runs();
-        // shortcut: mode changes from the power watcher show up within 30 s; push them from
-        // `Control` if that lag matters.
+        let active = s.done < s.total && s.mode.runs() && !s.waiting && !s.failed;
         let tick = async {
-            let timer = async_io::Timer::after(Duration::from_secs(if busy { 5 } else { 30 }));
-            future::or(
-                async {
-                    let _ = REFRESH.1.recv().await;
-                },
-                async {
-                    timer.await;
-                },
-            )
-            .await;
+            if active {
+                let timer = async_io::Timer::after(Duration::from_secs(5));
+                future::or(
+                    async {
+                        let _ = REFRESH.1.recv().await;
+                    },
+                    async {
+                        timer.await;
+                    },
+                )
+                .await;
+            } else {
+                let _ = REFRESH.1.recv().await;
+            }
             Some(None)
         };
         match future::or(async { owners.next().await.map(Some) }, tick).await {

@@ -240,14 +240,19 @@ struct Mem {
     scopes: Vec<Scope>,
     /// Each row's file's `dates::of_file`.
     dates: Vec<i64>,
-    vecs: Vec<f32>, // SHORT floats per row, renormalized
+    /// `max_abs / 127.0` of the normalized `SHORT`-d prefix; `0.0` marks an unembedded/zero row.
+    scales: Vec<f32>,
+    vecs: Vec<i8>, // SHORT bytes per row
 }
+
+type FacetCache = (Vec<PathBuf>, FilterFacets);
 
 pub struct Store {
     path: PathBuf,
-    mem: RwLock<Mem>,
-    /// `mem`'s length, read on the UI thread, which must not wait for the lock.
+    mem: RwLock<Option<Mem>>,
+    /// `mem`'s length (or SQLite `COUNT(*)` before `mem` loads), read on the UI thread, which must not wait for the lock.
     count: AtomicUsize,
+    facets: RwLock<Option<FacetCache>>,
     /// The model this process embeds with, if it could be identified.
     pub model: Option<Identity>,
 }
@@ -256,31 +261,59 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let store = Self {
             path: path.to_path_buf(),
-            mem: RwLock::default(),
+            mem: RwLock::new(None),
             count: AtomicUsize::new(0),
+            facets: RwLock::new(None),
             model: None,
         };
         let mut conn = store.conn()?;
         schema::migrate(&mut conn, path, &MIGRATIONS)?;
         reclassify(&conn)?;
-        let mut mem = Mem::default();
+        let count: usize = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
+        store.count.store(count, Ordering::Relaxed);
+        Ok(store)
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.mem.read().unwrap().is_some()
+    }
+
+    /// Loads the `i8`-quantized `SHORT`-d prefix index into RAM on demand.
+    pub fn ensure_mem(&self, conn: &Connection) -> Result<()> {
+        if self.is_loaded() {
+            return Ok(());
+        }
+        let mut guard = self.mem.write().unwrap();
+        if guard.is_some() {
+            return Ok(());
+        }
+        let n: usize = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
+        let mut mem = Mem {
+            ids: Vec::with_capacity(n),
+            scopes: Vec::with_capacity(n),
+            dates: Vec::with_capacity(n),
+            scales: Vec::with_capacity(n),
+            vecs: Vec::with_capacity(n * SHORT),
+        };
         let mut stmt = conn.prepare(
-            "SELECT c.id, f.code, c.vec, f.path, f.mtime
+            "SELECT c.id, f.code, substr(c.vec, 1, ?1), f.path, f.mtime
              FROM chunks c JOIN files f ON f.id = c.file_id",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([(SHORT * 4) as i64])?;
         while let Some(r) = rows.next()? {
             mem.ids.push(r.get(0)?);
             let file = PathBuf::from(r.get::<_, String>(3)?);
             mem.scopes.push(Scope::of(&file, r.get(1)?));
             mem.dates.push(dates::of_file(&file, r.get(4)?));
-            mem.vecs.extend(short(&from_blob(&r.get::<_, Vec<u8>>(2)?)));
+            let (scale, q) = quantize_short(r.get_ref(2)?.as_blob()?);
+            mem.scales.push(scale);
+            mem.vecs.extend_from_slice(&q);
         }
         drop(rows);
         drop(stmt);
-        store.count.store(mem.ids.len(), Ordering::Relaxed);
-        *store.mem.write().unwrap() = mem;
-        Ok(store)
+        self.count.store(mem.ids.len(), Ordering::Relaxed);
+        *guard = Some(mem);
+        Ok(())
     }
 
     /// Each thread opens its own connection; WAL lets search read while indexing writes.
@@ -321,7 +354,10 @@ impl Store {
         );
         if schema::adopt(&mut self.conn()?, model, &forget)? {
             eprintln!("where-gemma: the model changed: rebuilding the index");
-            self.mem.write().unwrap().vecs.fill(0.0);
+            if let Some(mem) = self.mem.write().unwrap().as_mut() {
+                mem.scales.fill(0.0);
+                mem.vecs.fill(0);
+            }
         }
         Ok(())
     }
@@ -365,6 +401,11 @@ impl Store {
         pieces: &[Piece],
         vecs: &[Vec<f32>],
     ) -> Result<()> {
+        let encoded: Vec<_> = vecs
+            .iter()
+            .map(|v| (to_blob(v), quantize_short_f32(v)))
+            .collect();
+        let mut mem = self.mem.write().unwrap();
         schema::same_model(conn, self.model.as_ref())?;
         let removed = self.remove_rows(conn, path)?;
         let tx = conn.transaction()?;
@@ -383,23 +424,33 @@ impl Store {
         {
             let mut ins =
                 tx.prepare("INSERT INTO chunks(file_id, loc, text, vec) VALUES (?1, ?2, ?3, ?4)")?;
-            for (p, v) in pieces.iter().zip(vecs) {
-                ins.execute(params![file_id, p.loc, p.text, to_blob(v)])?;
-                added.push((tx.last_insert_rowid(), short(v)));
+            for (p, (blob, q)) in pieces.iter().zip(encoded) {
+                ins.execute(params![file_id, p.loc, p.text, blob])?;
+                added.push((tx.last_insert_rowid(), q));
             }
         }
         tx.commit()?;
-        let mut mem = self.mem.write().unwrap();
-        mem.forget(&removed);
-        let own = Scope::of(path, code);
-        let date = dates::of_file(path, stamp.mtime);
-        for (id, v) in added {
-            mem.ids.push(id);
-            mem.scopes.push(own);
-            mem.dates.push(date);
-            mem.vecs.extend(v);
+        if let Some(mem) = mem.as_mut() {
+            mem.forget(&removed);
+            let own = Scope::of(path, code);
+            let date = dates::of_file(path, stamp.mtime);
+            for (id, (scale, v)) in added {
+                mem.ids.push(id);
+                mem.scopes.push(own);
+                mem.dates.push(date);
+                mem.scales.push(scale);
+                mem.vecs.extend_from_slice(&v);
+            }
+            self.count.store(mem.ids.len(), Ordering::Relaxed);
+        } else {
+            let prev = self.count.load(Ordering::Relaxed);
+            self.count.store(
+                prev.saturating_sub(removed.len()) + added.len(),
+                Ordering::Relaxed,
+            );
         }
-        self.count.store(mem.ids.len(), Ordering::Relaxed);
+        drop(mem);
+        *self.facets.write().unwrap() = None;
         Ok(())
     }
 
@@ -415,10 +466,20 @@ impl Store {
 
     /// Removes a file, or everything under a directory.
     pub fn remove(&self, conn: &Connection, path: &Path) -> Result<()> {
-        let removed = self.remove_rows(conn, path)?;
         let mut mem = self.mem.write().unwrap();
-        mem.forget(&removed);
-        self.count.store(mem.ids.len(), Ordering::Relaxed);
+        let removed = self.remove_rows(conn, path)?;
+        if let Some(mem) = mem.as_mut() {
+            mem.forget(&removed);
+            self.count.store(mem.ids.len(), Ordering::Relaxed);
+        } else {
+            let prev = self.count.load(Ordering::Relaxed);
+            self.count
+                .store(prev.saturating_sub(removed.len()), Ordering::Relaxed);
+        }
+        drop(mem);
+        if !removed.is_empty() {
+            *self.facets.write().unwrap() = None;
+        }
         Ok(())
     }
 
@@ -520,8 +581,38 @@ impl Store {
         Ok(Quick { names, words })
     }
 
+    /// Name matches alone, without running FTS5 or loading vectors.
+    pub fn quick_names(
+        &self,
+        conn: &Connection,
+        query: &str,
+        scope: Scope,
+        filter: &Filter,
+        k: usize,
+    ) -> Result<Vec<Hit>> {
+        let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
+        let mut first =
+            conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
+        Ok(named(conn, query, scope, filter)?
+            .into_iter()
+            .take(k)
+            .filter_map(|(file, _)| {
+                let id = first.query_row([file], |r| r.get(0)).ok()?;
+                let mut hit = chunk(&mut stmt, id)?.hit;
+                hit.loc.clear();
+                hit.score = date_score(filter, &hit);
+                Some(hit)
+            })
+            .collect())
+    }
+
     /// Collects common folders and extensions present in the index for value autofill.
     pub fn filter_facets(&self, conn: &Connection, roots: &[PathBuf]) -> Result<FilterFacets> {
+        if let Some((cached_roots, cached)) = self.facets.read().unwrap().as_ref()
+            && cached_roots.as_slice() == roots
+        {
+            return Ok(cached.clone());
+        }
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty());
@@ -561,7 +652,9 @@ impl Store {
         let mut folders: Vec<(String, usize)> = dir_counts.into_iter().collect();
         folders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         folders.truncate(80);
-        Ok(FilterFacets { folders, exts })
+        let out = FilterFacets { folders, exts };
+        *self.facets.write().unwrap() = Some((roots.to_vec(), out.clone()));
+        Ok(out)
     }
 
     /// Files matching `scope` and `filter`, newest first, without invoking the model.
@@ -681,7 +774,7 @@ impl Store {
         filter: &Filter,
     ) -> Result<Option<HashSet<i64>>> {
         if filter.is_empty() {
-            return Ok(self.ids_in(scope));
+            return self.ids_in(conn, scope);
         }
         let mut stmt = conn.prepare_cached(
             "SELECT c.id, f.path, f.mtime, f.code FROM chunks c JOIN files f ON f.id = c.file_id",
@@ -702,14 +795,30 @@ impl Store {
 
     /// The chunks of a media scope, for cuts that must be made among them: they are too few
     /// to survive a cut across the whole index. The other scopes are filtered after it.
-    fn ids_in(&self, scope: Scope) -> Option<HashSet<i64>> {
-        scope.is_media().then(|| {
-            let mem = self.mem.read().unwrap();
+    fn ids_in(&self, conn: &Connection, scope: Scope) -> Result<Option<HashSet<i64>>> {
+        if !scope.is_media() {
+            return Ok(None);
+        }
+        if let Some(mem) = self.mem.read().unwrap().as_ref() {
             let rows = mem.ids.iter().zip(&mem.scopes);
-            rows.filter(|(_, own)| **own == scope)
-                .map(|(id, _)| *id)
-                .collect()
-        })
+            return Ok(Some(
+                rows.filter(|(_, own)| **own == scope)
+                    .map(|(id, _)| *id)
+                    .collect(),
+            ));
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.id, f.path FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.code = 0",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut ids = HashSet::new();
+        while let Some(r) = rows.next()? {
+            let path = r.get_ref(1)?.as_str()?;
+            if Scope::of(Path::new(path), false) == scope {
+                ids.insert(r.get(0)?);
+            }
+        }
+        Ok(Some(ids))
     }
 
     /// Best chunk per file, best files first. `query_vec` is a full `DIMS` vector;
@@ -730,21 +839,23 @@ impl Store {
         k: usize,
     ) -> Result<Vec<Hit>> {
         schema::same_model(conn, self.model.as_ref())?;
-        let q = short(query_vec);
+        self.ensure_mem(conn)?;
+        let (q_scale, q_i8) = quantize_short_f32(query_vec);
         let within = self.allowed_ids(conn, scope, filter)?;
         // A long video is many chunks, so a long list needs a longer shortlist.
         let shortlist = SHORTLIST.max(4 * k);
         let mut ids: Vec<i64> = {
-            let mem = self.mem.read().unwrap();
+            let guard = self.mem.read().unwrap();
+            let mem = guard.as_ref().expect("ensure_mem populated mem");
             let mut scored: Vec<(f32, i64)> = mem
                 .vecs
                 .as_chunks::<SHORT>()
                 .0
                 .iter()
                 .enumerate()
-                .filter(|(i, v)| {
-                    // All zeros: not embedded (failed, or waiting for a rebuild).
-                    v.iter().any(|x| *x != 0.0)
+                .filter(|(i, _)| {
+                    // Zero scale: not embedded (failed, or waiting for a rebuild).
+                    mem.scales[*i] != 0.0
                         && scope.holds(mem.scopes[*i])
                         && within
                             .as_ref()
@@ -761,7 +872,8 @@ impl Store {
                     } else {
                         0.0
                     };
-                    (dot(&q, v) + date, mem.ids[i])
+                    let sim = dot_i8(&q_i8, v) as f32 * (q_scale * mem.scales[i]);
+                    (sim + date, mem.ids[i])
                 })
                 .collect();
             let n = scored.len().min(shortlist);
@@ -985,6 +1097,7 @@ impl Mem {
                 self.ids[keep] = self.ids[i];
                 self.scopes[keep] = self.scopes[i];
                 self.dates[keep] = self.dates[i];
+                self.scales[keep] = self.scales[i];
                 self.vecs
                     .copy_within(i * SHORT..(i + 1) * SHORT, keep * SHORT);
                 keep += 1;
@@ -993,6 +1106,7 @@ impl Mem {
         self.ids.truncate(keep);
         self.scopes.truncate(keep);
         self.dates.truncate(keep);
+        self.scales.truncate(keep);
         self.vecs.truncate(keep * SHORT);
     }
 }
@@ -1027,16 +1141,51 @@ fn chunk(stmt: &mut Statement, id: i64) -> Option<Chunk> {
 /// Moves rows between the document and `code:` indexes when the rule for a path changed
 /// (a repository's files used to count as documents). Vectors are kept.
 fn reclassify(conn: &Connection) -> Result<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut repo_cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut in_repo = |path: &Path| -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let mut chain = Vec::new();
+        let mut cur = Some(parent);
+        let mut found = false;
+        while let Some(dir) = cur {
+            if home.as_deref() == Some(dir) {
+                break;
+            }
+            if let Some(&cached) = repo_cache.get(dir) {
+                found = cached;
+                break;
+            }
+            chain.push(dir.to_path_buf());
+            if dir.join(".git").exists() {
+                found = true;
+                break;
+            }
+            cur = dir.parent();
+        }
+        for d in chain {
+            repo_cache.insert(d, found);
+        }
+        found
+    };
+
     let mut moved: Vec<(i64, bool)> = Vec::new();
     let mut stmt = conn.prepare("SELECT id, path, code FROM files")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let code = extract::in_code_index(Path::new(&row.get::<_, String>(1)?));
+        let raw: String = row.get(1)?;
+        let path = Path::new(&raw);
+        let code = extract::is_code(path) || in_repo(path);
         if code != row.get::<_, bool>(2)? {
             moved.push((row.get(0)?, code));
         }
     }
     drop(rows);
+    if moved.is_empty() {
+        return Ok(());
+    }
     let tx = conn.unchecked_transaction()?;
     for (id, code) in moved {
         tx.execute(
@@ -1129,10 +1278,44 @@ fn named(
     Ok(found.into_iter().map(|(_, id, path)| (id, path)).collect())
 }
 
-fn short(v: &[f32]) -> Vec<f32> {
-    let s = &v[..SHORT.min(v.len())];
-    let n = s.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
-    s.iter().map(|x| x / n).collect()
+fn quantize_short_f32(v: &[f32]) -> (f32, [i8; SHORT]) {
+    let n_dims = SHORT.min(v.len());
+    let norm = v[..n_dims].iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm == 0.0 || !norm.is_finite() {
+        return (0.0, [0; SHORT]);
+    }
+    let mut vals = [0.0f32; SHORT];
+    let mut max_abs = 0.0f32;
+    for (dst, &x) in vals.iter_mut().zip(&v[..n_dims]) {
+        let u = x / norm;
+        max_abs = max_abs.max(u.abs());
+        *dst = u;
+    }
+    if max_abs == 0.0 {
+        return (0.0, [0; SHORT]);
+    }
+    let scale = max_abs / 127.0;
+    let inv = 127.0 / max_abs;
+    let mut q = [0i8; SHORT];
+    for (dst, &u) in q.iter_mut().zip(&vals) {
+        *dst = (u * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+    (scale, q)
+}
+
+fn quantize_short(raw: &[u8]) -> (f32, [i8; SHORT]) {
+    let mut buf = [0.0f32; SHORT];
+    for (dst, chunk) in buf.iter_mut().zip(raw.as_chunks::<4>().0) {
+        *dst = f32::from_le_bytes(*chunk);
+    }
+    quantize_short_f32(&buf)
+}
+
+fn dot_i8(a: &[i8; SHORT], b: &[i8; SHORT]) -> i32 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| i32::from(x) * i32::from(y))
+        .sum()
 }
 
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -2001,5 +2184,108 @@ mod tests {
         assert_eq!(recent("invoice", "ext:pdf", &[]), ["/d/old-invoice.pdf@"]);
         assert!(recent("zzz", "", &[]).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lazy_quantized_mem_tracks_mutations_and_caches_facets() {
+        let dir = std::env::temp_dir().join(format!("wg-lazy-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let stamp = Stamp {
+            mtime: 10,
+            size: 1,
+            mods: 0,
+        };
+        let mut store = Store::open(&db).unwrap();
+        store.model = Some(Identity {
+            model: "m1".into(),
+            projector: None,
+        });
+        store.adopt_model().unwrap();
+        assert!(!store.is_loaded());
+
+        // Mutations before `ensure_mem` keep `chunk_count` accurate without loading vectors.
+        let mut conn = store.conn().unwrap();
+        let (p1, pieces1) = one("/d/alpha.txt", "apples");
+        let (p2, pieces2) = one("/d/beta.md", "bananas");
+        let mut v1 = unit(0);
+        v1[1] = 0.5;
+        let v2 = unit(2);
+        store
+            .put(&mut conn, &p1, stamp, false, &pieces1, &[v1.clone()])
+            .unwrap();
+        store
+            .put(&mut conn, &p2, stamp, false, &pieces2, &[v2])
+            .unwrap();
+        assert!(!store.is_loaded());
+        assert_eq!(store.chunk_count(), 2);
+
+        // `quick_names` finds filename matches without loading `Mem` or touching FTS5.
+        let names = store
+            .quick_names(&conn, "alp", Scope::Files, &Filter::default(), 10)
+            .unwrap();
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].path, p1);
+        assert!(!store.is_loaded());
+
+        // `filter_facets` caches and invalidates on `put`/`remove`.
+        let roots = [PathBuf::from("/d")];
+        let f1 = store.filter_facets(&conn, &roots).unwrap();
+        assert_eq!(f1.exts.len(), 2);
+        let f2 = store.filter_facets(&conn, &roots).unwrap();
+        assert_eq!(f1, f2);
+        store.remove(&conn, &p2).unwrap();
+        let f3 = store.filter_facets(&conn, &roots).unwrap();
+        assert_eq!(f3.exts, [("txt".into(), 1)]);
+
+        // Re-opening starts unloaded, then `search` loads quantized `Mem` and ranks accurately.
+        drop(conn);
+        drop(store);
+        let mut store = Store::open(&db).unwrap();
+        store.model = Some(Identity {
+            model: "m1".into(),
+            projector: None,
+        });
+        store.adopt_model().unwrap();
+        assert!(!store.is_loaded());
+        assert_eq!(store.chunk_count(), 1);
+        let mut conn = store.conn().unwrap();
+        let hits = store
+            .search(&conn, &v1, "", Scope::Files, &Filter::default(), None, 5)
+            .unwrap();
+        assert!(store.is_loaded());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, p1);
+        assert!(hits[0].score > 0.99);
+
+        // Mutations after load update `Mem`, and `adopt_model` clears its scales.
+        store
+            .put(&mut conn, &p2, stamp, false, &pieces2, &[unit(3)])
+            .unwrap();
+        assert_eq!(store.chunk_count(), 2);
+        store.remove(&conn, &p1).unwrap();
+        assert_eq!(store.chunk_count(), 1);
+        store.model = Some(Identity {
+            model: "m2".into(),
+            projector: None,
+        });
+        store.adopt_model().unwrap();
+        assert!(
+            store
+                .search(
+                    &conn,
+                    &unit(3),
+                    "",
+                    Scope::Files,
+                    &Filter::default(),
+                    None,
+                    5
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

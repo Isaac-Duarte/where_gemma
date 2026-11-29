@@ -214,16 +214,6 @@ fn gui(req: Option<Cmd>) -> Result<()> {
             if let Some(cmd) = req {
                 handle(core.clone(), cmd, cx);
             }
-            let reaper = core.clone();
-            cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(30))
-                        .await;
-                    reaper.plugins.reap_idle();
-                }
-            })
-            .detach();
             cx.spawn(async move |cx| {
                 while let Ok(cmd) = requests.recv().await {
                     let core = core.clone();

@@ -195,7 +195,6 @@ impl Worker {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn is_running(&self) -> bool {
         let mut guard = self.inner.lock().unwrap();
         let alive = guard

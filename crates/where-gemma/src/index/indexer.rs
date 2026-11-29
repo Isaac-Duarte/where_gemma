@@ -10,7 +10,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
-use notify::{EventKindMask, RecursiveMode, Watcher as _};
+use notify::{ErrorKind, EventKindMask, PathOp, Watcher as _};
 use rusqlite::Connection;
 
 use crate::config;
@@ -40,6 +40,7 @@ pub fn run(
         embedder: &embedder,
         ctl,
         pending: Vec::new(),
+        did_embed: false,
     };
     if !watch {
         ix.reconcile(roots)?;
@@ -48,74 +49,106 @@ pub fn run(
 
     // A panic in an earlier run poisons the lock; the receiver itself is fine.
     let rx = ctl.rx.lock().unwrap_or_else(PoisonError::into_inner);
-    let tx = ctl.tx.clone();
-    // CORE leaves out access events: a file merely opened under a root doesn't wake us.
-    let mut watcher = notify::RecommendedWatcher::new(
-        move |ev| {
-            let _ = tx.send(Some(ev));
-        },
-        notify::Config::default().with_event_kinds(EventKindMask::CORE),
-    )?;
-    // Left from watching other folders; the walk below finds anything they meant.
-    while rx.try_recv().is_ok() {}
-    // Watch before scanning so changes made during the scan aren't missed.
-    for root in roots {
-        if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
-            eprintln!("where-gemma: can't watch {}: {e}", root.display());
-        }
-    }
 
     // Deferred work needs no queue: the walk compares stamps, so it finds whatever was skipped.
     let mut rescan = true;
     let mut dirty = HashSet::new();
     // After a failed pass: when to try again, and the wait that led there.
     let (mut retry, mut delay) = (None::<Instant>, Duration::ZERO);
+    // Created while indexing can run; dropped on Unplugged or pending rescan so inotify uses 0 watches.
+    let mut watcher: Option<(notify::RecommendedWatcher, HashSet<PathBuf>)> = None;
+
     while !ctl.reloading() {
-        if retry.is_none_or(|at| Instant::now() >= at) {
-            ctl.waiting.store(false, Ordering::Relaxed);
-            ctl.failed.store(false, Ordering::Relaxed);
-            match ix.pass(roots, &mut rescan, &mut dirty) {
-                Ok(()) => (retry, delay) = (None, Duration::ZERO),
-                Err(e) => {
-                    delay = backoff(delay);
-                    eprintln!(
-                        "where-gemma: {e:#}; retrying in {} min",
-                        delay.as_secs() / 60
-                    );
-                    retry = Some(Instant::now() + delay);
-                    let gpu = e.is::<Unavailable>();
-                    let shown = if gpu { &ctl.waiting } else { &ctl.failed };
-                    shown.store(true, Ordering::Relaxed);
+        let mode = ctl.mode();
+        if mode.runs() {
+            if watcher.is_none() {
+                let tx = ctl.tx.clone();
+                // CORE leaves out access events: a file merely opened under a root doesn't wake us.
+                let mut w = notify::RecommendedWatcher::new(
+                    move |ev| {
+                        let _ = tx.send(Some(ev));
+                    },
+                    notify::Config::default().with_event_kinds(EventKindMask::CORE),
+                )?;
+                // Left from watching other folders; the walk below finds anything they meant.
+                while rx.try_recv().is_ok() {}
+                let mut watched = HashSet::new();
+                // Watch before scanning so changes made during the scan aren't missed.
+                rescan |= watch_dirs(&mut w, roots, &mut watched);
+                watcher = Some((w, watched));
+            }
+            if retry.is_none_or(|at| Instant::now() >= at) {
+                ctl.set_waiting(false);
+                ctl.set_failed(false);
+                let before = store.chunk_count();
+                match ix.pass(roots, &mut rescan, &mut dirty) {
+                    Ok(()) => (retry, delay) = (None, Duration::ZERO),
+                    Err(e) => {
+                        delay = backoff(delay);
+                        eprintln!(
+                            "where-gemma: {e:#}; retrying in {} min",
+                            delay.as_secs() / 60
+                        );
+                        retry = Some(Instant::now() + delay);
+                        if e.is::<Unavailable>() {
+                            ctl.set_waiting(true);
+                        } else {
+                            ctl.set_failed(true);
+                        }
+                    }
+                }
+                if store.chunk_count() != before {
+                    crate::desktop::tray::refresh();
+                }
+                if ix.did_embed {
+                    ix.embedder.release();
                 }
             }
-            ix.embedder.release();
+        } else {
+            ctl.set_waiting(false);
+            if mode == Mode::Unplugged || rescan {
+                watcher = None;
+                dirty.clear();
+                rescan = true;
+            }
         }
         // Paused or waiting for long: the walk is cheaper than the list.
         if dirty.len() > MAX_DIRTY {
             dirty.clear();
             rescan = true;
+            if !ctl.mode().runs() {
+                watcher = None;
+            }
         }
 
-        let first = match retry {
-            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
-            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        let first = match (ctl.mode().runs(), retry) {
+            (true, Some(at)) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+            _ => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let first = match first {
             Ok(m) => m,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        // Debounce: gather a burst, then handle each path once. Light waits longer so a run of
-        // saves costs one GPU wake.
-        let quiet = if ctl.mode() == Mode::Light {
-            30_000
-        } else {
-            1500
-        };
         let mut add = |m: Msg| match m {
             Some(Ok(ev)) => {
                 rescan |= ev.need_rescan();
-                dirty.extend(ev.paths);
+                for path in ev.paths {
+                    if let Some((w, watched)) = watcher.as_mut() {
+                        if path.is_dir() {
+                            if !watched.contains(&path) && dir_accepted(&path) {
+                                rescan |= watch_dirs(w, std::slice::from_ref(&path), watched);
+                            }
+                        } else if !path.exists() && watched.remove(&path) {
+                            let _ = w.unwatch(&path);
+                            let prefix = path.clone();
+                            watched.retain(|p| !p.starts_with(&prefix));
+                        }
+                    }
+                    if watcher.is_some() {
+                        dirty.insert(path);
+                    }
+                }
             }
             Some(Err(e)) => {
                 eprintln!("where-gemma: watch: {e}");
@@ -124,10 +157,24 @@ pub fn run(
             None => {}
         };
         add(first);
-        while !ctl.reloading()
-            && let Ok(m) = rx.recv_timeout(Duration::from_millis(quiet))
-        {
-            add(m);
+        if ctl.mode().runs() {
+            // Debounce: gather a burst, then handle each path once. Light waits longer so a run
+            // of saves costs one GPU wake.
+            let quiet = if ctl.mode() == Mode::Light {
+                30_000
+            } else {
+                1500
+            };
+            while !ctl.reloading()
+                && ctl.mode().runs()
+                && let Ok(m) = rx.recv_timeout(Duration::from_millis(quiet))
+            {
+                add(m);
+            }
+        } else {
+            while let Ok(m) = rx.try_recv() {
+                add(m);
+            }
         }
     }
     Ok(())
@@ -154,6 +201,7 @@ struct Indexer<'a> {
     embedder: &'a Embedder,
     ctl: &'a Control,
     pending: Vec<Doc>,
+    did_embed: bool,
 }
 
 impl Indexer<'_> {
@@ -165,6 +213,7 @@ impl Indexer<'_> {
         rescan: &mut bool,
         dirty: &mut HashSet<PathBuf>,
     ) -> Result<()> {
+        self.did_embed = false;
         let todo = dirty.clone();
         let res = catching(|| {
             let mode = self.ctl.mode();
@@ -324,6 +373,7 @@ impl Indexer<'_> {
                     None => vec![Part::Text(embed::document_prompt(&title, &p.text))],
                 })
                 .collect();
+            self.did_embed = true;
             let vecs = self.embedder.embed_parts(inputs)?;
             // From here on a failure is the index's, not the file's.
             read = None;
@@ -348,6 +398,9 @@ impl Indexer<'_> {
     /// Embeds the pending files in one call, so the GPU wakes once per batch, not per file.
     fn flush(&mut self) -> Result<()> {
         let docs = std::mem::take(&mut self.pending);
+        if docs.iter().any(|d| !d.texts.is_empty()) {
+            self.did_embed = true;
+        }
         let texts: Vec<&[String]> = docs.iter().map(|d| d.texts.as_slice()).collect();
         let size = self.ctl.effort().batch();
         let vecs = embed_batch(&texts, |t| {
@@ -457,23 +510,93 @@ fn stat(path: &Path) -> Option<Stamp> {
     })
 }
 
+/// Builder honoring `.gitignore`, our skip rules, and `config::get().excluded`, without
+/// following symlinks.
+fn walk_builder(dir: &Path, depth: Option<usize>) -> ignore::Walk {
+    let cfg = config::get();
+    ignore::WalkBuilder::new(dir)
+        .max_depth(depth)
+        .filter_entry(move |e| {
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+            !(is_dir && extract::skip_dir(&e.file_name().to_string_lossy()))
+                && !cfg.excluded(e.path(), is_dir)
+        })
+        .build()
+}
+
 /// Indexable files under `dir`, `depth` levels deep, honoring .gitignore, our skip rules and the
 /// config's `exclude`.
 /// Symlinks aren't followed.
 fn walk(dir: &Path, depth: Option<usize>, f: &mut dyn FnMut(&Path)) {
-    let walker = ignore::WalkBuilder::new(dir)
-        .max_depth(depth)
-        .filter_entry(|e| {
-            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-            !(is_dir && extract::skip_dir(&e.file_name().to_string_lossy()))
-                && !config::get().excluded(e.path(), is_dir)
-        })
-        .build();
-    for entry in walker.flatten() {
+    for entry in walk_builder(dir, depth).flatten() {
         if entry.file_type().is_some_and(|t| t.is_file()) && extract::indexable(entry.path()) {
             f(entry.path());
         }
     }
+}
+
+/// Non-recursively watches every unskipped, non-gitignored directory under `roots` that isn't
+/// already in `watched`. Returns true if the OS watch limit was hit.
+fn watch_dirs(
+    watcher: &mut notify::RecommendedWatcher,
+    roots: &[PathBuf],
+    watched: &mut HashSet<PathBuf>,
+) -> bool {
+    let mut ops = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in walk_builder(root, None).flatten() {
+            if entry.file_type().is_some_and(|t| t.is_dir()) {
+                let path = entry.into_path();
+                if !watched.contains(&path) {
+                    ops.push(PathOp::watch_non_recursive(path));
+                }
+            }
+        }
+    }
+    let mut hit_limit = false;
+    while !ops.is_empty() {
+        let batch = std::mem::take(&mut ops);
+        let paths: Vec<PathBuf> = batch.iter().map(|op| op.as_path().to_path_buf()).collect();
+        match watcher.update_paths(batch) {
+            Ok(()) => watched.extend(paths),
+            Err(err) => {
+                let skipped = err.remaining.len() + usize::from(err.origin.is_some());
+                let ok_count = paths.len().saturating_sub(skipped);
+                watched.extend(paths.into_iter().take(ok_count));
+                if matches!(err.source.kind, ErrorKind::MaxFilesWatch) {
+                    eprintln!("where-gemma: watch limit reached: {err}");
+                    hit_limit = true;
+                    break;
+                }
+                let Some(orig) = &err.origin else {
+                    eprintln!("where-gemma: watch: {}", err.source);
+                    break;
+                };
+                if !matches!(err.source.kind, ErrorKind::PathNotFound) {
+                    eprintln!(
+                        "where-gemma: can't watch {}: {}",
+                        orig.as_path().display(),
+                        err.source
+                    );
+                }
+                ops = err.remaining;
+            }
+        }
+    }
+    hit_limit
+}
+
+/// True if `path` passes `skip_dir`, config exclusions, and its parent's `.gitignore`.
+fn dir_accepted(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return true;
+    };
+    walk_builder(parent, Some(1))
+        .flatten()
+        .any(|entry| entry.path() == path)
 }
 
 pub fn start(store: Arc<Store>, embedder: Embedder, ctl: Arc<Control>) {
@@ -528,7 +651,8 @@ mod tests {
     use crate::index::filter::Filter;
     use crate::index::store::Scope;
     use std::cell::Cell;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::mpsc;
 
     #[test]
     fn batch_embeds_once_and_isolates_failures() {
@@ -592,6 +716,7 @@ mod tests {
             embedder: &embedder,
             ctl: &ctl,
             pending: Vec::new(),
+            did_embed: false,
         };
         let newest_first = || {
             let seen = std::mem::take(&mut *order.lock().unwrap());
@@ -681,6 +806,7 @@ mod tests {
             embedder: &embedder,
             ctl: &ctl,
             pending: Vec::new(),
+            did_embed: false,
         };
         let roots = [files];
         // The walk, then changed paths.
@@ -732,6 +858,7 @@ mod tests {
             embedder: &embedder,
             ctl: &ctl,
             pending: Vec::new(),
+            did_embed: false,
         };
         ix.reconcile(std::slice::from_ref(&files)).unwrap();
         let mut left: Vec<_> = store.known(&ix.conn).unwrap().into_keys().collect();
@@ -773,6 +900,7 @@ mod tests {
             embedder: &embedder,
             ctl: &ctl,
             pending: Vec::new(),
+            did_embed: false,
         };
         // How many files a walk tries.
         let walk = |ix: &mut Indexer| {
@@ -864,6 +992,7 @@ mod tests {
             embedder: &embedder,
             ctl: &ctl,
             pending: Vec::new(),
+            did_embed: false,
         };
         let (mut rescan, mut dirty) = (false, HashSet::from([file]));
         ix.pass(&[], &mut rescan, &mut dirty).unwrap();
@@ -874,6 +1003,110 @@ mod tests {
         ix.pass(&[], &mut rescan, &mut dirty).unwrap();
         assert_eq!(store.known(&ix.conn).unwrap().len(), 1);
         assert!(dirty.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn filtered_watcher_skips_ignored_dirs_and_watches_new_subdirs() {
+        let dir = std::env::temp_dir().join(format!("wg-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        for sub in [
+            "src",
+            ".git/objects",
+            "target/debug",
+            "node_modules/pkg",
+            "gen/out",
+        ] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "gen/\nignored_later/\n").unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |ev| {
+            let _ = tx.send(ev);
+        })
+        .unwrap();
+        let mut watched = HashSet::new();
+        assert!(!watch_dirs(
+            &mut watcher,
+            std::slice::from_ref(&root),
+            &mut watched
+        ));
+        assert!(watched.contains(&root));
+        assert!(watched.contains(&root.join("src")));
+        for skipped in [".git", "target", "node_modules", "gen"] {
+            assert!(
+                !watched.iter().any(|p| p.starts_with(root.join(skipped))),
+                "{skipped} should not be watched: {watched:?}"
+            );
+        }
+
+        // A dynamically created directory passes `dir_accepted` only if unskipped and not gitignored.
+        let fresh = root.join("src/fresh");
+        let fresh_gitignored = root.join("ignored_later");
+        let fresh_target = root.join("src/target");
+        for d in [&fresh, &fresh_gitignored, &fresh_target] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        assert!(dir_accepted(&fresh));
+        assert!(!dir_accepted(&fresh_gitignored));
+        assert!(!dir_accepted(&fresh_target));
+        assert!(!watch_dirs(
+            &mut watcher,
+            std::slice::from_ref(&fresh),
+            &mut watched
+        ));
+        assert!(watched.contains(&fresh));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_while_unplugged_skips_walk_and_embed_until_plugged_in() {
+        let dir = std::env::temp_dir().join(format!("wg-run-unplugged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("note.txt"), "hello battery").unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let embedder = Embedder::fake(move |inputs| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![vec![0.; embed::DIMS]; inputs.len()])
+        });
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let ctl = Arc::new(Control::default());
+        ctl.set_limits(Limits {
+            plugged_in_only: true,
+            ..Limits::default()
+        });
+        ctl.set_power(Power {
+            on_battery: true,
+            ..Power::default()
+        });
+
+        let roots = [files.clone()];
+        std::thread::scope(|s| {
+            let indexer = s.spawn(|| run(&store, &embedder, &roots, &ctl, true));
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert!(store.known(&store.conn().unwrap()).unwrap().is_empty());
+
+            ctl.set_power(Power::default());
+            let until = Instant::now() + Duration::from_secs(10);
+            while store.chunk_count() == 0 && !indexer.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let count = store.chunk_count();
+            let finished = indexer.is_finished();
+            ctl.reload();
+            indexer.join().unwrap().unwrap();
+            assert!(!finished);
+            assert_eq!(count, 1);
+            assert!(calls.load(Ordering::Relaxed) >= 1);
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

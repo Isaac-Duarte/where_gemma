@@ -107,9 +107,30 @@ pub fn watch<V: 'static, T: PartialEq + 'static>(
     })
 }
 
+pub(super) fn schedule_reap(plugins: &Arc<crate::plugins::Registry>, exec: &BackgroundExecutor) {
+    if !plugins.has_running_workers() || !plugins.start_reaper() {
+        return;
+    }
+    let plugins = plugins.clone();
+    let timer_exec = exec.clone();
+    exec.spawn(async move {
+        loop {
+            timer_exec
+                .timer(crate::plugins::WORKER_IDLE_REAP + Duration::from_secs(1))
+                .await;
+            plugins.reap_idle();
+            if !plugins.has_running_workers() {
+                plugins.finish_reaper();
+                if !plugins.has_running_workers() || !plugins.start_reaper() {
+                    break;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
 pub fn init(cx: &mut App) {
-    // So the first launcher already has them.
-    catalog::rescan(cx);
     cx.bind_keys([
         KeyBinding::new("down", SelectNext, Some(CONTEXT)),
         KeyBinding::new("up", SelectPrev, Some(CONTEXT)),
@@ -401,10 +422,6 @@ impl Launcher {
     fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |input, cx| input.focus(window, cx));
-        // Not while the indexer waits out a busy GPU; a search still tries.
-        if !core.model_missing && !core.control.status().waiting {
-            core.embedder.prewarm();
-        }
         let typed = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             InputEvent::Change => this.typed(window, cx),
             InputEvent::PressEnter { secondary, .. } => this.open_selected(*secondary, window, cx),
@@ -940,8 +957,11 @@ impl Launcher {
             }
             Action::Callback => {
                 let core = self.core.clone();
+                let exec = cx.background_executor().clone();
                 self.launch_in_bg(window, cx, move || {
-                    match core.plugins.activate(&plugin_id, &item_id, secondary)? {
+                    let res = core.plugins.activate(&plugin_id, &item_id, secondary);
+                    schedule_reap(&core.plugins, &exec);
+                    match res? {
                         Some(Action::Copy { text }) => Ok(Some(text)),
                         Some(Action::Open { target }) => {
                             crate::desktop::open::launch(&["xdg-open", &target])?;

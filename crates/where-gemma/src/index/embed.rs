@@ -222,7 +222,11 @@ fn serve<M>(
     // The last `Unavailable`: when, whether the inputs had media, and why.
     let mut failed: Option<(Instant, bool, String)> = None;
     loop {
-        match rx.recv_timeout(drop_at.saturating_duration_since(Instant::now())) {
+        let msg = match loaded {
+            Some(_) => rx.recv_timeout(drop_at.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match msg {
             Ok(Msg::Embed {
                 inputs,
                 interactive,
@@ -255,7 +259,11 @@ fn serve<M>(
                 let _ = reply.send(res);
             }
             // Only brings the drop forward, so a run of releases can't postpone it.
-            Ok(Msg::Release) => drop_at = drop_at.min(hot.max(Instant::now() + LINGER)),
+            Ok(Msg::Release) => {
+                if loaded.is_some() {
+                    drop_at = drop_at.min(hot.max(Instant::now() + LINGER));
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 unload(&mut loaded);
                 drop_at = Instant::now() + IDLE;
@@ -352,6 +360,7 @@ impl Embedder {
 
     /// Loads the text model ahead of the first search, without waiting for it. It counts as
     /// a search for the idle drop and the cooldown; a text input leaves the projector out.
+    #[cfg(test)]
     pub fn prewarm(&self) {
         let warmup = MultimodalPart::Text(query_prompt("warmup", false));
         let _ = self.tx.send(Msg::Embed {

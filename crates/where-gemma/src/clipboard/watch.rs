@@ -6,7 +6,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::config::power::Mode;
 use crate::index::control::Control;
 use crate::index::embed::{self, Embedder, Modality, Unavailable};
 use crate::index::extract;
@@ -98,6 +97,7 @@ pub fn start(store: Arc<ClipboardStore>, embedder: Embedder, control: Arc<Contro
     let (embed_tx, embed_rx) = mpsc::channel::<()>();
     // Kick once at startup so any items captured before a prior restart get embedded on AC.
     let _ = embed_tx.send(());
+    control.wake_on_change(embed_tx.clone());
 
     let cap_store = store.clone();
     std::thread::Builder::new()
@@ -284,7 +284,7 @@ fn embed_loop(
     embedder: &Embedder,
     control: &Control,
 ) {
-    let Ok(conn) = store.conn() else {
+    let Ok(_conn) = store.conn() else {
         return;
     };
     let bg = embedder.background(|_| {});
@@ -302,18 +302,19 @@ fn embed_loop(
 
         let st = control.status();
         if !st.mode.runs() {
-            waiting = true;
+            waiting = false;
             continue;
         }
         let include_images = !st.power.on_battery && embed::supports(Modality::Image);
         match embed_pending(store, &bg, include_images, 32) {
-            Ok(_) => {
-                bg.release();
-                // Keep retrying periodically if images wait for AC power.
-                let still_pending = store
-                    .unembedded(&conn, embed::supports(Modality::Image), 1)
-                    .is_ok_and(|v| !v.is_empty());
-                waiting = still_pending && !matches!(st.mode, Mode::LowPaused | Mode::Unplugged);
+            Ok(n) => {
+                if n > 0 {
+                    bg.release();
+                }
+                if n == 32 {
+                    continue;
+                }
+                waiting = false;
             }
             Err(e) if e.is::<Unavailable>() => {
                 bg.release();

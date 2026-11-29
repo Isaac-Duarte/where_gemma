@@ -16,6 +16,9 @@ use crate::index::store::{Hit, Quick, Scope};
 /// "Searching by meaning…" shows. A warm model answers well inside it, so neither flickers.
 const GRACE: Duration = Duration::from_millis(100);
 
+/// Wait this long after the last keystroke before waking the model for semantic queries.
+const MODEL_DEBOUNCE: Duration = Duration::from_millis(180);
+
 /// While the GPU is busy, a shown query is tried again this often (past the embedder's cooldown).
 const RETRY: Duration = Duration::from_secs(12);
 
@@ -62,6 +65,13 @@ fn quick(core: &Core, query: &str) -> Quick {
     let mut quick = core.quick(query).unwrap_or_default();
     crate::history::load().favor_names(&mut quick.names);
     quick
+}
+
+/// Name matches alone (without FTS5), names in use first among near-equals.
+fn quick_names(core: &Core, query: &str) -> Vec<Hit> {
+    let mut names = core.quick_names(query).unwrap_or_default();
+    crate::history::load().favor_names(&mut names);
+    names
 }
 
 /// Why meaning results are missing.
@@ -253,6 +263,7 @@ impl Launcher {
                     .spawn(async move { core.plugins.query_external(sid.as_deref(), &q) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
+                    super::schedule_reap(&this.core.plugins, cx.background_executor());
                     if this.plugin_gen == pgen {
                         this.external_hits = ext;
                         this.sync_plugins();
@@ -314,7 +325,7 @@ impl Launcher {
                     ))),
                 }
             });
-            self.run(cx, stripped, typed, search);
+            self.run(cx, stripped, typed, !empty_words, search);
             return;
         }
         let full = match self.scope {
@@ -331,7 +342,7 @@ impl Launcher {
                 }),
                 Err(e) => Err(Box::new((Trouble::plain(&e), Some(Found::default())))),
             });
-            self.run(cx, stripped, None, search);
+            self.run(cx, stripped, None, false, search);
             return;
         }
         if stripped.is_empty() && filter.is_empty() {
@@ -348,9 +359,9 @@ impl Launcher {
                 )));
             }
             // Side by side: reading every file name mustn't delay the model's answer.
-            let (quick, found) = std::thread::scope(|s| {
+            let (names, found) = std::thread::scope(|s| {
                 let found = s.spawn(|| core.search(&q));
-                (quick(core, &q), found.join())
+                (quick_names(core, &q), found.join())
             });
             match found.unwrap_or_else(|_| Err(anyhow::anyhow!("the search stopped"))) {
                 Ok(mut rest) => {
@@ -359,15 +370,18 @@ impl Launcher {
                         crate::history::load().favor(&mut rest);
                     }
                     Ok(Found {
-                        names: quick.names,
+                        names,
                         rest,
                         ..Found::default()
                     })
                 }
-                Err(e) => Err(Box::new((Trouble::search(&e), Some(without_model(quick))))),
+                Err(e) => Err(Box::new((
+                    Trouble::search(&e),
+                    Some(without_model(quick(core, &q))),
+                ))),
             }
         });
-        self.run(cx, stripped, Some(full), search);
+        self.run(cx, stripped, Some(full), ranked, search);
     }
 
     /// Shows files like `path`, as a step that Backspace undoes if there was something to
@@ -450,7 +464,7 @@ impl Launcher {
                 }
             }
         });
-        self.run(cx, String::new(), None, search);
+        self.run(cx, String::new(), None, false, search);
     }
 
     fn search_like_image(&mut self, bytes: Arc<Vec<u8>>, scope: Scope, cx: &mut Context<Self>) {
@@ -475,7 +489,7 @@ impl Launcher {
                 }
             }
         });
-        self.run(cx, String::new(), None, search);
+        self.run(cx, String::new(), None, false, search);
     }
 
     pub(super) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -535,6 +549,7 @@ impl Launcher {
         cx: &mut Context<Self>,
         query: String,
         typed: Option<String>,
+        debounce: bool,
         search: Search,
     ) {
         self.generation += 1;
@@ -574,7 +589,7 @@ impl Launcher {
                                 }
                             } else {
                                 Found {
-                                    names: quick(&core, &typed).names,
+                                    names: quick_names(&core, &typed),
                                     ..Found::default()
                                 }
                             }
@@ -597,8 +612,14 @@ impl Launcher {
                     cx.notify();
                 }
             });
-            if at_once {
-                cx.background_executor().timer(GRACE).await;
+            let extra = match (at_once, debounce) {
+                (true, true) => Some(MODEL_DEBOUNCE + GRACE),
+                (true, false) => Some(GRACE),
+                (false, true) => Some(MODEL_DEBOUNCE),
+                (false, false) => None,
+            };
+            if let Some(wait) = extra {
+                cx.background_executor().timer(wait).await;
             }
             let _ = this.update(cx, |this, cx| {
                 if generation > this.answered {
@@ -608,7 +629,19 @@ impl Launcher {
             });
         })
         .detach();
-        self.pump(cx);
+        if debounce {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(MODEL_DEBOUNCE).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation == generation {
+                        this.pump(cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.pump(cx);
+        }
         cx.notify();
     }
 

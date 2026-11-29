@@ -107,7 +107,7 @@ one (from here on) refuses to start with a database from a newer one, and leaves
   under the preview, always toggles. Playback stops when you toggle it, select something else, edit
   the query or close the launcher. If `Ctrl+Space` is also what opens the launcher (see
   **Shortcut**), the desktop takes it first: use `Space` or the click.
-- **Model**: the model loads when the launcher opens (or the indexer needs it), the projector on the first image or audio; both are
+- **Model**: the model loads on the first semantic search (or when the indexer needs it), the projector on the first image or audio; both are
   dropped to free GPU memory 3 minutes after a search, or 30 s after the indexer is done. The
   journal logs each load and unload. If the GPU can't hold the model, indexing waits (1 min,
   doubling to 30) and resumes where it left off.

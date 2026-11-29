@@ -2,8 +2,9 @@
 //! thread, and how an app's row and pane are drawn.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
@@ -23,6 +24,7 @@ const ICON_PX: u32 = 64;
 pub struct Catalog {
     pub apps: Arc<[Arc<Program>]>,
     theme: String,
+    stamp: Vec<(PathBuf, Option<SystemTime>)>,
     /// By `Icon=` value.
     icons: Arc<HashMap<String, Arc<RenderImage>>>,
 }
@@ -35,7 +37,7 @@ impl Catalog {
     }
 }
 
-/// Looks for installed and removed apps, in the background. At start and as the launcher opens.
+/// Looks for installed and removed apps, in the background, as the launcher opens.
 pub fn rescan(cx: &mut App) {
     let old = cx.try_global::<Catalog>().cloned().unwrap_or_default();
     let svg = cx.svg_renderer();
@@ -43,14 +45,34 @@ pub fn rescan(cx: &mut App) {
         .background_executor()
         .spawn(async move { load(&old, &svg) });
     cx.spawn(async move |cx| {
-        let new = new.await;
-        cx.update(|cx| cx.set_global(new));
+        if let Some(new) = new.await {
+            cx.update(|cx| cx.set_global(new));
+        }
     })
     .detach();
 }
 
+fn stamp() -> Vec<(PathBuf, Option<SystemTime>)> {
+    crate::desktop::data_dirs()
+        .into_iter()
+        .map(|d| d.join("applications"))
+        .chain(std::iter::once(
+            crate::config::data_dir().join("launches.toml"),
+        ))
+        .map(|p| {
+            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            (p, mtime)
+        })
+        .collect()
+}
+
 // shortcut: a decoded icon is kept until the theme changes or a restart, even if its file does.
-fn load(old: &Catalog, svg: &SvgRenderer) -> Catalog {
+fn load(old: &Catalog, svg: &SvgRenderer) -> Option<Catalog> {
+    let theme_name = crate::desktop::icons::current_name();
+    let stamp = stamp();
+    if !old.apps.is_empty() && old.theme == theme_name && old.stamp == stamp {
+        return None;
+    }
     let apps = apps::scan();
     let theme = Theme::current(ICON_PX as i32);
     let mut icons = HashMap::new();
@@ -67,11 +89,12 @@ fn load(old: &Catalog, svg: &SvgRenderer) -> Catalog {
             icons.insert(app.icon.clone(), image);
         }
     }
-    Catalog {
+    Some(Catalog {
         apps: apps.into(),
         theme: theme.name,
+        stamp,
         icons: Arc::new(icons),
-    }
+    })
 }
 
 fn decode(path: &Path, svg: &SvgRenderer) -> Option<Arc<RenderImage>> {

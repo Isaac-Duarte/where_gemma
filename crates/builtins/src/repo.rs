@@ -67,6 +67,10 @@ impl Provider for Repos {
         false
     }
 
+    fn on_demand(&self) -> bool {
+        true
+    }
+
     fn refresh(&self) {
         let repos = scan_roots(&self.env.roots, self.env.excluded.as_deref());
         *self.cache.write().unwrap() = repos;

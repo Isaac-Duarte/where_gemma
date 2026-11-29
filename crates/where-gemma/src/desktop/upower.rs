@@ -1,12 +1,16 @@
 //! UPower and power-profiles over the system bus, feeding the battery policy
 //! (`config::power`).
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use futures_lite::StreamExt as _;
 
 use crate::config::power::Power;
 use crate::index::control::Control;
+
+/// How long startup waits for UPower's first reading before assuming AC and continuing.
+const STARTUP_WAIT: Duration = Duration::from_secs(2);
 
 #[zbus::proxy(
     interface = "org.freedesktop.UPower",
@@ -40,19 +44,22 @@ trait PowerProfiles {
     fn active_profile(&self) -> zbus::Result<String>;
 }
 
-/// Feeds power changes to `ctl` until the bus goes away. Without UPower, `ctl` stays on AC.
+/// Feeds power changes to `ctl` until the bus goes away. Waits briefly for the first reading so
+/// the indexer and clipboard embedder don't start in `Mode::Full` while on battery.
 pub fn watch(ctl: Arc<Control>) {
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
     std::thread::Builder::new()
         .name("power".into())
         .spawn(move || {
-            if let Err(e) = zbus::block_on(follow(&ctl)) {
+            if let Err(e) = zbus::block_on(follow(&ctl, ready_tx)) {
                 eprintln!("where-gemma: no UPower ({e}); indexing as if on AC");
             }
         })
         .expect("spawn power watcher");
+    let _ = ready_rx.recv_timeout(STARTUP_WAIT);
 }
 
-async fn follow(ctl: &Control) -> zbus::Result<()> {
+async fn follow(ctl: &Control, ready: mpsc::SyncSender<()>) -> zbus::Result<()> {
     let c = zbus::Connection::system().await?;
     let up = UPowerProxy::new(&c).await?;
     let bat = BatteryProxy::new(&c).await?;
@@ -75,6 +82,7 @@ async fn follow(ctl: &Control) -> zbus::Result<()> {
         };
         let mode = ctl.set_power(p);
         if std::mem::take(&mut first) {
+            let _ = ready.try_send(());
             eprintln!("where-gemma: power {p:?} -> {mode:?}");
         }
         if changes.next().await.is_none() {

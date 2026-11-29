@@ -49,10 +49,15 @@ fn distance(keys: &HashMap<&str, &str>, want: i32) -> (bool, i32) {
     (scale != 1 || off != 0, off)
 }
 
+/// Name of the active desktop icon theme.
+pub fn current_name() -> String {
+    kde_setting("Icons", "Theme").unwrap_or_else(|| "breeze".into())
+}
+
 impl Theme {
     /// The user's theme, for icons `size` pixels across. Reads the theme indexes.
     pub fn current(size: i32) -> Self {
-        let name = kde_setting("Icons", "Theme").unwrap_or_else(|| "breeze".into());
+        let name = current_name();
         let mut bases = vec![home().join(".icons")];
         bases.extend(data_dirs().into_iter().map(|d| d.join("icons")));
         Self::load(name, &bases, Path::new("/usr/share/pixmaps"), size)
