@@ -8,6 +8,7 @@ use gpui_kit::*;
 
 use super::{Chip, Launcher, Step, commands};
 use crate::app::Core;
+use crate::clipboard::ClipHit;
 use crate::index::embed::{self, Unavailable};
 use crate::index::store::{Hit, Quick, Scope};
 
@@ -26,6 +27,7 @@ const NAMES: usize = 3;
 struct Found {
     names: Vec<Hit>,
     rest: Vec<Hit>,
+    clips: Vec<ClipHit>,
 }
 
 /// The two bands as one list: up to `NAMES` name matches, then the rest without them. Also
@@ -34,6 +36,7 @@ fn bands(found: Found) -> (Vec<Hit>, usize) {
     let Found {
         mut names,
         mut rest,
+        ..
     } = found;
     names.truncate(NAMES);
     rest.retain(|h| names.iter().all(|n| n.path != h.path));
@@ -47,7 +50,11 @@ fn without_model(quick: Quick) -> Found {
     let Quick { mut names, words } = quick;
     let mut rest = names.split_off(names.len().min(NAMES));
     rest.extend(words);
-    Found { names, rest }
+    Found {
+        names,
+        rest,
+        ..Found::default()
+    }
 }
 
 /// Why meaning results are missing.
@@ -88,7 +95,7 @@ impl Trouble {
 }
 
 /// A failed search: why, and what to list instead (`None` keeps the current results).
-type Failed = (Trouble, Option<Found>);
+type Failed = Box<(Trouble, Option<Found>)>;
 
 type Search = Box<dyn FnOnce(&Core) -> Result<Found, Failed> + Send>;
 
@@ -187,8 +194,8 @@ impl Launcher {
             Some(Chip::Plugin { id, .. }) => Some(id.clone()),
             _ => None,
         };
-        // With nothing typed, only the programs and plugin scopes have something to list.
-        if query.is_empty() && !self.programs() && plugin_scope.is_none() {
+        // With nothing typed, only the programs, clipboard, and plugin scopes have something to list.
+        if query.is_empty() && !self.programs() && !self.clipboard() && plugin_scope.is_none() {
             return self.clear(cx);
         }
         self.list_plugins_sync(&query);
@@ -242,6 +249,46 @@ impl Launcher {
             self.wanted = None;
             return;
         }
+        if self.clipboard() {
+            let full = format!("cb:{query}");
+            let (_, _, stripped) = crate::app::parse_query(&full);
+            let empty_words = stripped.is_empty();
+            let typed = (!empty_words).then(|| full.clone());
+            let q = full;
+            let search = Box::new(move |core: &Core| {
+                let quick_clips = core.quick_clipboard(&q).unwrap_or_default();
+                if empty_words {
+                    return Ok(Found {
+                        clips: quick_clips,
+                        ..Found::default()
+                    });
+                }
+                if core.model_missing {
+                    return Err(Box::new((
+                        Trouble::missing_model(),
+                        Some(Found {
+                            clips: quick_clips,
+                            ..Found::default()
+                        }),
+                    )));
+                }
+                match core.search_clipboard(&q) {
+                    Ok(clips) => Ok(Found {
+                        clips,
+                        ..Found::default()
+                    }),
+                    Err(e) => Err(Box::new((
+                        Trouble::search(&e),
+                        Some(Found {
+                            clips: quick_clips,
+                            ..Found::default()
+                        }),
+                    ))),
+                }
+            });
+            self.run(cx, stripped, typed, search);
+            return;
+        }
         let full = match self.scope {
             Some(Chip::Only(only)) => format!("{}{query}", only.prefix()),
             _ => query.clone(),
@@ -254,7 +301,10 @@ impl Launcher {
         let search = Box::new(move |core: &Core| {
             if core.model_missing {
                 let quick = core.quick(&q).unwrap_or_default();
-                return Err((Trouble::missing_model(), Some(without_model(quick))));
+                return Err(Box::new((
+                    Trouble::missing_model(),
+                    Some(without_model(quick)),
+                )));
             }
             // Side by side: reading every file name mustn't delay the model's answer.
             let (quick, found) = std::thread::scope(|s| {
@@ -265,8 +315,9 @@ impl Launcher {
                 Ok(rest) => Ok(Found {
                     names: quick.names,
                     rest,
+                    ..Found::default()
                 }),
-                Err(e) => Err((Trouble::search(&e), Some(without_model(quick)))),
+                Err(e) => Err(Box::new((Trouble::search(&e), Some(without_model(quick))))),
             }
         });
         self.run(cx, stripped, Some(full), search);
@@ -300,7 +351,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let target_scope = match &self.scope {
-            Some(Chip::Only(s)) if *s != Scope::Programs => *s,
+            Some(Chip::Only(s)) if !matches!(*s, Scope::Programs | Scope::Clipboard) => *s,
             Some(Chip::SimilarImage { scope, .. }) => *scope,
             _ => Scope::Files,
         };
@@ -336,15 +387,15 @@ impl Launcher {
             };
             match found {
                 Ok(rest) => Ok(Found {
-                    names: Vec::new(),
                     rest,
+                    ..Found::default()
                 }),
                 Err(e) => {
                     let mut trouble = Trouble::search(&e);
                     // Nothing else to show, so the error is the headline.
                     trouble.headline = format!("{e:#}");
                     trouble.detail.clear();
-                    Err((trouble, Some(Found::default())))
+                    Err(Box::new((trouble, Some(Found::default()))))
                 }
             }
         });
@@ -362,14 +413,14 @@ impl Launcher {
             };
             match found {
                 Ok(rest) => Ok(Found {
-                    names: Vec::new(),
                     rest,
+                    ..Found::default()
                 }),
                 Err(e) => {
                     let mut trouble = Trouble::search(&e);
                     trouble.headline = format!("{e:#}");
                     trouble.detail.clear();
-                    Err((trouble, Some(Found::default())))
+                    Err(Box::new((trouble, Some(Found::default()))))
                 }
             }
         });
@@ -411,6 +462,7 @@ impl Launcher {
         self.plugin_hits.clear();
         self.apps.clear();
         self.good_app = false;
+        self.clip_hits.clear();
         self.hits.clear();
         self.names = 0;
         self.query.clear();
@@ -442,10 +494,13 @@ impl Launcher {
             search,
         });
         let core = self.core.clone();
+        let is_clipboard = self.clipboard();
         cx.spawn(async move |this, cx| {
             // With nothing to replace, or a model known to be slow, match names at once. Else
             // give the model `GRACE` first: when warm it answers, and this costs nothing.
-            let Ok(at_once) = this.update(cx, |this, _| this.hits.is_empty() || this.slow) else {
+            let Ok(at_once) = this.update(cx, |this, _| {
+                (this.hits.is_empty() && this.clip_hits.is_empty()) || this.slow
+            }) else {
                 return;
             };
             if !at_once {
@@ -457,20 +512,36 @@ impl Launcher {
             {
                 return;
             }
-            let names = match typed {
+            let preview_found = match typed {
                 Some(typed) => {
                     cx.background_executor()
-                        .spawn(async move { core.quick(&typed).unwrap_or_default().names })
+                        .spawn(async move {
+                            if is_clipboard {
+                                Found {
+                                    clips: core.quick_clipboard(&typed).unwrap_or_default(),
+                                    ..Found::default()
+                                }
+                            } else {
+                                Found {
+                                    names: core.quick(&typed).unwrap_or_default().names,
+                                    ..Found::default()
+                                }
+                            }
+                        })
                         .await
                 }
-                None => Vec::new(),
+                None => Found::default(),
             };
             let _ = this.update(cx, |this, cx| {
                 // Only if newer than what's listed and the model hasn't got there first.
                 let new = generation > this.listed && generation > this.answered;
-                if new && !(names.is_empty() && this.hits.is_empty()) {
-                    let rest = Vec::new();
-                    this.apply(generation, Found { names, rest }, query);
+                if new
+                    && !(preview_found.names.is_empty()
+                        && preview_found.clips.is_empty()
+                        && this.hits.is_empty()
+                        && this.clip_hits.is_empty())
+                {
+                    this.apply(generation, preview_found, query);
                     this.by_words = false;
                     cx.notify();
                 }
@@ -518,7 +589,8 @@ impl Launcher {
                             this.by_words = false;
                             this.trouble = None;
                         }
-                        Err((trouble, instead)) => {
+                        Err(failed) => {
+                            let (trouble, instead) = *failed;
                             if let Some(found) = instead {
                                 this.apply(job.generation, found, job.query);
                                 this.by_words = true;
@@ -559,8 +631,13 @@ impl Launcher {
         if self.listed == generation {
             found.names = self.hits[..self.names].to_vec();
         }
+        let clips = std::mem::take(&mut found.clips);
         let (hits, names) = bands(found);
-        self.relist(|this| (this.hits, this.names) = (hits, names));
+        self.relist(|this| {
+            this.clip_hits = clips;
+            this.hits = hits;
+            this.names = names;
+        });
         self.query = query;
         self.listed = generation;
     }
@@ -608,12 +685,14 @@ mod tests {
         let (all, names) = bands(Found {
             names: hits(&["/n1", "/n2"]),
             rest: hits(&["/m1", "/n2", "/m2"]),
+            clips: Vec::new(),
         });
         assert_eq!((paths(&all), names), (vec!["/n1", "/n2", "/m1", "/m2"], 2));
         // At most three names; a fourth stays wherever meaning ranked it.
         let (all, names) = bands(Found {
             names: hits(&["/1", "/2", "/3", "/4"]),
             rest: hits(&["/m", "/4"]),
+            clips: Vec::new(),
         });
         assert_eq!(
             (paths(&all), names),

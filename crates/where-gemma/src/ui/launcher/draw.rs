@@ -36,6 +36,7 @@ impl Launcher {
                 Chip::Only(Scope::Audio) => "Audio".to_string(),
                 Chip::Only(Scope::Video) => "Video".to_string(),
                 Chip::Only(Scope::Programs) => "Programs".to_string(),
+                Chip::Only(Scope::Clipboard) => "Clipboard".to_string(),
                 Chip::Only(Scope::Files) => "Files".to_string(),
                 Chip::Plugin { name, .. } => name.clone(),
                 Chip::Similar(path) => format!("Similar to {}", file_name(path)),
@@ -274,10 +275,11 @@ impl Launcher {
             Some(Chip::Only(Scope::Images)) => "Meaning · images",
             Some(Chip::Only(Scope::Audio)) => "Meaning · audio",
             Some(Chip::Only(Scope::Video)) => "Meaning · video",
-            // Programs and plugin scopes list no files, so this is never drawn there.
-            Some(Chip::Only(Scope::Files | Scope::Programs) | Chip::Plugin { .. }) | None => {
-                "Meaning"
-            }
+            // Programs, clipboard, and plugin scopes list no files, so this is never drawn there.
+            Some(
+                Chip::Only(Scope::Files | Scope::Programs | Scope::Clipboard) | Chip::Plugin { .. },
+            )
+            | None => "Meaning",
         }
     }
 
@@ -289,6 +291,9 @@ impl Launcher {
     fn list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette(cx);
         let rest = self.rest_title();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
         let mut rows = Vec::new();
         let mut prev_plugin: Option<&str> = None;
         for (ix, ph) in self.plugin_hits.iter().enumerate() {
@@ -306,6 +311,13 @@ impl Launcher {
             let ix = self.plugin_hits.len() + i;
             rows.push(self.app_row(ix, cx).into_any_element());
         }
+        if !self.clip_hits.is_empty() {
+            rows.push(band("Clipboard", "", p).into_any_element());
+        }
+        for (i, clip) in self.clip_hits.iter().enumerate() {
+            let ix = self.plugin_hits.len() + self.apps.len() + i;
+            rows.push(self.clip_row(ix, clip, now, cx).into_any_element());
+        }
         if self.names > 0 {
             rows.push(band("Names", "instant", p).into_any_element());
         }
@@ -313,7 +325,7 @@ impl Launcher {
             if i == self.names {
                 rows.push(band(rest, "", p).into_any_element());
             }
-            let ix = self.plugin_hits.len() + self.apps.len() + i;
+            let ix = self.plugin_hits.len() + self.apps.len() + self.clip_hits.len() + i;
             rows.push(self.row(ix, hit, cx).into_any_element());
         }
         if self.meaning_pending() {
@@ -428,12 +440,20 @@ impl Launcher {
         // While indexing is held back, nothing counts what is left to read.
         let held = self.notice().is_some_and(|n| n.icon.is_some()) && !self.core.model_missing;
         let programs = self.programs();
+        let clipboard = self.clipboard();
         let plugin_name = match &self.scope {
             Some(Chip::Plugin { name, .. }) => Some(name.as_str()),
             _ => None,
         };
         let line = match () {
             _ if programs => "No program has that name".to_string(),
+            _ if clipboard => {
+                if self.query.trim().is_empty() {
+                    "Copy text or a screenshot to save it in clipboard history".to_string()
+                } else {
+                    "No clipboard entry matches".to_string()
+                }
+            }
             _ if plugin_name.is_some() => {
                 format!("No results from {}", plugin_name.unwrap_or_default())
             }
@@ -453,7 +473,7 @@ impl Launcher {
         let step = |label: &'static str| Button::new("next-step").outline().label(label);
         let step = match &self.scope {
             Some(Chip::Similar(_)) => None,
-            _ if !programs && plugin_name.is_none() && unread == 0 && !held => Some(
+            _ if !programs && !clipboard && plugin_name.is_none() && unread == 0 && !held => Some(
                 step("Check folders").on_click(cx.listener(|this, _, window, cx| {
                     close(window, cx);
                     settings_window::show(this.core.clone(), cx);
@@ -577,6 +597,7 @@ impl Launcher {
         }
         let plugin = self.plugin_hit(self.selected);
         let app = self.app(self.selected);
+        let clip = self.clip_hit(self.selected);
         let selected = self.active_hit(self.selected);
         // The list's preview pane names the selected file; the grid has only this.
         let named = selected.as_ref().filter(|_| self.grid_shown()).map(|hit| {
@@ -614,7 +635,8 @@ impl Launcher {
             true => "Launch in terminal".to_string(),
             false => "Launch".to_string(),
         });
-        let verb = plugin_verb.or(launch).or_else(|| {
+        let clip_verb = clip.map(|_| "Copy".to_string());
+        let verb = plugin_verb.or(launch).or(clip_verb).or_else(|| {
             let hit = selected.as_ref()?;
             let key = (hit.path.clone(), hit.loc.clone());
             let details = self.details.get(&key).and_then(Option::as_ref);
@@ -622,18 +644,30 @@ impl Launcher {
         });
         let plugin_secondary =
             plugin.and_then(|ph| ph.item.secondary.as_ref().map(|s| s.verb.clone()));
+        let clip_secondary = clip.map(|c| if c.pinned { "Unpin" } else { "Pin" }.to_string());
+        let clip_similar = clip.is_some_and(|c| {
+            c.kind == crate::clipboard::ClipKind::Image
+                && !self.core.model_missing
+                && c.image_path.is_some()
+        });
         let copy_verb = selected.as_ref().map(|hit| match preview::kind(&hit.path) {
             preview::Kind::Image => "Copy image",
             _ => "Copy file",
         });
-        let has_selection = plugin.is_some() || app.is_some() || selected.is_some();
+        let has_selection =
+            plugin.is_some() || app.is_some() || clip.is_some() || selected.is_some();
         bar.child(left)
             .children(verb.map(|verb| {
                 key("↵", verb)
                     .text_color(p.ink)
                     .font_weight(FontWeight::MEDIUM)
             }))
-            .children(plugin_secondary.map(|verb| key("Ctrl ↵", verb)))
+            .children(
+                plugin_secondary
+                    .or(clip_secondary)
+                    .map(|verb| key("Ctrl ↵", verb)),
+            )
+            .when(clip_similar, |bar| bar.child(key("Tab", "Similar".into())))
             .children(copy_verb.map(|verb| key("Ctrl C", verb.into())))
             .when(selected.is_some(), |bar| {
                 bar.child(key("Ctrl ↵", "Show in folder".into()))
@@ -732,10 +766,15 @@ impl Launcher {
                             p,
                         )
                     });
-                    let pane = match (self.plugin_hit(self.selected), self.app(self.selected)) {
-                        (Some(ph), _) => Some(self.plugin_pane(ph, p, cx)),
-                        (None, Some(app)) => Some(self.app_pane(app, p, cx)),
-                        (None, None) => file,
+                    let pane = match (
+                        self.plugin_hit(self.selected),
+                        self.app(self.selected),
+                        self.clip_hit(self.selected),
+                    ) {
+                        (Some(ph), _, _) => Some(self.plugin_pane(ph, p, cx)),
+                        (None, Some(app), _) => Some(self.app_pane(app, p, cx)),
+                        (None, None, Some(clip)) => Some(self.clip_pane(clip, now, p)),
+                        (None, None, None) => file,
                     };
                     h_flex()
                         .flex_1()
@@ -984,6 +1023,15 @@ impl Render for Launcher {
                 }
                 if this.palette.is_some() {
                     this.apply_command(this.selected, window, cx);
+                    return;
+                }
+                if let Some(clip) = this.clip_hit(this.selected) {
+                    if clip.kind == crate::clipboard::ClipKind::Image
+                        && !this.core.model_missing
+                        && let Some(path) = &clip.image_path
+                    {
+                        this.example(path.clone(), window, cx);
+                    }
                     return;
                 }
                 match this.hit(this.selected) {

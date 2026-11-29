@@ -131,7 +131,8 @@ pub(super) fn match_palette(
         });
     }
 
-    match_filter_value(token_start, tail, facets, was_value_palette)
+    let clipboard = matches!(scope, Some(Chip::Only(Scope::Clipboard)));
+    match_filter_value(token_start, tail, facets, clipboard, was_value_palette)
 }
 
 /// Returns `(token_start, tail)` for the trailing token under the caret (assuming end of input).
@@ -166,6 +167,7 @@ fn match_filter_value(
     token_start: usize,
     tail: &str,
     facets: &FilterFacets,
+    clipboard: bool,
     was_value_palette: bool,
 ) -> Option<PaletteState> {
     let (raw_key, rest) = tail.split_once(':')?;
@@ -187,22 +189,44 @@ fn match_filter_value(
             .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
             .filter(|e| !e.is_empty())
             .collect();
-        let mut ranked: Vec<(u8, usize, &str, usize)> = facets
-            .exts
-            .iter()
-            .enumerate()
-            .filter(|(_, (ext, _))| !already.contains(ext))
-            .filter_map(|(i, (ext, count))| {
-                let tier = if partial.is_empty() || ext.starts_with(&partial) {
-                    0
-                } else if ext.contains(&partial) {
-                    1
-                } else {
-                    return None;
-                };
-                Some((tier, i, ext.as_str(), *count))
-            })
-            .collect();
+        let clip_types = [
+            ("image", "Copied screenshots & images"),
+            ("text", "Copied text"),
+        ];
+        let mut ranked: Vec<(u8, usize, &str, String)> = if clipboard {
+            clip_types
+                .iter()
+                .enumerate()
+                .filter(|(_, (ext, _))| !already.iter().any(|a| a == ext))
+                .filter_map(|(i, (ext, desc))| {
+                    let tier = if partial.is_empty() || ext.starts_with(&partial) {
+                        0
+                    } else if ext.contains(&partial) {
+                        1
+                    } else {
+                        return None;
+                    };
+                    Some((tier, i, *ext, (*desc).to_string()))
+                })
+                .collect()
+        } else {
+            facets
+                .exts
+                .iter()
+                .enumerate()
+                .filter(|(_, (ext, _))| !already.contains(ext))
+                .filter_map(|(i, (ext, count))| {
+                    let tier = if partial.is_empty() || ext.starts_with(&partial) {
+                        0
+                    } else if ext.contains(&partial) {
+                        1
+                    } else {
+                        return None;
+                    };
+                    Some((tier, i, ext.as_str(), format!("{count} indexed files")))
+                })
+                .collect()
+        };
         ranked.sort_by_key(|(tier, i, _, _)| (*tier, *i));
         let exact_sole = ranked.len() == 1 && !partial.is_empty() && ranked[0].2 == partial;
         if ranked.is_empty() || exact_sole {
@@ -211,20 +235,35 @@ fn match_filter_value(
         let commands = ranked
             .into_iter()
             .take(15)
-            .map(|(_, _, ext, count)| {
+            .map(|(_, _, ext, summary)| {
                 let token = format!("{raw_key}:{prev_list}{ext}");
+                let icon = if clipboard && ext == "image" {
+                    IconName::FileImage
+                } else if clipboard {
+                    IconName::FileText
+                } else {
+                    IconName::Tag
+                };
                 Command {
                     id: format!("val:{token}"),
                     group: CommandGroup::Suggestion,
-                    title: format!(".{ext}"),
+                    title: if clipboard {
+                        ext.to_string()
+                    } else {
+                        format!(".{ext}")
+                    },
                     prefix: token.clone(),
                     aliases: Vec::new(),
-                    summary: format!("{count} indexed files"),
-                    detail: format!(
-                        "Prefill {token} (comma-separate values like ext:pdf,md to match multiple types)."
-                    ),
+                    summary,
+                    detail: if clipboard {
+                        format!("Prefill {token} to filter clipboard history.")
+                    } else {
+                        format!(
+                            "Prefill {token} (comma-separate values like ext:pdf,md to match multiple types)."
+                        )
+                    },
                     examples: Vec::new(),
-                    icon: IconName::Tag,
+                    icon,
                     action: CommandAction::Filter(format!("{token} ")),
                 }
             })
@@ -236,7 +275,7 @@ fn match_filter_value(
         });
     }
 
-    if key_lower == "in" {
+    if !clipboard && key_lower == "in" {
         if rest.starts_with('"') && rest.len() > 1 && rest.ends_with('"') {
             return None;
         }
@@ -362,7 +401,15 @@ fn filter_commands(
             ranked.push((tier, idx, cmd));
         }
     }
-    ranked.sort_by_key(|(tier, idx, cmd)| (group_bucket(cmd.group, filters_first), *tier, *idx));
+    let mut min_tier = [u8::MAX; 4];
+    for &(tier, _, ref cmd) in &ranked {
+        let b = usize::from(group_bucket(cmd.group, filters_first));
+        min_tier[b] = min_tier[b].min(tier);
+    }
+    ranked.sort_by_key(|(tier, idx, cmd)| {
+        let bucket = group_bucket(cmd.group, filters_first);
+        (min_tier[usize::from(bucket)], bucket, *tier, *idx)
+    });
     ranked.into_iter().map(|(_, _, cmd)| cmd).collect()
 }
 
@@ -468,6 +515,22 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
             ],
             icon: IconName::AppWindow,
             action: CommandAction::Scope(Scope::Programs),
+        },
+        Command {
+            id: "scope:clipboard".into(),
+            group: CommandGroup::Scope,
+            title: "Clipboard".into(),
+            prefix: "cb:".into(),
+            aliases: vec!["clip:".into(), "clipboard:".into()],
+            summary: "Search copied text & screenshots".into(),
+            detail: "Browse and semantically search Wayland clipboard history stored locally with private permissions.".into(),
+            examples: vec![
+                ("cb:".into(), "Browse recent copies".into()),
+                ("cb: last:24h".into(), "Copies from the last 24 hours".into()),
+                ("cb: type:image".into(), "Copied screenshots & images".into()),
+            ],
+            icon: IconName::Clipboard,
+            action: CommandAction::Scope(Scope::Clipboard),
         },
     ];
 
@@ -1002,6 +1065,7 @@ mod tests {
         let pal = match_palette(":", None, &plugins(), &f, false).unwrap();
         assert_eq!(pal.mode, PaletteMode::Leading);
         assert!(pal.commands.iter().any(|c| c.id == "scope:code"));
+        assert!(pal.commands.iter().any(|c| c.id == "scope:clipboard"));
         assert!(pal.commands.iter().any(|c| c.id == "filter:ext"));
         assert!(pal.commands.iter().any(|c| c.id == "filter:not_ext"));
         assert!(pal.commands.iter().any(|c| c.id == "filter:not_in"));
@@ -1165,6 +1229,18 @@ mod tests {
             CommandAction::Filter("last:7d ".into())
         );
         assert_eq!(match_palette("last:7d", None, &plugins(), &f, true), None);
+
+        // Inside `Scope::Clipboard`, `type:` suggests `image` and `text` even when file facets are empty.
+        let cb_type = match_palette(
+            "type:",
+            Some(&Chip::Only(Scope::Clipboard)),
+            &plugins(),
+            &FilterFacets::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(cb_type.commands[0].title, "image");
+        assert_eq!(cb_type.commands[1].title, "text");
     }
 
     #[test]

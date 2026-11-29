@@ -6,10 +6,12 @@
 //! `where-gemma similar FILE` open the launcher with files similar to FILE
 //! `where-gemma index`      bring the index up to date once, then exit
 //! `where-gemma search Q`   print results for Q (`code:`, `images:`, `audio:`, `video:` or `c:`, `i:`, `a:`, `v:` narrow it;
-//!                            `programs:` or `p:` lists installed apps; `=`, `calc:` or plugin prefixes query plugins)
+//!                            `programs:` or `p:` lists installed apps; `cb:`/`clip:` searches clipboard history; `=`, `calc:`, `repo:` or plugin prefixes query plugins)
+//! `where-gemma clipboard clear` clear saved clipboard history
 //! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
 
 mod app;
+mod clipboard;
 mod config;
 mod desktop;
 mod index;
@@ -63,9 +65,16 @@ fn main() -> Result<()> {
             anyhow::ensure!(path.is_file(), "{} isn't a file", path.display());
             gui(Some(Cmd::Similar(path)))?
         }
+        Some("clipboard")
+            if args.get(1).map(String::as_str) == Some("clear") && args.len() == 2 =>
+        {
+            let core = Core::open_any(&data_dir().join("index.db"))?;
+            let removed = core.clipboard.clear(&core.clipboard.conn()?, true)?;
+            println!("cleared {removed} clipboard entries");
+        }
         Some(_) => {
             eprintln!(
-                "usage: where-gemma [daemon | find QUERY | similar FILE | index | search QUERY | eval [DIR]]"
+                "usage: where-gemma [daemon | find QUERY | similar FILE | index | search QUERY | clipboard clear | eval [DIR]]"
             );
             std::process::exit(2);
         }
@@ -78,6 +87,23 @@ fn search(query: &str) -> Result<()> {
     if let Some((Scope::Programs, words)) = Scope::split(query) {
         for app in apps::find(&apps::scan(), words, true).0 {
             println!("{}  {}", app.name, app.file.display());
+        }
+        return Ok(());
+    }
+    if let Some((Scope::Clipboard, words)) = Scope::split(query) {
+        let core = Core::open_any(&data_dir().join("index.db"))?;
+        let hits = if words.trim().is_empty() || core.model_missing {
+            core.quick_clipboard(query)?
+        } else {
+            core.search_clipboard(query)?
+        };
+        for hit in hits {
+            println!(
+                "{:.3}  {}\t{}",
+                hit.score,
+                hit.kind.label(),
+                clipboard::clip_title(&hit)
+            );
         }
         return Ok(());
     }
@@ -138,6 +164,13 @@ fn gui(req: Option<Cmd>) -> Result<()> {
     } else {
         indexer::start(
             core.store.clone(),
+            core.embedder.clone(),
+            core.control.clone(),
+        );
+    }
+    if config::get().clipboard_history() {
+        clipboard::watch::start(
+            core.clipboard.clone(),
             core.embedder.clone(),
             core.control.clone(),
         );

@@ -261,7 +261,7 @@ fn meta(hit: &Hit, details: Option<&Details>, now: i64) -> String {
 }
 
 /// "Mar 3", with the year when it isn't this one. Local time.
-fn short_date(mtime: i64, now: i64) -> String {
+pub fn short_date(mtime: i64, now: i64) -> String {
     let local = |secs: i64| schedule::local(UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64));
     let (then, now) = (local(mtime), local(now));
     let month = MONTHS[then.tm_mon as usize % 12];
@@ -272,7 +272,7 @@ fn short_date(mtime: i64, now: i64) -> String {
     }
 }
 
-fn human_size(bytes: u64) -> String {
+pub fn human_size(bytes: u64) -> String {
     let kb = bytes as f64 / 1024.;
     if bytes < 1024 {
         format!("{bytes} B")
@@ -348,7 +348,7 @@ fn numbered(text: &str, first: usize, words: &[String]) -> Vec<(usize, String)> 
 }
 
 /// `text` with the query words on the yellow marker.
-fn marked(text: String, words: &[String], p: Palette) -> StyledText {
+pub fn marked(text: String, words: &[String], p: Palette) -> StyledText {
     let style = HighlightStyle {
         color: Some(p.marker_ink),
         background_color: Some(p.marker),
@@ -485,7 +485,7 @@ pub fn pane(s: Shown, p: Palette) -> Div {
 }
 
 /// A white (or near-black) sheet the evidence sits on.
-fn sheet(p: Palette) -> Div {
+pub fn sheet(p: Palette) -> Div {
     v_flex()
         .flex_1()
         .min_h_0()
@@ -553,7 +553,7 @@ fn column(hit: &Hit, words: &[String], p: Palette) -> Div {
 }
 
 /// The image, page or frame, whole. An image gpui can't decode shows its type instead.
-fn picture(image: Arc<RenderImage>) -> Div {
+pub fn picture(image: Arc<RenderImage>) -> Div {
     // Absolute, so a tall picture's own size can't stretch the pane.
     div().relative().flex_1().min_h_0().child(
         img(image)

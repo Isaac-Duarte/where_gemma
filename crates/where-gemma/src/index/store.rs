@@ -70,10 +70,12 @@ pub enum Scope {
     Video,
     /// Installed applications, not files: the index holds none.
     Programs,
+    /// Wayland clipboard history: stored in its own SQLite database.
+    Clipboard,
 }
 
 /// What a query may start with to narrow it; each scope's own name comes first.
-const PREFIXES: [(&str, Scope); 15] = [
+const PREFIXES: [(&str, Scope); 18] = [
     ("code:", Scope::Code),
     ("images:", Scope::Images),
     ("image:", Scope::Images),
@@ -84,11 +86,14 @@ const PREFIXES: [(&str, Scope); 15] = [
     ("program:", Scope::Programs),
     ("apps:", Scope::Programs),
     ("app:", Scope::Programs),
+    ("clipboard:", Scope::Clipboard),
+    ("clip:", Scope::Clipboard),
     ("c:", Scope::Code),
     ("i:", Scope::Images),
     ("a:", Scope::Audio),
     ("v:", Scope::Video),
     ("p:", Scope::Programs),
+    ("cb:", Scope::Clipboard),
 ];
 
 impl Scope {
@@ -936,16 +941,16 @@ fn short(v: &[f32]) -> Vec<f32> {
     s.iter().map(|x| x / n).collect()
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn to_blob(v: &[f32]) -> Vec<u8> {
+pub(crate) fn to_blob(v: &[f32]) -> Vec<u8> {
     debug_assert_eq!(v.len(), DIMS);
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn from_blob(b: &[u8]) -> Vec<f32> {
+pub(crate) fn from_blob(b: &[u8]) -> Vec<f32> {
     b.as_chunks::<4>()
         .0
         .iter()
@@ -1198,6 +1203,7 @@ mod tests {
             (Scope::Audio, "audio a"),
             (Scope::Video, "video videos v"),
             (Scope::Programs, "programs program apps app p"),
+            (Scope::Clipboard, "clipboard clip cb"),
         ] {
             for word in words.split(' ') {
                 let typed = format!("{word}:dog");

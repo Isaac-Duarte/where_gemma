@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 
+use crate::clipboard::{self, ClipHit, ClipboardStore};
 use crate::config::power::Mode;
 use crate::config::{self, data_dir, schedule};
 use crate::index::control::Control;
@@ -59,6 +60,7 @@ impl Cmd {
 
 pub struct Core {
     pub store: Arc<Store>,
+    pub clipboard: Arc<ClipboardStore>,
     pub embedder: Embedder,
     pub control: Arc<Control>,
     pub plugins: Arc<crate::plugins::Registry>,
@@ -98,10 +100,16 @@ impl Core {
 
     /// For the app, which can still search names without the model.
     pub(crate) fn open_any(db: &Path) -> Result<Self> {
-        std::fs::create_dir_all(db.parent().unwrap_or(&data_dir()))?;
+        let fallback = data_dir();
+        let base = db.parent().unwrap_or(&fallback);
+        std::fs::create_dir_all(base)?;
         let model = model_path();
         Ok(Self {
             store: Arc::new(Store::open(db)?),
+            clipboard: Arc::new(ClipboardStore::open(
+                &base.join("clipboard.db"),
+                &base.join("clipboard"),
+            )?),
             model_missing: !model.exists(),
             embedder: Embedder::spawn(model),
             control: Arc::default(),
@@ -258,6 +266,43 @@ impl Core {
             None,
             results(scope),
         )
+    }
+
+    /// Keyword and filter matches in clipboard history, without the model.
+    pub fn quick_clipboard(&self, query: &str) -> Result<Vec<ClipHit>> {
+        let (_, filter, q) = parse_query(query);
+        let conn = self.clipboard.conn()?;
+        if q.is_empty() {
+            return self.clipboard.recent(&conn, &filter, RESULTS);
+        }
+        let q: String = q.chars().take(2000).collect();
+        self.clipboard.quick(&conn, &q, &filter, RESULTS)
+    }
+
+    /// Semantic + keyword search over clipboard history, embedding any pending items first.
+    pub fn search_clipboard(&self, query: &str) -> Result<Vec<ClipHit>> {
+        let (_, filter, q) = parse_query(query);
+        let conn = self.clipboard.conn()?;
+        if q.is_empty() {
+            return self.clipboard.recent(&conn, &filter, RESULTS);
+        }
+        let q: String = q.chars().take(2000).collect();
+        if let Err(e) = clipboard::embed_pending(
+            &self.clipboard,
+            &self.embedder,
+            embed::supports(embed::Modality::Image),
+            20,
+        ) {
+            if e.is::<embed::Unavailable>() {
+                return Err(e);
+            }
+            eprintln!("where-gemma: clipboard catch-up skipped: {e:#}");
+        }
+        let v = self
+            .embedder
+            .embed(vec![embed::query_prompt(&q, false)])?
+            .remove(0);
+        self.clipboard.search(&conn, &v, &q, &filter, RESULTS)
     }
 }
 

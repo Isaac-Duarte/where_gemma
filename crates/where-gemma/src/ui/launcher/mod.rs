@@ -12,6 +12,7 @@ use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOpti
 use gpui_kit::*;
 
 use crate::app::Core;
+use crate::clipboard::{ClipHit, ClipKind};
 use crate::config::{self, Settings};
 use crate::desktop::apps::{self, App as Program};
 use crate::index::filter;
@@ -25,6 +26,7 @@ use where_gemma_plugin::Action;
 
 mod actions;
 mod catalog;
+mod clipboard;
 mod commands;
 mod draw;
 mod grid;
@@ -324,6 +326,8 @@ pub struct Launcher {
     apps: Vec<Arc<Program>>,
     /// The first app is a good enough match to be what Enter means.
     good_app: bool,
+    /// Matching clipboard history entries when scoped to `Clipboard`.
+    clip_hits: Vec<ClipHit>,
     /// The name matches, then the rest.
     hits: Vec<Hit>,
     names: usize,
@@ -472,6 +476,7 @@ impl Launcher {
             plugin_gen: 0,
             apps: Vec::new(),
             good_app: false,
+            clip_hits: Vec::new(),
             hits: Vec::new(),
             names: 0,
             by_words: false,
@@ -525,11 +530,13 @@ impl Launcher {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
-    /// The rows that can be selected: commands while palette is open, else plugins, apps, files.
+    /// The rows that can be selected: commands while palette is open, else plugins, apps, clipboard, files.
     fn rows(&self) -> usize {
         match &self.palette {
             Some(pal) => pal.commands.len(),
-            None => self.plugin_hits.len() + self.apps.len() + self.hits.len(),
+            None => {
+                self.plugin_hits.len() + self.apps.len() + self.clip_hits.len() + self.hits.len()
+            }
         }
     }
 
@@ -541,10 +548,15 @@ impl Launcher {
         self.apps.get(ix.checked_sub(self.plugin_hits.len())?)
     }
 
-    /// The file on row `ix`; `None` for a plugin or app row.
+    pub(super) fn clip_hit(&self, ix: usize) -> Option<&ClipHit> {
+        self.clip_hits
+            .get(ix.checked_sub(self.plugin_hits.len() + self.apps.len())?)
+    }
+
+    /// The file on row `ix`; `None` for a plugin, app, or clipboard row.
     fn hit(&self, ix: usize) -> Option<&Hit> {
         self.hits
-            .get(ix.checked_sub(self.plugin_hits.len() + self.apps.len())?)
+            .get(ix.checked_sub(self.plugin_hits.len() + self.apps.len() + self.clip_hits.len())?)
     }
 
     /// The selected file's hit with `active_match` applied (for preview, footer, and Enter).
@@ -557,12 +569,14 @@ impl Launcher {
         }
     }
 
-    /// What tells a row apart: plugin key, file, or app's desktop entry.
+    /// What tells a row apart: plugin key, file, clipboard key, or app's desktop entry.
     fn path_at(&self, ix: usize) -> Option<&Path> {
         if let Some(ph) = self.plugin_hit(ix) {
             Some(&ph.key)
         } else if let Some(app) = self.app(ix) {
             Some(&app.file)
+        } else if let Some(clip) = self.clip_hit(ix) {
+            Some(&clip.key)
         } else {
             self.hit(ix).map(|h| h.path.as_path())
         }
@@ -582,6 +596,7 @@ impl Launcher {
         list_child_index(
             &plugin_ids,
             self.apps.len(),
+            self.clip_hits.len(),
             self.names,
             self.hits.len(),
             ix,
@@ -591,6 +606,10 @@ impl Launcher {
     /// The programs scope lists every app and no files.
     fn programs(&self) -> bool {
         self.scope == Some(Chip::Only(Scope::Programs))
+    }
+
+    pub(super) fn clipboard(&self) -> bool {
+        self.scope == Some(Chip::Only(Scope::Clipboard))
     }
 
     fn plugin_scoped(&self) -> bool {
@@ -640,6 +659,7 @@ impl Launcher {
                 self.plugin_hits.len(),
                 self.good_app,
                 self.apps.len(),
+                self.clip_hits.len(),
                 self.hits.len(),
             )
         });
@@ -846,6 +866,8 @@ impl Launcher {
             actions::build_plugin_actions(ph)
         } else if let Some(app) = self.app(self.selected) {
             actions::build_app_actions(app)
+        } else if let Some(clip) = self.clip_hit(self.selected) {
+            actions::build_clipboard_actions(clip, self.core.model_missing)
         } else if let Some(hit) = self.active_hit(self.selected) {
             let key = (hit.path.clone(), hit.loc.clone());
             let open_verb = self
@@ -955,7 +977,71 @@ impl Launcher {
             } => {
                 self.execute_plugin_action(plugin_id, item_id, secondary, action, window, cx);
             }
+            actions::MenuOp::CopyClip(clip) => {
+                self.copy_clip_and_close(clip, window, cx);
+            }
+            actions::MenuOp::TogglePinClip(id) => {
+                self.mutate_clip(window, cx, move |core| {
+                    let conn = core.clipboard.conn()?;
+                    core.clipboard.toggle_pin(&conn, id)?;
+                    Ok(())
+                });
+            }
+            actions::MenuOp::DeleteClip(id) => {
+                self.mutate_clip(window, cx, move |core| {
+                    let conn = core.clipboard.conn()?;
+                    core.clipboard.delete(&conn, id)
+                });
+            }
+            actions::MenuOp::ClearClips => {
+                self.mutate_clip(window, cx, move |core| {
+                    let conn = core.clipboard.conn()?;
+                    core.clipboard.clear(&conn, false)?;
+                    Ok(())
+                });
+            }
         }
+    }
+
+    fn copy_clip_and_close(&mut self, clip: ClipHit, window: &mut Window, cx: &mut Context<Self>) {
+        match clip.kind {
+            ClipKind::Text => {
+                cx.write_to_clipboard(ClipboardItem::new_string(clip.text));
+                close(window, cx);
+            }
+            ClipKind::Image => {
+                let Some(path) = clip.image_path else {
+                    return;
+                };
+                self.launch_in_bg(window, cx, move || {
+                    crate::desktop::open::copy_image(&path)?;
+                    Ok(None)
+                });
+            }
+        }
+    }
+
+    fn mutate_clip(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        op: impl FnOnce(&Core) -> anyhow::Result<()> + Send + 'static,
+    ) {
+        let core = self.core.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { op(&core) })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                match res {
+                    Ok(()) => this.search(cx),
+                    Err(e) => this.open_error = Some(format!("{e:#}.")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Opens off the UI thread: finding the default app and D-Bus calls can stall.
@@ -975,6 +1061,19 @@ impl Launcher {
             };
             let Some(action) = action else { return };
             self.execute_plugin_action(ph.plugin_id, ph.item.id, reveal, action, window, cx);
+            return;
+        }
+        if let Some(clip) = self.clip_hit(self.selected).cloned() {
+            if reveal {
+                let id = clip.id;
+                self.mutate_clip(window, cx, move |core| {
+                    let conn = core.clipboard.conn()?;
+                    core.clipboard.toggle_pin(&conn, id)?;
+                    Ok(())
+                });
+            } else {
+                self.copy_clip_and_close(clip, window, cx);
+            }
             return;
         }
         let app = self.app(self.selected).cloned();
@@ -1089,6 +1188,18 @@ impl Launcher {
             close(window, cx);
             return;
         }
+        if let Some(clip) = self.clip_hit(self.selected).cloned() {
+            match (path_only, clip.kind, &clip.image_path) {
+                (true, ClipKind::Image, Some(p)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        p.to_string_lossy().into_owned(),
+                    ));
+                    close(window, cx);
+                }
+                _ => self.copy_clip_and_close(clip, window, cx),
+            }
+            return;
+        }
         let Some(hit) = self.active_hit(self.selected) else {
             return;
         };
@@ -1180,6 +1291,7 @@ impl Launcher {
         let empty = raw.trim().is_empty()
             || (self.palette.is_none()
                 && !self.programs()
+                && !self.clipboard()
                 && !self.plugin_scoped()
                 && self.rows() == 0
                 && !self.searching()
@@ -1234,6 +1346,7 @@ impl Launcher {
             Some(Chip::Only(Scope::Audio)) => "Describe the recording".to_string(),
             Some(Chip::Only(Scope::Video)) => "Describe the video".to_string(),
             Some(Chip::Only(Scope::Programs)) => "Type a program's name".to_string(),
+            Some(Chip::Only(Scope::Clipboard)) => "Search copied text & images".to_string(),
             Some(Chip::Plugin { name, .. }) => format!("Search {name}"),
             _ if !self.core.model_missing => {
                 "Search files, apps, or type : for commands".to_string()
@@ -1256,6 +1369,30 @@ impl Launcher {
     /// Finds or renders the selected hit's preview image, and reads its details, off the UI
     /// thread.
     fn request(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.clip_hit(self.selected).is_some() {
+            if let Some(path) = self
+                .clip_hit(self.selected)
+                .and_then(|c| c.image_path.clone())
+            {
+                let key = (path.clone(), String::new());
+                if !self.thumbs.contains_key(&key) {
+                    self.thumbs.insert(key.clone(), None);
+                    let edge = (PICTURE * window.scale_factor()).ceil() as u32;
+                    let image = cx
+                        .background_executor()
+                        .spawn(async move { preview::thumbnail(&path, edge) });
+                    cx.spawn(async move |this, cx| {
+                        let image = image.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.thumbs.insert(key, Some(image));
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            return;
+        }
         let Some(hit) = self.active_hit(self.selected) else {
             return;
         };
@@ -1336,6 +1473,7 @@ impl Launcher {
 fn list_child_index(
     plugin_ids: &[&str],
     apps: usize,
+    clips: usize,
     names: usize,
     hits: usize,
     ix: usize,
@@ -1355,26 +1493,28 @@ fn list_child_index(
     };
     let headers = [
         apps > 0 && ix >= plugins,
-        names > 0 && ix >= plugins + apps,
-        hits > 0 && ix >= plugins + apps + names,
+        clips > 0 && ix >= plugins + apps,
+        names > 0 && ix >= plugins + apps + clips,
+        hits > 0 && ix >= plugins + apps + clips + names,
     ];
     ix + plugin_headers + headers.into_iter().filter(|h| *h).count()
 }
 
-/// Where the selection starts: strong or scoped plugins first, then good app matches, else files.
+/// Where the selection starts: strong or scoped plugins first, then good app matches, else clips/files.
 fn default_row(
     plugin_scoped: bool,
     top_plugin_priority: Option<i32>,
     plugins: usize,
     good_app: bool,
     apps: usize,
+    clips: usize,
     hits: usize,
 ) -> usize {
     if plugins > 0 && (plugin_scoped || top_plugin_priority.is_some_and(|p| p >= 80)) {
         0
     } else if good_app {
         plugins
-    } else if hits > 0 {
+    } else if clips > 0 || hits > 0 {
         plugins + apps
     } else {
         0
@@ -1393,21 +1533,23 @@ mod tests {
     #[test]
     fn list_child_index_accounts_for_plugin_apps_and_file_headers() {
         let plugins = ["calc", "uuid", "uuid"];
-        assert_eq!(list_child_index(&plugins, 2, 1, 2, 0), 0);
-        assert_eq!(list_child_index(&plugins, 2, 1, 2, 1), 3);
-        assert_eq!(list_child_index(&plugins, 2, 1, 2, 2), 4);
-        assert_eq!(list_child_index(&plugins, 2, 1, 2, 3), 6);
-        assert_eq!(list_child_index(&plugins, 2, 1, 2, 5), 9);
-        assert_eq!(list_child_index(&plugins, 2, 1, 2, 6), 11);
-        assert_eq!(list_child_index(&[], 0, 2, 3, 2), 4);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 0), 0);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 1), 3);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 2), 4);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 3), 6);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 5), 9);
+        assert_eq!(list_child_index(&plugins, 2, 0, 1, 2, 6), 11);
+        assert_eq!(list_child_index(&[], 0, 0, 2, 3, 2), 4);
+        assert_eq!(list_child_index(&[], 0, 3, 0, 0, 1), 2);
     }
 
     #[test]
     fn default_row_prefers_high_priority_plugins_then_apps_then_files() {
-        assert_eq!(default_row(false, Some(100), 1, true, 2, 5), 0);
-        assert_eq!(default_row(true, Some(10), 1, false, 0, 0), 0);
-        assert_eq!(default_row(false, Some(20), 1, true, 2, 5), 1);
-        assert_eq!(default_row(false, Some(20), 1, false, 2, 5), 3);
-        assert_eq!(default_row(false, None, 0, false, 2, 0), 0);
+        assert_eq!(default_row(false, Some(100), 1, true, 2, 0, 5), 0);
+        assert_eq!(default_row(true, Some(10), 1, false, 0, 0, 0), 0);
+        assert_eq!(default_row(false, Some(20), 1, true, 2, 0, 5), 1);
+        assert_eq!(default_row(false, Some(20), 1, false, 2, 0, 5), 3);
+        assert_eq!(default_row(false, None, 0, false, 0, 4, 0), 0);
+        assert_eq!(default_row(false, None, 0, false, 2, 0, 0), 0);
     }
 }

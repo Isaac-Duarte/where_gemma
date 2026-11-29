@@ -31,6 +31,7 @@ const HEADER: &str = "\
 # battery_full_above, battery_pause_below: percent (default 80 and 20). On battery, indexing is
 #          light below the first and stops below the second.
 # plugged_in_only: true indexes nothing while on battery (default false). Searching still works.
+# clipboard_history: watch Wayland clipboard for semantic search with `cb:` (default true).
 # theme:   \"dark\" (default), \"light\" or \"system\" (follows the desktop's colour scheme).
 #          Also in Settings.
 # [[schedule]]: daily blocks, local time, that set the effort or switch indexing off; outside
@@ -44,13 +45,14 @@ const HEADER: &str = "\
 ";
 
 /// The keys a `[[schedule]]` block above them would take in.
-const TOP_KEYS: [&str; 7] = [
+const TOP_KEYS: [&str; 8] = [
     "folders",
     "exclude",
     "model",
     "battery_full_above",
     "battery_pause_below",
     "plugged_in_only",
+    "clipboard_history",
     "theme",
 ];
 
@@ -201,6 +203,8 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     plugged_in_only: Option<toml::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    clipboard_history: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     schedule: Option<toml::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     theme: Option<toml::Value>,
@@ -348,6 +352,16 @@ impl Config {
                 "where-gemma: effort = {v} isn't \"low\", \"medium\" or \"high\"; using medium"
             );
             Effort::default()
+        })
+    }
+
+    pub fn clipboard_history(&self) -> bool {
+        let Some(v) = &self.clipboard_history else {
+            return true;
+        };
+        v.as_bool().unwrap_or_else(|| {
+            eprintln!("where-gemma: clipboard_history = {v} isn't true or false; using true");
+            true
         })
     }
 

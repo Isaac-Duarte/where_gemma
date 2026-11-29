@@ -11,6 +11,7 @@ use where_gemma_plugin::Action;
 
 use super::{FOOT_H, Launcher};
 use crate::app::Core;
+use crate::clipboard::{ClipHit, ClipKind};
 use crate::config::{self, Settings};
 use crate::desktop::apps::App as Program;
 use crate::index::store::Hit;
@@ -37,6 +38,10 @@ pub(super) enum MenuOp {
         secondary: bool,
         action: Action,
     },
+    CopyClip(ClipHit),
+    TogglePinClip(i64),
+    DeleteClip(i64),
+    ClearClips,
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +221,51 @@ pub(super) fn build_app_actions(app: &Arc<Program>) -> Vec<MenuItem> {
             op: MenuOp::CopyText(app.file.to_string_lossy().into_owned()),
         },
     ]
+}
+
+pub(super) fn build_clipboard_actions(clip: &ClipHit, model_missing: bool) -> Vec<MenuItem> {
+    let mut items = vec![
+        MenuItem {
+            label: "Copy to clipboard".into(),
+            hint: "↵",
+            icon: IconName::Copy,
+            op: MenuOp::CopyClip(clip.clone()),
+        },
+        MenuItem {
+            label: if clip.pinned { "Unpin" } else { "Pin" }.into(),
+            hint: "Ctrl ↵",
+            icon: if clip.pinned {
+                IconName::PinOff
+            } else {
+                IconName::Pin
+            },
+            op: MenuOp::TogglePinClip(clip.id),
+        },
+    ];
+    if clip.kind == ClipKind::Image
+        && !model_missing
+        && let Some(path) = &clip.image_path
+    {
+        items.push(MenuItem {
+            label: "Find similar files".into(),
+            hint: "Tab",
+            icon: IconName::Sparkles,
+            op: MenuOp::FindSimilar(path.clone()),
+        });
+    }
+    items.push(MenuItem {
+        label: "Delete entry".into(),
+        hint: "",
+        icon: IconName::Trash,
+        op: MenuOp::DeleteClip(clip.id),
+    });
+    items.push(MenuItem {
+        label: "Clear unpinned history".into(),
+        hint: "",
+        icon: IconName::Eraser,
+        op: MenuOp::ClearClips,
+    });
+    items
 }
 
 fn action_icon(action: &Action) -> IconName {
@@ -471,5 +521,61 @@ mod tests {
             Path::new("/home/u/Docs/Sub"),
             &[PathBuf::from("/home/u/Docs")]
         ));
+    }
+
+    #[test]
+    fn clipboard_actions_cover_copy_pin_similar_delete_and_clear() {
+        let text_clip = super::ClipHit {
+            id: 1,
+            key: "clip://1".into(),
+            kind: super::ClipKind::Text,
+            text: "hello".into(),
+            image_path: None,
+            dims: None,
+            byte_len: 5,
+            copied_at: 10,
+            pinned: false,
+            score: 0.0,
+        };
+        let labels: Vec<String> = super::build_clipboard_actions(&text_clip, false)
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Copy to clipboard",
+                "Pin",
+                "Delete entry",
+                "Clear unpinned history"
+            ]
+        );
+
+        let img_clip = super::ClipHit {
+            id: 2,
+            key: "clip://2".into(),
+            kind: super::ClipKind::Image,
+            text: String::new(),
+            image_path: Some("/tmp/x.png".into()),
+            dims: Some((10, 10)),
+            byte_len: 50,
+            copied_at: 20,
+            pinned: true,
+            score: 0.0,
+        };
+        let img_labels: Vec<String> = super::build_clipboard_actions(&img_clip, false)
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(
+            img_labels,
+            [
+                "Copy to clipboard",
+                "Unpin",
+                "Find similar files",
+                "Delete entry",
+                "Clear unpinned history"
+            ]
+        );
     }
 }

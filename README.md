@@ -43,6 +43,11 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
 - **One kind of media**: start the query with `images:` (`image:`, `i:`), `audio:` (`a:`) or
   `video:` (`videos:`, `v:`) to search only image, audio or video files outside the code index. A
   file is what its type says: a PDF's pages and a video's frames are not images.
+- **Clipboard history (`cb:` / `clip:`):** watches the Wayland clipboard (`wl-paste --watch`) for
+  copied text and screenshots, saves them privately under `~/.local/share/where-gemma/clipboard.db`
+  (`0600` permissions, skipping password-manager / sensitive entries, private keys, and file URIs),
+  and embeds them locally (images on AC power) for semantic lookup. Set `clipboard_history = false`
+  to disable, or run `where-gemma clipboard clear` to wipe saved entries.
 - **Model**: the model loads when the launcher opens (or the indexer needs it), the projector on the first image or audio; both are
   dropped to free GPU memory 3 minutes after a search, or 30 s after the indexer is done. The
   journal logs each load and unload. If the GPU can't hold the model, indexing waits (1 min,
@@ -151,6 +156,7 @@ effort = "medium"                          # low, medium (default) or high
 battery_full_above = 80                    # percent: on battery, indexing is light below this
 battery_pause_below = 20                   # percent: on battery, indexing stops below this
 plugged_in_only = false                    # true: index nothing while on battery
+clipboard_history = true                   # false: disable Wayland clipboard history
 theme = "dark"                             # dark (default), light or system
 
 [[schedule]]                               # any number, below every setting above
@@ -203,6 +209,8 @@ where-gemma search "code: retry with exponential backoff"
 where-gemma search "images: dog on a beach"   # up to 200 for images: and video:, else 40
 where-gemma search "p: fire"  # installed apps, without the model or index; "p:" lists them all
 where-gemma search "r: gemma" # git repositories under indexed folders ("r:" lists all)
+where-gemma search "cb: screenshot of receipt" # search saved clipboard text & images ("cb:" lists recent)
+where-gemma clipboard clear  # wipe saved clipboard history
 where-gemma search "= 1280 * 1.75"  # built-in calculator & unit conversions (or any plugin prefix)
 where-gemma eval [DIR]       # recall@1/@5, MRR over DIR/corpus + DIR/queries.tsv (default evals/)
 ```
@@ -237,7 +245,7 @@ nothing wrong the bar is just the field; while indexing, paused or waiting it sa
 | `Tab` | Files similar to the selected one (or autofill in the `:` palette) |
 | `:` (or click `:`) | Command & prefix palette with clickable examples; `:` mid-query autofills filters |
 | `ext:`/`type:`, `-ext:`/`-type:`, `in:`, `-in:`, `last:`, `after:`, `before:` | Inline filters and exclusions with live value autofill (e.g. `ext:pdf,md -in:archive last:7d`); filter-only queries list newest first without the GPU |
-| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:`, `repo:` `r:` | At the start: search only that (becomes a chip) |
+| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:`, `cb:` `clip:`, `repo:` `r:` | At the start: search only that (becomes a chip) |
 | `Backspace` on an empty field | Remove the chip, back to the search before |
 | `Esc` | Dismiss palette, remove the chip, else close |
 
@@ -279,7 +287,7 @@ toolbox run -c gpui-kit-build bash -lc 'GLSLC=/run/host/usr/bin/glslc cargo buil
 ```
 
 Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `unzip`,
-`xdg-open`, `xdg-mime`, `gio`, `busctl`, `dbus-send`, `wl-copy` (wl-clipboard), `konsole` (terminal apps).
+`xdg-open`, `xdg-mime`, `gio`, `busctl`, `dbus-send`, `wl-copy`, `wl-paste` (wl-clipboard), `konsole` (terminal apps).
 
 ## Not yet
 

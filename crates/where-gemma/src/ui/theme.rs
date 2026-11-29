@@ -284,6 +284,7 @@ icon_assets!(
         Clock,
         Command,
         Copy,
+        Eraser,
         ExternalLink,
         EyeOff,
         FileCode,
@@ -292,12 +293,15 @@ icon_assets!(
         Folder,
         FolderGit,
         FolderOpen,
+        Pin,
+        PinOff,
         Plug,
         Puzzle,
         Quote,
         Sparkles,
         Tag,
-        Terminal
+        Terminal,
+        Trash
     ]
 );
 
