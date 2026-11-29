@@ -16,8 +16,9 @@ use crate::config::{self, ThemeChoice};
 
 pub const SANS: &str = "IBM Plex Sans";
 pub const MONO: &str = "IBM Plex Mono";
-/// Corner radius of surfaces; rows and controls use `RADIUS_ROW`.
+/// Corner radius of surfaces; boxes use `RADIUS_BOX`; rows and controls use `RADIUS_ROW`.
 pub const RADIUS: f32 = 12.;
+pub const RADIUS_BOX: f32 = 8.;
 pub const RADIUS_ROW: f32 = 6.;
 
 /// Every colour drawn. All opaque.
@@ -219,9 +220,26 @@ pub fn keycap(key: impl Into<SharedString>, p: Palette) -> Div {
         .child(key.into())
 }
 
+/// A flat typed command prefix or filter token, distinct from a beveled `keycap`.
+pub fn token_chip(text: impl Into<SharedString>, p: Palette) -> Div {
+    div()
+        .px_1p5()
+        .rounded(px(4.))
+        .bg(p.chip)
+        .text_color(p.ink2)
+        .font_family(MONO)
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .child(text.into())
+}
+
 /// The filled track of a segmented control; its children are `segment`s.
 pub fn track(p: Palette) -> Div {
-    h_flex().gap_0p5().p_0p5().rounded(px(8.)).bg(p.chip)
+    h_flex()
+        .gap_0p5()
+        .p_0p5()
+        .rounded(px(RADIUS_BOX))
+        .bg(p.chip)
 }
 
 /// One choice of a segmented control, filled while `on`. The caller makes it focusable and says
@@ -295,9 +313,11 @@ icon_assets!(
         FolderGit,
         FolderOpen,
         Globe,
+        Layers,
         Lock,
         LogOut,
         Moon,
+        Pause,
         Pin,
         PinOff,
         Play,
@@ -306,6 +326,8 @@ icon_assets!(
         Puzzle,
         Quote,
         RotateCw,
+        Search,
+        Settings,
         Sparkles,
         Square,
         Tag,
@@ -378,10 +400,42 @@ mod tests {
                 (p.error, p.error_bg),
                 (p.ok, p.surface),
                 (p.warn, p.surface),
-                (p.warn, p.surface),
             ] {
                 assert!(contrast(text, on) >= 4.5, "dark {}: {text:?}", p.dark);
             }
+        }
+    }
+
+    #[test]
+    fn bundled_icons_load_cleanly() {
+        use super::{AssetSource as _, Assets, IconName};
+        for icon in [
+            IconName::Ban,
+            IconName::Clipboard,
+            IconName::Close,
+            IconName::Copy,
+            IconName::Eraser,
+            IconName::ExternalLink,
+            IconName::EyeOff,
+            IconName::Folder,
+            IconName::FolderOpen,
+            IconName::Layers,
+            IconName::Moon,
+            IconName::Pause,
+            IconName::Pin,
+            IconName::PinOff,
+            IconName::Play,
+            IconName::Power,
+            IconName::Quote,
+            IconName::Search,
+            IconName::Settings,
+            IconName::Sparkles,
+            IconName::Trash,
+        ] {
+            assert!(
+                Assets.load(icon.path().as_ref()).unwrap().is_some(),
+                "missing bundled asset for {icon:?}"
+            );
         }
     }
 }

@@ -217,10 +217,7 @@ pub fn details(path: &Path, loc: &str) -> Details {
     }
 }
 
-/// The picture at `path`, upright and fitted within `edge` device pixels a side. Blocks.
-/// Never hand gpui the original: it uploads the texture on the UI thread, for hundreds of
-/// milliseconds where the GPU backend converts pixels on the CPU, and again in every window.
-pub fn thumbnail(path: &Path, edge: u32) -> Option<Arc<RenderImage>> {
+fn decode_upright(path: &Path) -> Option<image::DynamicImage> {
     use image::{DynamicImage, ImageDecoder as _};
     let reader = image::ImageReader::open(path).ok()?;
     let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
@@ -230,15 +227,39 @@ pub fn thumbnail(path: &Path, edge: u32) -> Option<Arc<RenderImage>> {
     // The first frame only: an animation would redraw the launcher for as long as it shows.
     let mut picture = DynamicImage::from_decoder(decoder).ok()?;
     picture.apply_orientation(orientation);
-    if picture.width().max(picture.height()) > edge {
-        picture = picture.thumbnail(edge, edge);
-    }
+    Some(picture)
+}
+
+fn to_render_image(picture: image::DynamicImage) -> Arc<RenderImage> {
     let mut pixels = picture.into_rgba8();
     // gpui's textures are BGRA.
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+    Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+}
+
+/// The picture at `path`, upright and fitted within `edge` device pixels a side. Blocks.
+/// Never hand gpui the original: it uploads the texture on the UI thread, for hundreds of
+/// milliseconds where the GPU backend converts pixels on the CPU, and again in every window.
+pub fn thumbnail(path: &Path, edge: u32) -> Option<Arc<RenderImage>> {
+    let mut picture = decode_upright(path)?;
+    if picture.width().max(picture.height()) > edge {
+        picture = picture.thumbnail(edge, edge);
+    }
+    Some(to_render_image(picture))
+}
+
+/// The picture at `path`, upright and center-cropped to fill `width × height` device pixels.
+/// Used by grid tiles where `overflow_hidden` cannot be set on gpui containers. Blocks.
+pub fn thumbnail_cover(path: &Path, width: u32, height: u32) -> Option<Arc<RenderImage>> {
+    let picture = decode_upright(path)?;
+    let cropped = picture.resize_to_fill(
+        width.max(1),
+        height.max(1),
+        image::imageops::FilterType::Triangle,
+    );
+    Some(to_render_image(cropped))
 }
 
 /// Date, place in the file, size and what kind of thing it is.
@@ -656,6 +677,10 @@ mod tests {
             assert_eq!([size.width.0, size.height.0], fitted);
             assert_eq!(picture.as_bytes(0).unwrap()[..4], [0, 0, 255, 255]);
         }
+        let cover = super::thumbnail_cover(&file, 80, 60).unwrap();
+        let cover_size = cover.size(0);
+        assert_eq!([cover_size.width.0, cover_size.height.0], [80, 60]);
+        assert_eq!(cover.as_bytes(0).unwrap()[..4], [0, 0, 255, 255]);
         assert!(thumbnail(&dir.join("gone.png"), 50).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }

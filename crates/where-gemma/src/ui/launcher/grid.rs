@@ -6,11 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::draw::{band, searching_by_meaning};
+use super::draw::band;
 use super::{BAR_H, FOOT_H, FULL_H, Key, Launcher};
 use crate::index::extract;
 use crate::index::store::Hit;
@@ -183,7 +184,8 @@ impl Launcher {
             .chain(near.start..seen.start)
             .map(|ix| key(&self.hits[ix]))
             .collect();
-        let edge = ((TILE_W - 2. * FRAME) * window.scale_factor()).ceil() as u32;
+        let tile_w = ((TILE_W - 2. * FRAME) * window.scale_factor()).ceil() as u32;
+        let tile_h = ((TILE_H - 2. * FRAME) * window.scale_factor()).ceil() as u32;
         for key in &wanted {
             if self.grid.jobs >= JOBS {
                 break;
@@ -196,7 +198,7 @@ impl Launcher {
             let (path, loc) = key.clone();
             let image = cx.background_executor().spawn(async move {
                 let file = extract::preview_image(&path, &loc)?;
-                preview::thumbnail(&file, edge)
+                preview::thumbnail_cover(&file, tile_w, tile_h)
             });
             let key = key.clone();
             cx.spawn(async move |this, cx| {
@@ -246,11 +248,17 @@ impl Launcher {
             }
             drawn.push(match line {
                 Line::Head { names } => {
-                    let (title, note) = match names {
-                        true => ("Names", "instant"),
-                        false => (self.rest_title(), ""),
+                    let (title, count) = match names {
+                        true => ("Names", self.names),
+                        false => (
+                            self.rest_title(),
+                            self.hits.len().saturating_sub(self.names),
+                        ),
                     };
-                    band(title, note, p).h(px(HEAD_H)).px_1().into_any_element()
+                    band(title, count.to_string(), p)
+                        .h(px(HEAD_H))
+                        .px_1()
+                        .into_any_element()
                 }
                 Line::Row(row) => h_flex()
                     .flex_none()
@@ -265,8 +273,26 @@ impl Launcher {
             drawn.push(space(blank));
         }
         if self.meaning_pending() {
-            drawn.push(band(self.rest_title(), "", p).px_1().into_any_element());
-            drawn.push(searching_by_meaning(p).into_any_element());
+            drawn.push(
+                band(self.rest_title(), "searching", p)
+                    .px_1()
+                    .into_any_element(),
+            );
+            drawn.push(
+                h_flex()
+                    .flex_none()
+                    .px_1()
+                    .gap(px(GAP))
+                    .children((0..COLS).map(|_| {
+                        div()
+                            .flex_none()
+                            .w(px(TILE_W))
+                            .h(px(TILE_H))
+                            .p(px(FRAME))
+                            .child(div().size_full().rounded(px(4.)).bg(p.well))
+                    }))
+                    .into_any_element(),
+            );
         }
         // A column holding the scroller, so the row of panes gives it a height to scroll in.
         v_flex().flex_1().min_h_0().child(
@@ -362,8 +388,32 @@ impl Launcher {
                             .map(|at| badge(at).right(px(4.)).bottom(px(4.))),
                     )
                     .when(!hit.similar.is_empty(), |tile| {
-                        let more = format!("+{}", hit.similar.len());
-                        tile.child(badge(more).right(px(4.)).top(px(4.)))
+                        let count = hit.similar.len();
+                        let label = if count == 1 {
+                            "1 near-copy".to_string()
+                        } else {
+                            format!("{count} near-copies")
+                        };
+                        tile.child(
+                            h_flex()
+                                .id(("stack", ix))
+                                .aria_label(label)
+                                .absolute()
+                                .right(px(4.))
+                                .top(px(4.))
+                                .px_1()
+                                .gap_0p5()
+                                .items_center()
+                                .rounded(px(4.))
+                                .bg(p.surface)
+                                .font_family(theme::MONO)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(p.ink)
+                                .child(theme::icon(IconName::Layers).size(px(11.)))
+                                .child(format!("+{count}")),
+                        )
                     }),
             )
     }

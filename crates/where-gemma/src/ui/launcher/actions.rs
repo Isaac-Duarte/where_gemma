@@ -17,7 +17,7 @@ use crate::desktop::apps::{App as Program, Kind};
 use crate::index::store::Hit;
 use crate::plugins::PluginHit;
 use crate::ui::preview;
-use crate::ui::theme::{self, RADIUS_ROW, palette};
+use crate::ui::theme::{self, RADIUS_BOX, RADIUS_ROW, palette};
 
 #[derive(Clone, Debug)]
 pub(super) enum MenuOp {
@@ -67,10 +67,37 @@ pub(super) struct MenuItem {
     pub(super) hint: &'static str,
     pub(super) icon: IconName,
     pub(super) op: MenuOp,
+    pub(super) sep_before: bool,
+    pub(super) muted: bool,
+}
+
+impl MenuItem {
+    fn new(label: impl Into<String>, hint: &'static str, icon: IconName, op: MenuOp) -> Self {
+        Self {
+            label: label.into(),
+            hint,
+            icon,
+            op,
+            sep_before: false,
+            muted: false,
+        }
+    }
+
+    fn sep(mut self) -> Self {
+        self.sep_before = true;
+        self
+    }
+
+    fn muted(mut self) -> Self {
+        self.muted = true;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct ActionMenu {
+    pub(super) title: String,
+    pub(super) subtitle: String,
     pub(super) items: Vec<MenuItem>,
     pub(super) selected: usize,
 }
@@ -83,74 +110,88 @@ pub(super) fn build_file_actions(
 ) -> Vec<MenuItem> {
     let is_image = preview::kind(&hit.path) == preview::Kind::Image;
     let mut items = vec![
-        MenuItem {
-            label: open_verb,
-            hint: "↵",
-            icon: IconName::ExternalLink,
-            op: MenuOp::OpenFile {
+        MenuItem::new(
+            open_verb,
+            "↵",
+            IconName::ExternalLink,
+            MenuOp::OpenFile {
                 path: hit.path.clone(),
                 loc: hit.loc.clone(),
             },
-        },
-        MenuItem {
-            label: "Show in folder".into(),
-            hint: "Ctrl ↵",
-            icon: IconName::FolderOpen,
-            op: MenuOp::RevealFile(hit.path.clone()),
-        },
+        ),
+        MenuItem::new(
+            "Show in folder",
+            "Ctrl ↵",
+            IconName::FolderOpen,
+            MenuOp::RevealFile(hit.path.clone()),
+        ),
     ];
     if is_image {
-        items.push(MenuItem {
-            label: "Copy image".into(),
-            hint: "Ctrl C",
-            icon: IconName::Copy,
-            op: MenuOp::CopyImage(hit.path.clone()),
-        });
+        items.push(
+            MenuItem::new(
+                "Copy image",
+                "Ctrl C",
+                IconName::Copy,
+                MenuOp::CopyImage(hit.path.clone()),
+            )
+            .sep(),
+        );
     }
-    items.push(MenuItem {
-        label: "Copy file".into(),
-        hint: if is_image { "" } else { "Ctrl C" },
-        icon: IconName::Copy,
-        op: MenuOp::CopyFile(hit.path.clone()),
-    });
+    let copy_file = MenuItem::new(
+        "Copy file",
+        if is_image { "" } else { "Ctrl C" },
+        IconName::Copy,
+        MenuOp::CopyFile(hit.path.clone()),
+    );
+    items.push(if is_image { copy_file } else { copy_file.sep() });
     if let Some(passage) = preview::passage(hit).filter(|t| !t.trim().is_empty()) {
-        items.push(MenuItem {
-            label: "Copy matched passage".into(),
-            hint: "",
-            icon: IconName::Quote,
-            op: MenuOp::CopyText(passage.to_string()),
-        });
+        items.push(MenuItem::new(
+            "Copy matched passage",
+            "",
+            IconName::Quote,
+            MenuOp::CopyText(passage.to_string()),
+        ));
     }
-    items.push(MenuItem {
-        label: "Copy path".into(),
-        hint: "Ctrl Shift C",
-        icon: IconName::Clipboard,
-        op: MenuOp::CopyText(hit.path.to_string_lossy().into_owned()),
-    });
+    items.push(MenuItem::new(
+        "Copy path",
+        "Ctrl Shift C",
+        IconName::Clipboard,
+        MenuOp::CopyText(hit.path.to_string_lossy().into_owned()),
+    ));
     if !model_missing {
-        items.push(MenuItem {
-            label: "Find similar files".into(),
-            hint: "Tab",
-            icon: IconName::Sparkles,
-            op: MenuOp::FindSimilar(hit.path.clone()),
-        });
+        items.push(
+            MenuItem::new(
+                "Find similar files",
+                "Tab",
+                IconName::Sparkles,
+                MenuOp::FindSimilar(hit.path.clone()),
+            )
+            .sep(),
+        );
     }
-    items.push(MenuItem {
-        label: "Exclude file from index".into(),
-        hint: "",
-        icon: IconName::EyeOff,
-        op: MenuOp::ExcludePath(hit.path.clone()),
-    });
+    items.push(
+        MenuItem::new(
+            "Exclude file from index",
+            "",
+            IconName::EyeOff,
+            MenuOp::ExcludePath(hit.path.clone()),
+        )
+        .sep()
+        .muted(),
+    );
     if let Some(parent) = hit.path.parent()
         && can_exclude_folder(parent, roots)
     {
         let name = preview::file_name(parent);
-        items.push(MenuItem {
-            label: format!("Exclude “{name}” from index"),
-            hint: "",
-            icon: IconName::Ban,
-            op: MenuOp::ExcludePath(parent.to_path_buf()),
-        });
+        items.push(
+            MenuItem::new(
+                format!("Exclude “{name}” from index"),
+                "",
+                IconName::Ban,
+                MenuOp::ExcludePath(parent.to_path_buf()),
+            )
+            .muted(),
+        );
     }
     items
 }
@@ -162,44 +203,44 @@ pub(super) fn build_plugin_actions(hit: &PluginHit) -> Vec<MenuItem> {
         hit.item.verb.clone()
     };
     let mut has_copy = matches!(hit.item.action, Action::Copy { .. });
-    let mut items = vec![MenuItem {
-        label: primary_verb,
-        hint: "↵",
-        icon: action_icon(&hit.item.action),
-        op: MenuOp::PluginAction {
+    let mut items = vec![MenuItem::new(
+        primary_verb,
+        "↵",
+        action_icon(&hit.item.action),
+        MenuOp::PluginAction {
             plugin_id: hit.plugin_id.clone(),
             item_id: hit.item.id.clone(),
             secondary: false,
             action: hit.item.action.clone(),
         },
-    }];
+    )];
     if let Some(sec) = &hit.item.secondary {
         has_copy |= matches!(sec.action, Action::Copy { .. });
-        items.push(MenuItem {
-            label: sec.verb.clone(),
-            hint: "Ctrl ↵",
-            icon: action_icon(&sec.action),
-            op: MenuOp::PluginAction {
+        items.push(MenuItem::new(
+            sec.verb.clone(),
+            "Ctrl ↵",
+            action_icon(&sec.action),
+            MenuOp::PluginAction {
                 plugin_id: hit.plugin_id.clone(),
                 item_id: hit.item.id.clone(),
                 secondary: true,
                 action: sec.action.clone(),
             },
-        });
+        ));
     }
     for ex in &hit.item.extra_actions {
         has_copy |= matches!(ex.action, Action::Copy { .. });
-        items.push(MenuItem {
-            label: ex.verb.clone(),
-            hint: "",
-            icon: action_icon(&ex.action),
-            op: MenuOp::PluginAction {
+        items.push(MenuItem::new(
+            ex.verb.clone(),
+            "",
+            action_icon(&ex.action),
+            MenuOp::PluginAction {
                 plugin_id: hit.plugin_id.clone(),
                 item_id: hit.item.id.clone(),
                 secondary: false,
                 action: ex.action.clone(),
             },
-        });
+        ));
     }
     if !has_copy {
         let text = match &hit.item.action {
@@ -209,91 +250,107 @@ pub(super) fn build_plugin_actions(hit: &PluginHit) -> Vec<MenuItem> {
             Action::Launch { argv, .. } => argv.join(" "),
             Action::Callback => hit.item.title.clone(),
         };
-        items.push(MenuItem {
-            label: "Copy result".into(),
-            hint: "Ctrl C",
-            icon: IconName::Clipboard,
-            op: MenuOp::CopyText(text),
-        });
+        items.push(
+            MenuItem::new(
+                "Copy result",
+                "Ctrl C",
+                IconName::Clipboard,
+                MenuOp::CopyText(text),
+            )
+            .sep(),
+        );
     }
     items
 }
 
 pub(super) fn build_app_actions(app: &Arc<Program>) -> Vec<MenuItem> {
-    let mut items = vec![MenuItem {
-        label: app.verb(),
-        hint: "↵",
-        icon: IconName::ExternalLink,
-        op: MenuOp::LaunchApp(app.clone()),
-    }];
+    let mut items = vec![MenuItem::new(
+        app.verb(),
+        "↵",
+        IconName::ExternalLink,
+        MenuOp::LaunchApp(app.clone()),
+    )];
     // A session action has no file.
     if app.kind != Kind::Session {
-        items.push(MenuItem {
-            label: "Copy desktop file path".into(),
-            hint: "Ctrl C",
-            icon: IconName::Clipboard,
-            op: MenuOp::CopyText(app.file.to_string_lossy().into_owned()),
-        });
+        items.push(
+            MenuItem::new(
+                "Copy desktop file path",
+                "Ctrl C",
+                IconName::Clipboard,
+                MenuOp::CopyText(app.file.to_string_lossy().into_owned()),
+            )
+            .sep(),
+        );
     }
     items
 }
 
 pub(super) fn build_clipboard_actions(clip: &ClipHit, model_missing: bool) -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem {
-            label: "Copy to clipboard".into(),
-            hint: "↵",
-            icon: IconName::Copy,
-            op: MenuOp::CopyClip(clip.clone()),
-        },
-        MenuItem {
-            label: if clip.pinned { "Unpin" } else { "Pin" }.into(),
-            hint: "Ctrl ↵",
-            icon: if clip.pinned {
+        MenuItem::new(
+            "Copy to clipboard",
+            "↵",
+            IconName::Copy,
+            MenuOp::CopyClip(clip.clone()),
+        ),
+        MenuItem::new(
+            if clip.pinned { "Unpin" } else { "Pin" },
+            "Ctrl ↵",
+            if clip.pinned {
                 IconName::PinOff
             } else {
                 IconName::Pin
             },
-            op: MenuOp::TogglePinClip(clip.id),
-        },
+            MenuOp::TogglePinClip(clip.id),
+        ),
     ];
     if clip.kind == ClipKind::Image
         && !model_missing
         && let Some(path) = &clip.image_path
     {
-        items.push(MenuItem {
-            label: "Find similar files".into(),
-            hint: "Tab",
-            icon: IconName::Sparkles,
-            op: MenuOp::FindSimilar(path.clone()),
-        });
+        items.push(
+            MenuItem::new(
+                "Find similar files",
+                "Tab",
+                IconName::Sparkles,
+                MenuOp::FindSimilar(path.clone()),
+            )
+            .sep(),
+        );
     }
-    items.push(MenuItem {
-        label: "Delete entry".into(),
-        hint: "",
-        icon: IconName::Trash,
-        op: MenuOp::DeleteClip(clip.id),
-    });
-    items.push(MenuItem {
-        label: "Clear unpinned history".into(),
-        hint: "",
-        icon: IconName::Eraser,
-        op: MenuOp::ClearClips,
-    });
+    items.push(
+        MenuItem::new(
+            "Delete entry",
+            "",
+            IconName::Trash,
+            MenuOp::DeleteClip(clip.id),
+        )
+        .sep()
+        .muted(),
+    );
+    items.push(
+        MenuItem::new(
+            "Clear unpinned history",
+            "",
+            IconName::Eraser,
+            MenuOp::ClearClips,
+        )
+        .muted(),
+    );
     items
 }
 
 pub(super) fn pin_search(query: String, pinned: bool) -> MenuItem {
-    MenuItem {
-        label: if pinned { "Unpin search" } else { "Pin search" }.into(),
-        hint: "",
-        icon: if pinned {
+    MenuItem::new(
+        if pinned { "Unpin search" } else { "Pin search" },
+        "",
+        if pinned {
             IconName::PinOff
         } else {
             IconName::Pin
         },
-        op: MenuOp::ToggleSaved(query),
-    }
+        MenuOp::ToggleSaved(query),
+    )
 }
 
 fn action_icon(action: &Action) -> IconName {
@@ -371,15 +428,50 @@ impl Launcher {
                     .w(px(296.))
                     .p_1p5()
                     .gap_0p5()
-                    .rounded(px(RADIUS_ROW))
+                    .rounded(px(RADIUS_BOX))
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.edge)
-                    .children(menu.items.iter().enumerate().map(|(ix, item)| {
+                    .when(!menu.title.is_empty(), |box_el| {
+                        box_el.child(
+                            v_flex()
+                                .px_2p5()
+                                .py_1p5()
+                                .mb_1()
+                                .border_b_1()
+                                .border_color(p.line)
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.ink)
+                                        .child(menu.title.clone()),
+                                )
+                                .when(!menu.subtitle.is_empty(), |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.ink3)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis_middle()
+                                            .child(menu.subtitle.clone()),
+                                    )
+                                }),
+                        )
+                    })
+                    .children(menu.items.iter().enumerate().flat_map(|(ix, item)| {
                         let selected = ix == menu.selected;
                         let meta = if selected { p.select_ink2 } else { p.ink3 };
-                        let glyph = if selected { p.select_ink } else { p.ink2 };
-                        h_flex()
+                        let glyph = match (selected, item.muted) {
+                            (true, _) => p.select_ink,
+                            (false, true) => p.ink3,
+                            (false, false) => p.ink2,
+                        };
+                        let sep = (item.sep_before && ix > 0)
+                            .then(|| div().h(px(1.)).mx_2().my_1().bg(p.line).into_any_element());
+                        let row = h_flex()
                             .id(("menu-item", ix))
                             .role(Role::ListBoxOption)
                             .aria_selected(selected)
@@ -406,6 +498,7 @@ impl Launcher {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(13.))
+                                    .when(!selected && item.muted, |d| d.text_color(p.ink2))
                                     .child(item.label.clone()),
                             )
                             .when(!item.hint.is_empty(), |row| {
@@ -415,7 +508,9 @@ impl Launcher {
                                         .text_color(meta)
                                         .child(theme::keycap(item.hint, p)),
                                 )
-                            })
+                            });
+                        sep.into_iter()
+                            .chain(std::iter::once(row.into_any_element()))
                     })),
             );
         Some(backdrop.into_any_element())

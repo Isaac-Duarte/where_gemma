@@ -322,7 +322,7 @@ fn panel_height(body: Body) -> f32 {
         Body::FirstRun => {
             let folders = config::get().folders.len();
             let rows = folders.min(FIRST_RUN_FOLDERS) + usize::from(folders > FIRST_RUN_FOLDERS);
-            262. + 30. * rows as f32
+            252. + 34. * rows as f32
         }
     }
 }
@@ -437,6 +437,8 @@ pub struct Launcher {
     /// What the preview pane shows: the selected hit, or the one before it while the
     /// selected hit's image is still on the way.
     shown: Option<(Hit, Source, Option<Arc<RenderImage>>)>,
+    first_run_counts: HashMap<String, Option<usize>>,
+    first_run_done: Option<usize>,
     _subs: [Subscription; 3],
     _ticker: Task<()>,
 }
@@ -572,6 +574,8 @@ impl Launcher {
             preview_timer: None,
             details: HashMap::new(),
             shown: None,
+            first_run_counts: HashMap::new(),
+            first_run_done: None,
             _subs: [typed, blur, scanned],
             _ticker,
         }
@@ -1014,6 +1018,42 @@ impl Launcher {
         }
     }
 
+    pub(super) fn refresh_first_run_counts(&mut self, cx: &mut Context<Self>) {
+        let done = self.core.control.status().done;
+        if self.first_run_done == Some(done) {
+            return;
+        }
+        self.first_run_done = Some(done);
+        let core = self.core.clone();
+        let folders = config::get().folders.clone();
+        cx.spawn(async move |this, cx| {
+            let counts: HashMap<String, Option<usize>> = cx
+                .background_executor()
+                .spawn(async move {
+                    folders
+                        .into_iter()
+                        .map(|folder| {
+                            let path = config::untilde(&folder);
+                            if !path.is_dir() {
+                                return (folder, None);
+                            }
+                            let count = core
+                                .store
+                                .with_read_conn(|conn| core.store.file_count(conn, Some(&path)))
+                                .unwrap_or(0);
+                            (folder, Some(count))
+                        })
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.first_run_counts = counts;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn toggle_actions(&mut self, cx: &mut Context<Self>) {
         if self.actions_menu.is_some() {
             self.actions_menu = None;
@@ -1025,17 +1065,45 @@ impl Launcher {
             let saved = pal.commands.get(self.selected).map(|cmd| &cmd.action);
             if let Some(commands::CommandAction::Saved(query)) = saved {
                 let items = vec![actions::pin_search(query.clone(), true)];
-                self.actions_menu = Some(actions::ActionMenu { items, selected: 0 });
+                self.actions_menu = Some(actions::ActionMenu {
+                    title: query.clone(),
+                    subtitle: "Saved search".into(),
+                    items,
+                    selected: 0,
+                });
                 cx.notify();
             }
             return;
         }
-        let mut items = if let Some(ph) = self.plugin_hit(self.selected) {
-            actions::build_plugin_actions(ph)
+        let (mut title, mut subtitle, mut items) = if let Some(ph) = self.plugin_hit(self.selected)
+        {
+            let sub = if ph.item.subtitle.is_empty() {
+                ph.plugin_name.clone()
+            } else {
+                ph.item.subtitle.clone()
+            };
+            (
+                ph.item.title.clone(),
+                sub,
+                actions::build_plugin_actions(ph),
+            )
         } else if let Some(app) = self.app(self.selected) {
-            actions::build_app_actions(app)
+            let kind = match app.kind {
+                crate::desktop::apps::Kind::App => "Application",
+                crate::desktop::apps::Kind::Settings => "System settings",
+                crate::desktop::apps::Kind::Session => "Session",
+            };
+            (
+                app.name.clone(),
+                kind.into(),
+                actions::build_app_actions(app),
+            )
         } else if let Some(clip) = self.clip_hit(self.selected) {
-            actions::build_clipboard_actions(clip, self.core.model_missing)
+            (
+                crate::clipboard::clip_title(clip),
+                "Clipboard".into(),
+                actions::build_clipboard_actions(clip, self.core.model_missing),
+            )
         } else if let Some(hit) = self.active_hit(self.selected) {
             let key = (hit.path.clone(), hit.loc.clone());
             let open_verb = self
@@ -1044,16 +1112,32 @@ impl Launcher {
                 .and_then(Option::as_ref)
                 .map_or_else(|| "Open".to_string(), |d| d.verb.clone());
             let roots = config::get().roots();
-            actions::build_file_actions(&hit, open_verb, self.core.model_missing, &roots)
+            (
+                preview::file_name(&hit.path),
+                hit.path.parent().map(preview::tilde).unwrap_or_default(),
+                actions::build_file_actions(&hit, open_verb, self.core.model_missing, &roots),
+            )
         } else {
-            Vec::new()
+            (String::new(), String::new(), Vec::new())
         };
         if let Some(query) = self.full_query(cx) {
             let pinned = history::load().saved.contains(&query);
-            items.push(actions::pin_search(query, pinned));
+            let mut pin = actions::pin_search(query.clone(), pinned);
+            if items.is_empty() {
+                title = query;
+                subtitle = "Current search".into();
+            } else {
+                pin.sep_before = true;
+            }
+            items.push(pin);
         }
         if !items.is_empty() {
-            self.actions_menu = Some(actions::ActionMenu { items, selected: 0 });
+            self.actions_menu = Some(actions::ActionMenu {
+                title,
+                subtitle,
+                items,
+                selected: 0,
+            });
             cx.notify();
         }
     }

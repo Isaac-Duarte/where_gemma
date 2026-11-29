@@ -19,7 +19,7 @@ use crate::config::schedule;
 use crate::config::{Effort, Field, Row, ThemeChoice};
 use crate::desktop::open;
 use crate::ui::menu::{effort_label, effort_text};
-use crate::ui::theme::{self, Palette, RADIUS_ROW, palette};
+use crate::ui::theme::{self, Palette, RADIUS_BOX, RADIUS_ROW, palette};
 
 impl View {
     fn folders(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -31,28 +31,42 @@ impl View {
                 .saved
                 .as_ref()
                 .is_ok_and(|s| s.folders.contains(folder));
-            let under = match (fact, self.located.get(folder)) {
-                (Some(Folder::Missing), _) => {
-                    "Not found. Kept in the list and skipped until it is back.".into()
+            let (under, count) = match (fact, self.located.get(folder)) {
+                (Some(Folder::Missing), _) => (
+                    Some("Not found. Kept in the list and skipped until it is back.".into()),
+                    None,
+                ),
+                (_, Some(was)) if new => (
+                    Some(format!(
+                        "Was {was}. Apply indexes it here and drops the old entries."
+                    )),
+                    None,
+                ),
+                _ if new => (Some("Indexed after Apply".into()), None),
+                (Some(Folder::Files(1)), _) => (None, Some("1 file".into())),
+                (Some(Folder::Files(n)), _) => {
+                    (None, Some(format!("{} files", crate::app::thousands(n))))
                 }
-                (_, Some(was)) if new => {
-                    format!("Was {was}. Apply indexes it here and drops the old entries.")
-                }
-                _ if new => "Indexed after Apply".into(),
-                (Some(Folder::Files(1)), _) => "1 file".into(),
-                (Some(Folder::Files(n)), _) => format!("{} files", crate::app::thousands(n)),
-                (None, _) => String::new(),
+                (None, _) => (None, None),
             };
             let (gone, label) = (folder.clone(), format!("Remove {folder}"));
             list = list.child(
                 h_flex()
+                    .min_h(px(50.))
+                    .items_center()
                     .gap_3()
                     .pl(px(14.))
                     .pr_2()
-                    .py(px(6.))
+                    .py(px(8.))
                     .border_b_1()
                     .border_color(p.line)
                     .when(missing, |row| row.bg(p.warn_bg).text_color(p.warn))
+                    .child(
+                        theme::icon(gpui_kit::assets::IconName::Folder)
+                            .size(px(16.))
+                            .flex_none()
+                            .text_color(if missing { p.warn } else { p.ink3 }),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -64,13 +78,21 @@ impl View {
                                     .text_size(px(13.))
                                     .child(folder.clone()),
                             )
-                            .child(
+                            .children(under.map(|under| {
                                 div()
                                     .text_size(px(12.))
                                     .when(!missing, |line| line.text_color(p.ink3))
-                                    .child(under),
-                            ),
+                                    .child(under)
+                            })),
                     )
+                    .children(count.map(|count| {
+                        div()
+                            .flex_none()
+                            .font_family(theme::MONO)
+                            .text_size(px(12.))
+                            .text_color(p.ink3)
+                            .child(count)
+                    }))
                     .when(missing, |row| {
                         row.child(
                             Button::new(("locate", i))
@@ -574,15 +596,26 @@ impl View {
             .border_color(p.line)
             .bg(p.well)
             .child(
-                div()
+                h_flex()
                     .id("note")
                     .role(Role::Status)
                     .aria_label(note.clone())
                     .flex_1()
                     .min_w_0()
+                    .gap_2()
+                    .items_center()
                     .text_size(px(13.))
-                    .text_color(if error { p.error } else { p.ink3 })
-                    .child(note),
+                    .text_color(if error {
+                        p.error
+                    } else if changed {
+                        p.ink2
+                    } else {
+                        p.ink3
+                    })
+                    .when(changed && !error, |el| {
+                        el.child(div().flex_none().size(px(7.)).rounded_full().bg(p.warn))
+                    })
+                    .child(div().min_w_0().truncate().child(note)),
             )
             .child(
                 Button::new("open-file")
@@ -624,7 +657,7 @@ fn boxed(p: Palette) -> Div {
     v_flex()
         .border_1()
         .border_color(p.line)
-        .rounded(px(8.))
+        .rounded(px(RADIUS_BOX))
         .overflow_hidden()
 }
 

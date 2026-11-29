@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -338,7 +339,7 @@ impl Menu {
             .flex_none()
             .gap_3()
             .p(px(10.))
-            .rounded(px(8.))
+            .rounded(px(theme::RADIUS_BOX))
             .bg(bg)
             .text_color(fg)
             .children(glyph.map(|glyph| div().flex_none().child(glyph)))
@@ -351,8 +352,15 @@ impl Menu {
             )
     }
 
-    /// A full-width row: what it does, and a hint at the far end.
-    fn row(&self, row: usize, label: &'static str, p: Palette) -> Stateful<Div> {
+    /// A full-width row: icon, label, and an optional trailing hint.
+    fn row(
+        &self,
+        row: usize,
+        icon: IconName,
+        label: &'static str,
+        muted: bool,
+        p: Palette,
+    ) -> Stateful<Div> {
         h_flex()
             .id(("row", row))
             .role(Role::Button)
@@ -362,24 +370,36 @@ impl Menu {
             .h(px(36.))
             .px(px(10.))
             .justify_between()
+            .items_center()
             .rounded(px(theme::RADIUS_ROW))
             .hover(|s| s.bg(p.chip))
             .focus(|s| s.bg(p.chip))
-            .child(label)
+            .child(
+                h_flex()
+                    .gap_2p5()
+                    .items_center()
+                    .child(
+                        theme::icon(icon)
+                            .size(px(16.))
+                            .flex_none()
+                            .text_color(p.ink3),
+                    )
+                    .child(div().when(muted, |d| d.text_color(p.ink2)).child(label)),
+            )
     }
 
     fn pause(&self, shown: &Shown, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let held = shown.held;
-        let label = if held {
-            "Resume indexing"
+        let (icon, label) = if held {
+            (IconName::Play, "Resume indexing")
         } else {
-            "Pause indexing"
+            (IconName::Pause, "Pause indexing")
         };
         let until = shown
             .resume_until
             .as_ref()
             .map(|until| format!("until {until}"));
-        self.row(PAUSE, label, p)
+        self.row(PAUSE, icon, label, false, p)
             .children(until.map(|until| hint(until, p)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.core.control.set_user_paused(!held);
@@ -393,15 +413,28 @@ impl Menu {
             .iter()
             .enumerate()
             .map(|(i, &(minutes, label, name))| {
-                theme::segment(("snooze", i), label, false, p)
+                h_flex()
+                    .id(("snooze", i))
+                    .role(Role::Button)
                     .aria_label(name)
                     .track_focus(&self.rows[SNOOZE][i])
-                    .w(px(60.))
-                    .hover(|s| s.bg(p.surface))
+                    .w(px(56.))
+                    .h(px(26.))
+                    .justify_center()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_ROW))
+                    .border_1()
+                    .border_color(p.edge)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.ink2)
+                    .hover(|s| s.bg(p.chip).text_color(p.ink))
+                    .focus(|s| s.bg(p.chip).text_color(p.ink))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.core.control.snooze(Duration::from_secs(minutes * 60));
                         this.changed(cx);
                     }))
+                    .child(label)
             });
         h_flex()
             .flex_none()
@@ -409,8 +442,20 @@ impl Menu {
             .pl(px(10.))
             .pr_1()
             .justify_between()
-            .child("Snooze")
-            .child(theme::track(p).children(choices))
+            .items_center()
+            .child(
+                h_flex()
+                    .gap_2p5()
+                    .items_center()
+                    .child(
+                        theme::icon(IconName::Moon)
+                            .size(px(16.))
+                            .flex_none()
+                            .text_color(p.ink3),
+                    )
+                    .child("Snooze"),
+            )
+            .child(h_flex().gap_1p5().children(choices))
     }
 
     fn effort(&self, shown: &Shown, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -517,14 +562,8 @@ impl Render for Menu {
             // Only where an output is shorter than the menu: the header stays.
             .overflow_y_scroll()
             .child(
-                self.row(SEARCH, "Search files", p)
-                    .children(shortcut::bound().map(|key| {
-                        div()
-                            .font_family(theme::MONO)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(px(11.))
-                            .child(key)
-                    }))
+                self.row(SEARCH, IconName::Search, "Search files", false, p)
+                    .children(shortcut::bound().map(|key| theme::keycap(key, p)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         window.remove_window();
                         launcher::show(this.core.clone(), cx);
@@ -533,14 +572,16 @@ impl Render for Menu {
             .child(self.pause(&shown, p, cx))
             .child(self.snooze(p, cx))
             .child(self.effort(&shown, p, cx))
-            .child(self.row(SETTINGS, "Settings…", p).on_click(cx.listener(
-                |this, _, window, cx| {
-                    window.remove_window();
-                    settings_window::show(this.core.clone(), cx);
-                },
-            )))
             .child(
-                self.row(QUIT, "Quit where-gemma", p)
+                self.row(SETTINGS, IconName::Settings, "Settings…", false, p)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.remove_window();
+                        settings_window::show(this.core.clone(), cx);
+                    })),
+            )
+            .child(div().h(px(1.)).mx_2().my_0p5().bg(p.line))
+            .child(
+                self.row(QUIT, IconName::Power, "Quit where-gemma", true, p)
                     .on_click(|_, _, cx| cx.quit()),
             );
         let panel = v_flex()

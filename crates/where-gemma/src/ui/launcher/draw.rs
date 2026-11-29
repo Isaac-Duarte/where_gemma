@@ -26,7 +26,7 @@ use crate::index::store::{Hit, Scope};
 use crate::ui::notice::{Click, Notice, Tone};
 use crate::ui::preview::{self, file_name, tilde};
 use crate::ui::settings_window;
-use crate::ui::theme::{self, Palette, RADIUS, RADIUS_ROW, palette};
+use crate::ui::theme::{self, Palette, RADIUS, RADIUS_BOX, RADIUS_ROW, palette};
 
 impl Launcher {
     fn bar(&self, body: Body, cx: &mut Context<Self>) -> Div {
@@ -115,31 +115,34 @@ impl Launcher {
                 ),
             )
             .children(notice.map(|n| self.status_chip(n, cx)))
-            .when(body == Body::None, |bar| {
-                bar.child(
-                    div()
-                        .id("commands-hint")
-                        .role(Role::Button)
-                        .aria_label("Show commands and prefixes")
-                        .flex_none()
-                        .rounded(px(4.))
-                        .hover(|el| el.bg(p.chip))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_query("/".into(), window, cx);
-                            this.input.update(cx, |input, cx| input.focus(window, cx));
-                            this.typed(window, cx);
-                        }))
-                        .child(theme::keycap("/", p)),
-                )
-            })
-            .when(body == Body::Results, |bar| {
-                bar.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(12.))
-                        .text_color(p.ink3)
-                        .child("Esc closes"),
-                )
+            .map(|bar| {
+                if let Some(pal) = &self.palette {
+                    let count = pal.commands.len();
+                    let noun = if count == 1 { "command" } else { "commands" };
+                    bar.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(p.ink3)
+                            .child(format!("{count} {noun}")),
+                    )
+                } else {
+                    bar.child(
+                        div()
+                            .id("commands-hint")
+                            .role(Role::Button)
+                            .aria_label("Show commands and prefixes")
+                            .flex_none()
+                            .rounded(px(4.))
+                            .hover(|el| el.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_query("/".into(), window, cx);
+                                this.input.update(cx, |input, cx| input.focus(window, cx));
+                                this.typed(window, cx);
+                            }))
+                            .child(theme::keycap("/", p)),
+                    )
+                }
             })
     }
 
@@ -302,7 +305,11 @@ impl Launcher {
         let mut prev_plugin: Option<&str> = None;
         for (ix, ph) in self.plugin_hits.iter().enumerate() {
             if prev_plugin != Some(ph.plugin_id.as_str()) {
-                rows.push(band(ph.plugin_name.clone(), "", p).into_any_element());
+                let count = self.plugin_hits[ix..]
+                    .iter()
+                    .take_while(|hit| hit.plugin_id == ph.plugin_id)
+                    .count();
+                rows.push(band(ph.plugin_name.clone(), count.to_string(), p).into_any_element());
                 prev_plugin = Some(&ph.plugin_id);
             }
             rows.push(self.plugin_row(ix, cx).into_any_element());
@@ -313,32 +320,51 @@ impl Launcher {
                 _ if self.apps.iter().all(|a| a.kind != Kind::App) => "System",
                 _ => "Apps",
             };
-            rows.push(band(title, "", p).into_any_element());
+            rows.push(band(title, self.apps.len().to_string(), p).into_any_element());
         }
         for i in 0..self.apps.len() {
             let ix = self.plugin_hits.len() + i;
             rows.push(self.app_row(ix, cx).into_any_element());
         }
         if !self.clip_hits.is_empty() {
-            rows.push(band("Clipboard", "", p).into_any_element());
+            rows.push(band("Clipboard", self.clip_hits.len().to_string(), p).into_any_element());
         }
         for (i, clip) in self.clip_hits.iter().enumerate() {
             let ix = self.plugin_hits.len() + self.apps.len() + i;
             rows.push(self.clip_row(ix, clip, now, cx).into_any_element());
         }
         if self.names > 0 {
-            rows.push(band("Names", "instant", p).into_any_element());
+            rows.push(band("Names", self.names.to_string(), p).into_any_element());
         }
         for (i, hit) in self.hits.iter().enumerate() {
             if i == self.names {
-                rows.push(band(rest, "", p).into_any_element());
+                let rest_count = self.hits.len().saturating_sub(self.names);
+                rows.push(band(rest, rest_count.to_string(), p).into_any_element());
             }
             let ix = self.plugin_hits.len() + self.apps.len() + self.clip_hits.len() + i;
-            rows.push(self.row(ix, hit, cx).into_any_element());
+            rows.push(self.row(ix, hit, now, cx).into_any_element());
         }
         if self.meaning_pending() {
-            rows.push(band(rest, "", p).into_any_element());
-            rows.push(searching_by_meaning(p).into_any_element());
+            rows.push(band(rest, "searching", p).into_any_element());
+            for (title_w, sub_w) in [(180., 120.), (148., 96.), (204., 136.)] {
+                rows.push(
+                    h_flex()
+                        .flex_none()
+                        .h(px(ROW_H))
+                        .px_2p5()
+                        .gap_2p5()
+                        .items_center()
+                        .child(div().flex_none().size(px(18.)).rounded(px(4.)).bg(p.chip))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1p5()
+                                .child(div().h(px(11.)).w(px(title_w)).rounded(px(3.)).bg(p.chip))
+                                .child(div().h(px(9.)).w(px(sub_w)).rounded(px(3.)).bg(p.chip)),
+                        )
+                        .into_any_element(),
+                );
+            }
         }
         v_flex()
             .id("results")
@@ -354,11 +380,12 @@ impl Launcher {
             .children(rows)
     }
 
-    fn row(&self, ix: usize, hit: &Hit, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn row(&self, ix: usize, hit: &Hit, now: i64, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette(cx);
         let selected = ix == self.selected;
         let meta = if selected { p.select_ink2 } else { p.ink3 };
         let folder = hit.path.parent().map(tilde).unwrap_or_default();
+        let date = preview::short_date(hit.mtime, now);
         let active_loc = if selected {
             self.active_hit(ix).map(|h| h.loc)
         } else {
@@ -418,13 +445,27 @@ impl Launcher {
                             }),
                     )
                     .child(
-                        div()
+                        h_flex()
+                            .min_w_0()
+                            .gap_1p5()
                             .text_size(px(12.))
                             .text_color(meta)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis_middle()
-                            .child(folder),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .child(folder.clone()),
+                            )
+                            .when(!date.is_empty(), |sub| {
+                                let label = if folder.is_empty() {
+                                    date
+                                } else {
+                                    format!("· {date}")
+                                };
+                                sub.child(div().flex_none().child(label))
+                            }),
                     ),
             )
             .children(preview::location(&hit.path, loc_str).map(|loc| {
@@ -480,28 +521,45 @@ impl Launcher {
                 n => format!("Looked in {n} folders"),
             },
         };
-        let step = |label: &'static str| Button::new("next-step").outline().label(label);
-        let step = match &self.scope {
-            Some(Chip::Similar(_)) => None,
-            _ if !programs && !clipboard && plugin_name.is_none() && unread == 0 && !held => Some(
-                step("Check folders").on_click(cx.listener(|this, _, window, cx| {
-                    close(window, cx);
-                    settings_window::show(this.core.clone(), cx);
-                })),
-            ),
-            scope => {
-                let (label, to) = match scope {
-                    Some(Chip::Only(Scope::Code)) => ("Search documents instead", None),
-                    Some(Chip::Only(_) | Chip::Plugin { .. }) => ("Search all files instead", None),
-                    _ => ("Search code instead", Some(Chip::Only(Scope::Code))),
-                };
-                Some(step(label).on_click(cx.listener(move |this, _, _, cx| {
+        let q = self.query.trim();
+        let heading = if q.is_empty() {
+            "Nothing found".to_string()
+        } else {
+            let mut shown: String = q.chars().take(48).collect();
+            if q.chars().count() > 48 {
+                shown.push('…');
+            }
+            format!("Nothing found for “{shown}”")
+        };
+        let mut ctas = None;
+        if !matches!(self.scope, Some(Chip::Similar(_))) {
+            let (label, to) = match &self.scope {
+                Some(Chip::Only(Scope::Code)) => ("Search documents instead", None),
+                Some(Chip::Only(_) | Chip::Plugin { .. }) => ("Search all files instead", None),
+                _ => ("Search code instead", Some(Chip::Only(Scope::Code))),
+            };
+            let switch = Button::new("next-step")
+                .primary()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.scope = to.clone();
                     this.clear(cx);
                     this.search(cx);
-                })))
-            }
-        };
+                }));
+            let folders =
+                (!programs && !clipboard && plugin_name.is_none() && unread == 0 && !held).then(
+                    || {
+                        Button::new("check-folders")
+                            .outline()
+                            .label("Check folders…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                close(window, cx);
+                                settings_window::show(this.core.clone(), cx);
+                            }))
+                    },
+                );
+            ctas = Some(h_flex().gap_2().child(switch).children(folders));
+        }
         v_flex()
             .flex_1()
             .min_h_0()
@@ -511,12 +569,14 @@ impl Launcher {
             .gap_3()
             .child(
                 div()
+                    .max_w(px(560.))
+                    .truncate()
                     .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Nothing found"),
+                    .child(heading),
             )
             .child(div().text_color(p.ink2).child(line))
-            .children(step)
+            .children(ctas)
     }
 
     /// The footer: the indexing state, and what the keys will do.
@@ -622,6 +682,10 @@ impl Launcher {
         });
         // The list's preview pane names the selected file; the grid has only this.
         let named = selected.as_ref().filter(|_| self.grid_shown()).map(|hit| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let date = preview::short_date(hit.mtime, now);
             h_flex()
                 .flex_1()
                 .min_w_0()
@@ -643,6 +707,9 @@ impl Launcher {
                         .text_ellipsis_middle()
                         .child(hit.path.parent().map(tilde).unwrap_or_default()),
                 )
+                .when(!date.is_empty(), |row| {
+                    row.child(div().flex_none().child(format!("· {date}")))
+                })
         });
         let left = match named {
             Some(named) => named.children(status.map(|s| s.flex_none().max_w(px(200.)))),
@@ -668,10 +735,6 @@ impl Launcher {
                 && !self.core.model_missing
                 && c.image_path.is_some()
         });
-        let copy_verb = selected.as_ref().map(|hit| match preview::kind(&hit.path) {
-            preview::Kind::Image => "Copy image",
-            _ => "Copy file",
-        });
         let has_selection =
             plugin.is_some() || app.is_some() || clip.is_some() || selected.is_some();
         bar.child(left)
@@ -687,14 +750,11 @@ impl Launcher {
                     .map(|verb| key("Ctrl ↵", verb)),
             )
             .when(clip_similar, |bar| bar.child(key("Tab", "Similar".into())))
-            .children(copy_verb.map(|verb| key("Ctrl C", verb.into())))
-            .when(selected.is_some(), |bar| {
-                bar.child(key("Ctrl ↵", "Show in folder".into()))
-                    .when(!self.core.model_missing, |bar| {
-                        bar.child(key("Tab", "Similar".into()))
-                    })
+            .when(selected.is_some() && !self.core.model_missing, |bar| {
+                bar.child(key("Tab", "Similar".into()))
             })
             .when(has_selection, |bar| {
+                let open = self.actions_menu.is_some();
                 bar.child(
                     div()
                         .id("actions-hint")
@@ -702,6 +762,7 @@ impl Launcher {
                         .aria_label("Open actions menu")
                         .flex_none()
                         .rounded(px(4.))
+                        .when(open, |el| el.bg(p.chip).text_color(p.ink))
                         .hover(move |el| el.bg(p.chip).text_color(p.ink))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_actions(cx)))
                         .child(key("Ctrl K", "Actions".into())),
@@ -894,11 +955,60 @@ impl Launcher {
         };
         let folders = &config::get().folders;
         let more = folders.len().saturating_sub(FIRST_RUN_FOLDERS);
+        let visible_count = folders.len().min(FIRST_RUN_FOLDERS);
         // Pauses that a press ends; the battery's don't.
         let paused = matches!(
             s.mode,
             Mode::UserPaused | Mode::Snoozed | Mode::ScheduledOff
         );
+        let row_els = folders
+            .iter()
+            .take(FIRST_RUN_FOLDERS)
+            .enumerate()
+            .map(|(i, f)| {
+                let status = self.first_run_counts.get(f).copied();
+                let missing = status == Some(None);
+                let (count_text, count_color) = match status {
+                    Some(None) => ("missing".to_string(), p.warn),
+                    Some(Some(0)) => ("queued".to_string(), p.ink3),
+                    Some(Some(1)) => ("1 file".to_string(), p.ink3),
+                    Some(Some(n)) => (format!("{} files", crate::app::thousands(n)), p.ink3),
+                    None => (String::new(), p.ink3),
+                };
+                let last = i + 1 == visible_count && more == 0;
+                h_flex()
+                    .h(px(34.))
+                    .px_3()
+                    .gap_2p5()
+                    .items_center()
+                    .when(!last, |r| r.border_b_1().border_color(p.line))
+                    .child(
+                        theme::icon(IconName::Folder)
+                            .size(px(15.))
+                            .flex_none()
+                            .text_color(if missing { p.warn } else { p.ink3 }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme::MONO)
+                            .text_size(px(13.))
+                            .when(missing, |d| d.text_color(p.warn))
+                            .child(f.clone()),
+                    )
+                    .when(!count_text.is_empty(), |r| {
+                        r.child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::MONO)
+                                .text_size(px(12.))
+                                .text_color(count_color)
+                                .child(count_text),
+                        )
+                    })
+            });
         v_flex()
             .p_6()
             .gap_4()
@@ -909,43 +1019,45 @@ impl Launcher {
                     .child(theme::ring(percent, 48., p))
                     .child(
                         v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
                             .child(
                                 div()
                                     .text_size(px(18.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Reading your files for the first time"),
                             )
-                            .child(div().text_color(p.ink2).child(progress)),
+                            .child(div().text_color(p.ink2).child(progress))
+                            .child(div().pt_0p5().text_size(px(13.)).text_color(p.ink2).child(
+                                "You can search already; results fill in as files are \
+                                         read. Everything stays on this computer.",
+                            )),
                     ),
             )
             .child(
                 v_flex()
-                    .px_3()
-                    .py_0p5()
                     .border_1()
                     .border_color(p.line)
-                    .rounded(px(RADIUS_ROW))
-                    .font_family(theme::MONO)
-                    .text_size(px(13.))
-                    .line_height(px(30.))
-                    .children(
-                        folders
-                            .iter()
-                            .take(FIRST_RUN_FOLDERS)
-                            .map(|f| div().truncate().child(f.clone())),
-                    )
-                    .when(more > 0, |list| list.child(format!("and {more} more"))),
+                    .rounded(px(RADIUS_BOX))
+                    .overflow_hidden()
+                    .children(row_els)
+                    .when(more > 0, |list| {
+                        list.child(
+                            h_flex()
+                                .h(px(34.))
+                                .px_3()
+                                .items_center()
+                                .text_size(px(12.))
+                                .text_color(p.ink3)
+                                .child(format!("and {more} more")),
+                        )
+                    }),
             )
-            .child(div().text_size(px(13.)).text_color(p.ink2).child(format!(
-                "You can search already; results fill in as files are read. Everything stays on \
-                 this computer.{}",
-                crate::desktop::shortcut::bound()
-                    .map(|key| format!(" {key} opens this from anywhere."))
-                    .unwrap_or_default(),
-            )))
             .child(
                 h_flex()
                     .gap_2()
+                    .items_center()
                     .child(
                         Button::new("choose-folders")
                             .primary()
@@ -964,7 +1076,18 @@ impl Launcher {
                                 tray::refresh();
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .children(crate::desktop::shortcut::bound().map(|key| {
+                        h_flex()
+                            .flex_1()
+                            .justify_end()
+                            .gap_1p5()
+                            .items_center()
+                            .text_size(px(12.))
+                            .text_color(p.ink3)
+                            .child(theme::keycap(key, p))
+                            .child("opens anywhere")
+                    })),
             )
     }
 
@@ -1012,7 +1135,11 @@ impl Launcher {
 }
 
 /// A band's heading.
-pub(super) fn band(title: impl Into<SharedString>, note: &'static str, p: Palette) -> Div {
+pub(super) fn band(
+    title: impl Into<SharedString>,
+    note: impl Into<SharedString>,
+    p: Palette,
+) -> Div {
     h_flex()
         .flex_none()
         .justify_between()
@@ -1022,17 +1149,7 @@ pub(super) fn band(title: impl Into<SharedString>, note: &'static str, p: Palett
         .text_size(px(12.))
         .text_color(p.ink3)
         .child(div().font_weight(FontWeight::SEMIBOLD).child(title.into()))
-        .child(note)
-}
-
-pub(super) fn searching_by_meaning(p: Palette) -> Div {
-    div()
-        .flex_none()
-        .px_2p5()
-        .py_1p5()
-        .text_size(px(13.))
-        .text_color(p.ink3)
-        .child("Searching by meaning…")
+        .child(note.into())
 }
 
 /// The state's glyph: a ring while indexing, else its icon.
@@ -1054,6 +1171,9 @@ impl Render for Launcher {
         let p = palette(cx);
         let body = self.body(cx);
         self.expanded = body == Body::Results;
+        if body == Body::FirstRun {
+            self.refresh_first_run_counts(cx);
+        }
         self.fit_height(body, window, cx);
         self.sync_placeholder(window, cx);
         self.request(window, cx);

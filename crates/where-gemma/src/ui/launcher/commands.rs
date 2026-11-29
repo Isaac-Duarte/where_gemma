@@ -877,10 +877,12 @@ impl Launcher {
                     .line_height(px(17.))
                     .child(
                         h_flex()
+                            .justify_between()
                             .gap_2()
                             .items_center()
                             .child(
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .font_weight(FontWeight::MEDIUM)
                                     .truncate()
@@ -943,14 +945,9 @@ impl Launcher {
                     .children(
                         [
                             ("↑", "Recent searches"),
-                            ("Ctrl K", "Actions, pin search"),
-                            ("Space", "Play audio / video"),
-                            ("Alt ←/→", "Cycle matches"),
-                            ("Ctrl C", "Copy image / file"),
-                            ("Ctrl Shift C", "Copy path"),
-                            ("Ctrl V", "Similar to clipboard image"),
-                            ("Tab", "Similar files"),
-                            ("Ctrl ↵", "Show in folder / secondary"),
+                            ("Tab", "Autofill"),
+                            ("Ctrl K", "Actions & pin"),
+                            ("Ctrl ↵", "Secondary action"),
                         ]
                         .into_iter()
                         .map(|(keys, desc)| {
@@ -1019,7 +1016,7 @@ impl Launcher {
                                 h_flex()
                                     .flex_wrap()
                                     .gap_1p5()
-                                    .children(tags.into_iter().map(|t| theme::keycap(t, p))),
+                                    .children(tags.into_iter().map(|t| theme::token_chip(t, p))),
                             )
                         }),
                 ),
