@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/*"]
+
 [package]
 name = "where-gemma"
 version = "0.1.0"
@@ -11,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+where-gemma-builtins = { path = "crates/builtins" }
+where-gemma-plugin = { path = "crates/plugin-api" }
 # Already in zbus's tree; the tray thread's timer.
 async-io = "2"
 # Already in gpui-kit's tree (same zbus 5); its own connection for the GlobalShortcuts portal.

@@ -1,0 +1,5 @@
+name = "Quick UUID"
+prefixes = ["uuid:"]
+unscoped = false
+mode = "worker"
+exec = ["./quick-uuid.py"]

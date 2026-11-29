@@ -15,14 +15,17 @@ use crate::app::Core;
 use crate::config::{self, Settings};
 use crate::desktop::apps::{self, App as Program};
 use crate::index::store::{Hit, Scope};
+use crate::plugins::PluginHit;
 use crate::ui::notice::{Notice, notice};
 use crate::ui::preview::{self, Details, Source, file_name};
 use crate::ui::settings_window;
 use crate::ui::theme;
+use where_gemma_plugin::Action;
 
 mod catalog;
 mod draw;
 mod grid;
+mod plugins;
 mod search;
 
 use catalog::Catalog;
@@ -250,6 +253,11 @@ fn panel_height(body: Body) -> f32 {
 #[derive(Clone, Debug, PartialEq)]
 enum Chip {
     Only(Scope),
+    Plugin {
+        id: String,
+        name: String,
+        prefix: String,
+    },
     Similar(PathBuf),
 }
 
@@ -274,10 +282,15 @@ type Key = (PathBuf, String);
 pub struct Launcher {
     core: Arc<Core>,
     input: Entity<InputState>,
-    placeholder: &'static str,
+    placeholder: String,
     scope: Option<Chip>,
     back: Vec<Step>,
-    /// The apps that match, listed above the files. Rows count these first, then `hits`.
+    /// Built-in and external plugin matches, merged at the top of the list.
+    builtin_hits: Vec<PluginHit>,
+    external_hits: Vec<PluginHit>,
+    plugin_hits: Vec<PluginHit>,
+    plugin_gen: u64,
+    /// The apps that match, listed after plugins and above the files.
     apps: Vec<Arc<Program>>,
     /// The first app is a good enough match to be what Enter means.
     good_app: bool,
@@ -348,6 +361,10 @@ impl Launcher {
         });
         // What was installed or removed since the last look.
         catalog::rescan(cx);
+        let plugin_registry = core.plugins.clone();
+        cx.background_executor()
+            .spawn(async move { plugin_registry.reload() })
+            .detach();
         let scanned = cx.observe_global::<Catalog>(|this, cx| this.list_apps(cx));
         let _ticker = watch(cx, Self::indexing_drawn);
         let height = panel_height(idle_body(&core));
@@ -367,9 +384,13 @@ impl Launcher {
         Self {
             core,
             input,
-            placeholder: "",
+            placeholder: String::new(),
             scope: None,
             back: Vec::new(),
+            builtin_hits: Vec::new(),
+            external_hits: Vec::new(),
+            plugin_hits: Vec::new(),
+            plugin_gen: 0,
             apps: Vec::new(),
             good_app: false,
             hits: Vec::new(),
@@ -424,42 +445,67 @@ impl Launcher {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
-    /// The rows that can be selected: the apps, then the files.
+    /// The rows that can be selected: plugins, then apps, then files.
     fn rows(&self) -> usize {
-        self.apps.len() + self.hits.len()
+        self.plugin_hits.len() + self.apps.len() + self.hits.len()
     }
 
-    /// The file on row `ix`; `None` for an app's.
+    pub(super) fn plugin_hit(&self, ix: usize) -> Option<&PluginHit> {
+        self.plugin_hits.get(ix)
+    }
+
+    pub(super) fn app(&self, ix: usize) -> Option<&Arc<Program>> {
+        self.apps.get(ix.checked_sub(self.plugin_hits.len())?)
+    }
+
+    /// The file on row `ix`; `None` for a plugin or app row.
     fn hit(&self, ix: usize) -> Option<&Hit> {
-        self.hits.get(ix.checked_sub(self.apps.len())?)
+        self.hits
+            .get(ix.checked_sub(self.plugin_hits.len() + self.apps.len())?)
     }
 
-    /// What tells a row apart: the file, or the app's desktop entry.
+    /// What tells a row apart: plugin key, file, or app's desktop entry.
     fn path_at(&self, ix: usize) -> Option<&Path> {
-        match self.apps.get(ix) {
-            Some(app) => Some(&app.file),
-            None => self.hit(ix).map(|h| h.path.as_path()),
+        if let Some(ph) = self.plugin_hit(ix) {
+            Some(&ph.key)
+        } else if let Some(app) = self.app(ix) {
+            Some(&app.file)
+        } else {
+            self.hit(ix).map(|h| h.path.as_path())
         }
     }
 
     /// The list's child that is row `ix`: the band headers sit between rows.
     fn child_of(&self, ix: usize) -> usize {
-        if ix == 0 {
-            // Keeps the first header in view.
-            return 0;
-        }
-        let (apps, names) = (self.apps.len(), self.names);
-        let headers = [
-            apps > 0,
-            names > 0 && ix >= apps,
-            !self.hits.is_empty() && ix >= apps + names,
-        ];
-        ix + headers.into_iter().filter(|h| *h).count()
+        let plugin_ids: Vec<&str> = self
+            .plugin_hits
+            .iter()
+            .map(|h| h.plugin_id.as_str())
+            .collect();
+        list_child_index(
+            &plugin_ids,
+            self.apps.len(),
+            self.names,
+            self.hits.len(),
+            ix,
+        )
     }
 
     /// The programs scope lists every app and no files.
     fn programs(&self) -> bool {
         self.scope == Some(Chip::Only(Scope::Programs))
+    }
+
+    fn plugin_scoped(&self) -> bool {
+        matches!(self.scope, Some(Chip::Plugin { .. }))
+    }
+
+    fn sync_plugins(&mut self) {
+        let mut merged = Vec::with_capacity(self.builtin_hits.len() + self.external_hits.len());
+        merged.extend(self.builtin_hits.iter().cloned());
+        merged.extend(self.external_hits.iter().cloned());
+        merged.sort_by_key(|h| std::cmp::Reverse(h.item.priority));
+        self.relist(|this| this.plugin_hits = merged);
     }
 
     /// Lists the apps for what the field and chip say now; a file scope has none.
@@ -486,8 +532,16 @@ impl Launcher {
         change(self);
         let rows = (0..self.rows()).filter_map(|ix| self.path_at(ix));
         let found = search::reselect(keep.as_deref(), rows);
-        let ix =
-            found.unwrap_or_else(|| default_row(self.good_app, self.apps.len(), self.hits.len()));
+        let ix = found.unwrap_or_else(|| {
+            default_row(
+                self.plugin_scoped(),
+                self.plugin_hits.first().map(|h| h.item.priority),
+                self.plugin_hits.len(),
+                self.good_app,
+                self.apps.len(),
+                self.hits.len(),
+            )
+        });
         let moved = ix != self.selected || was.as_deref() != self.path_at(ix);
         self.picked = found.is_some();
         self.selected = ix;
@@ -553,33 +607,27 @@ impl Launcher {
         }
     }
 
-    /// Opens off the UI thread: finding the default app and D-Bus calls can stall.
-    fn open_selected(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let app = self.apps.get(self.selected).cloned();
-        let file = self
-            .hit(self.selected)
-            .map(|hit| (hit.path.clone(), hit.loc.clone()));
-        // An app has no folder to show.
-        if (app.is_some() && reveal) || (app.is_none() && file.is_none()) {
-            return;
-        }
+    fn launch_in_bg(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> anyhow::Result<Option<String>> + Send + 'static,
+    ) {
         if std::mem::replace(&mut self.opening, true) {
             return;
         }
-        let task = cx.background_executor().spawn(async move {
-            match (app, file) {
-                (Some(app), _) => apps::launch(&app),
-                (None, Some((path, _))) if reveal => crate::desktop::open::reveal(&path),
-                (None, Some((path, loc))) => crate::desktop::open::open(&path, &loc),
-                (None, None) => Ok(()),
-            }
-        });
+        let task = cx.background_executor().spawn(async move { work() });
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.opening = false;
                 match res {
-                    Ok(()) => close(window, cx),
+                    Ok(copy) => {
+                        if let Some(text) = copy {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                        close(window, cx);
+                    }
                     Err(e) => {
                         this.open_error = Some(format!("{e:#}."));
                         cx.notify();
@@ -588,6 +636,72 @@ impl Launcher {
             });
         })
         .detach();
+    }
+
+    /// Opens off the UI thread: finding the default app and D-Bus calls can stall.
+    fn open_selected(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ph) = self.plugin_hit(self.selected).cloned() {
+            let action = match reveal {
+                true => ph.item.secondary.map(|s| s.action),
+                false => Some(ph.item.action),
+            };
+            let Some(action) = action else { return };
+            match action {
+                Action::Copy { text } => {
+                    // Wayland clipboard writes require focus and an input serial, before closing.
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    close(window, cx);
+                }
+                Action::Open { target } => {
+                    self.launch_in_bg(window, cx, move || {
+                        crate::desktop::open::launch(&["xdg-open", &target])?;
+                        Ok(None)
+                    });
+                }
+                Action::Launch { argv } => {
+                    self.launch_in_bg(window, cx, move || {
+                        crate::desktop::open::launch(&argv)?;
+                        Ok(None)
+                    });
+                }
+                Action::Callback => {
+                    let core = self.core.clone();
+                    let (pid, iid) = (ph.plugin_id, ph.item.id);
+                    self.launch_in_bg(window, cx, move || {
+                        match core.plugins.activate(&pid, &iid, reveal)? {
+                            Some(Action::Copy { text }) => Ok(Some(text)),
+                            Some(Action::Open { target }) => {
+                                crate::desktop::open::launch(&["xdg-open", &target])?;
+                                Ok(None)
+                            }
+                            Some(Action::Launch { argv }) => {
+                                crate::desktop::open::launch(&argv)?;
+                                Ok(None)
+                            }
+                            None | Some(Action::Callback) => Ok(None),
+                        }
+                    });
+                }
+            }
+            return;
+        }
+        let app = self.app(self.selected).cloned();
+        let file = self
+            .hit(self.selected)
+            .map(|hit| (hit.path.clone(), hit.loc.clone()));
+        // An app has no folder to show.
+        if (app.is_some() && reveal) || (app.is_none() && file.is_none()) {
+            return;
+        }
+        self.launch_in_bg(window, cx, move || {
+            match (app, file) {
+                (Some(app), _) => apps::launch(&app)?,
+                (None, Some((path, _))) if reveal => crate::desktop::open::reveal(&path)?,
+                (None, Some((path, loc))) => crate::desktop::open::open(&path, &loc)?,
+                (None, None) => {}
+            }
+            Ok(None)
+        });
     }
 
     /// Asks for the model, saves the choice and starts the app over to load it.
@@ -669,19 +783,20 @@ impl Launcher {
     }
 
     fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let says = match self.scope {
-            Some(Chip::Similar(_)) => "Backspace to go back",
-            Some(Chip::Only(Scope::Code)) => "Describe the code",
-            Some(Chip::Only(Scope::Images)) => "Describe the image",
-            Some(Chip::Only(Scope::Audio)) => "Describe the recording",
-            Some(Chip::Only(Scope::Video)) => "Describe the video",
-            Some(Chip::Only(Scope::Programs)) => "Type a program's name",
-            _ if !self.core.model_missing => "Describe what you are looking for",
-            _ if self.core.store.chunk_count() > 0 => "Search file names",
-            _ => "Add the model to start searching",
+        let says = match &self.scope {
+            Some(Chip::Similar(_)) => "Backspace to go back".to_string(),
+            Some(Chip::Only(Scope::Code)) => "Describe the code".to_string(),
+            Some(Chip::Only(Scope::Images)) => "Describe the image".to_string(),
+            Some(Chip::Only(Scope::Audio)) => "Describe the recording".to_string(),
+            Some(Chip::Only(Scope::Video)) => "Describe the video".to_string(),
+            Some(Chip::Only(Scope::Programs)) => "Type a program's name".to_string(),
+            Some(Chip::Plugin { name, .. }) => format!("Search {name}"),
+            _ if !self.core.model_missing => "Describe what you are looking for".to_string(),
+            _ if self.core.store.chunk_count() > 0 => "Search file names".to_string(),
+            _ => "Add the model to start searching".to_string(),
         };
         if self.placeholder != says {
-            self.placeholder = says;
+            self.placeholder = says.clone();
             self.input
                 .update(cx, |input, cx| input.set_placeholder(says, window, cx));
         }
@@ -737,7 +852,7 @@ impl Launcher {
 
     /// Why the file on row `ix` is listed.
     fn source(&self, ix: usize) -> Source {
-        let ix = ix.saturating_sub(self.apps.len());
+        let ix = ix.saturating_sub(self.plugin_hits.len() + self.apps.len());
         match &self.scope {
             Some(Chip::Similar(example)) => Source::Like(file_name(example)),
             _ if ix < self.names => Source::Name,
@@ -763,15 +878,82 @@ impl Launcher {
     }
 }
 
-/// Where the selection starts: on an app only if it is a good match, or there is nothing else.
-fn default_row(good_app: bool, apps: usize, hits: usize) -> usize {
-    match good_app || hits == 0 {
-        true => 0,
-        false => apps,
+/// Maps row index `ix` to its element index inside `list()`, accounting for band headers.
+fn list_child_index(
+    plugin_ids: &[&str],
+    apps: usize,
+    names: usize,
+    hits: usize,
+    ix: usize,
+) -> usize {
+    if ix == 0 {
+        // Keeps the first header in view.
+        return 0;
+    }
+    let plugins = plugin_ids.len();
+    let plugin_end = ix.min(plugins.saturating_sub(1));
+    let plugin_headers = if plugins == 0 {
+        0
+    } else {
+        (0..=plugin_end)
+            .filter(|&k| k == 0 || plugin_ids[k] != plugin_ids[k - 1])
+            .count()
+    };
+    let headers = [
+        apps > 0 && ix >= plugins,
+        names > 0 && ix >= plugins + apps,
+        hits > 0 && ix >= plugins + apps + names,
+    ];
+    ix + plugin_headers + headers.into_iter().filter(|h| *h).count()
+}
+
+/// Where the selection starts: strong or scoped plugins first, then good app matches, else files.
+fn default_row(
+    plugin_scoped: bool,
+    top_plugin_priority: Option<i32>,
+    plugins: usize,
+    good_app: bool,
+    apps: usize,
+    hits: usize,
+) -> usize {
+    if plugins > 0 && (plugin_scoped || top_plugin_priority.is_some_and(|p| p >= 80)) {
+        0
+    } else if good_app {
+        plugins
+    } else if hits > 0 {
+        plugins + apps
+    } else {
+        0
     }
 }
 
 fn close(window: &mut Window, cx: &mut App) {
     cx.set_global(OpenLauncher(None));
     window.remove_window();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_row, list_child_index};
+
+    #[test]
+    fn list_child_index_accounts_for_plugin_apps_and_file_headers() {
+        let plugins = ["calc", "uuid", "uuid"];
+        assert_eq!(list_child_index(&plugins, 2, 1, 2, 0), 0);
+        assert_eq!(list_child_index(&plugins, 2, 1, 2, 1), 3);
+        assert_eq!(list_child_index(&plugins, 2, 1, 2, 2), 4);
+        assert_eq!(list_child_index(&plugins, 2, 1, 2, 3), 6);
+        assert_eq!(list_child_index(&plugins, 2, 1, 2, 5), 9);
+        assert_eq!(list_child_index(&plugins, 2, 1, 2, 6), 11);
+        assert_eq!(list_child_index(&[], 0, 2, 3, 2), 4);
+    }
+
+    #[test]
+    fn default_row_prefers_high_priority_plugins_then_apps_then_files() {
+        assert_eq!(default_row(false, Some(100), 1, true, 2, 5), 0);
+        assert_eq!(default_row(true, Some(10), 1, false, 0, 0), 0);
+        assert_eq!(default_row(false, Some(20), 1, true, 2, 5), 1);
+        assert_eq!(default_row(false, Some(20), 1, false, 2, 5), 3);
+        assert_eq!(default_row(false, None, 0, false, 2, 0), 0);
+    }
 }

@@ -6,13 +6,14 @@
 //! `where-gemma similar FILE` open the launcher with files similar to FILE
 //! `where-gemma index`      bring the index up to date once, then exit
 //! `where-gemma search Q`   print results for Q (`code:`, `images:`, `audio:`, `video:` or `c:`, `i:`, `a:`, `v:` narrow it;
-//!                            `programs:` or `p:` lists installed apps)
+//!                            `programs:` or `p:` lists installed apps; `=`, `calc:` or plugin prefixes query plugins)
 //! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
 
 mod app;
 mod config;
 mod desktop;
 mod index;
+mod plugins;
 mod ui;
 
 use std::io::{Read as _, Write as _};
@@ -73,10 +74,20 @@ fn main() -> Result<()> {
 }
 
 fn search(query: &str) -> Result<()> {
-    // Programs need neither the model nor the index.
+    // Programs and plugins need neither the model nor the index.
     if let Some((Scope::Programs, words)) = Scope::split(query) {
         for app in apps::find(&apps::scan(), words, true).0 {
             println!("{}  {}", app.name, app.file.display());
+        }
+        return Ok(());
+    }
+    let plugins = plugins::Registry::new();
+    if let Some((scope, rest)) = plugins.split_prefix(query) {
+        let mut hits = plugins.query_builtins(Some(&scope.id), rest);
+        hits.extend(plugins.query_external(Some(&scope.id), rest));
+        hits.sort_by_key(|h| std::cmp::Reverse(h.item.priority));
+        for hit in hits {
+            println!("{}\t{}", hit.item.title, hit.item.subtitle);
         }
         return Ok(());
     }
@@ -147,6 +158,16 @@ fn gui(req: Option<Cmd>) -> Result<()> {
             if let Some(cmd) = req {
                 handle(core.clone(), cmd, cx);
             }
+            let reaper = core.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(30))
+                        .await;
+                    reaper.plugins.reap_idle();
+                }
+            })
+            .detach();
             cx.spawn(async move |cx| {
                 while let Ok(cmd) = requests.recv().await {
                     let core = core.clone();

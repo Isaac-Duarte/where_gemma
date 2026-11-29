@@ -118,6 +118,17 @@ impl Launcher {
             }
             (self.scope, self.back) = (Some(Chip::Only(only)), Vec::new());
             self.set_query(rest.to_string(), window, cx);
+        } else if let Some((ps, rest)) = self.core.plugins.split_prefix(&value) {
+            let chip = Chip::Plugin {
+                id: ps.id,
+                name: ps.name,
+                prefix: ps.prefix,
+            };
+            if self.scope.as_ref() != Some(&chip) {
+                self.clear(cx);
+            }
+            (self.scope, self.back) = (Some(chip), Vec::new());
+            self.set_query(rest.to_string(), window, cx);
         }
         // Typing replaces a search by example with a search by words.
         if matches!(self.scope, Some(Chip::Similar(_))) {
@@ -130,15 +141,75 @@ impl Launcher {
         self.search(cx);
     }
 
+    fn list_plugins_sync(&mut self, query: &str) {
+        let hits = match &self.scope {
+            Some(Chip::Plugin { id, .. }) => self.core.plugins.query_builtins(Some(id), query),
+            Some(Chip::Only(_) | Chip::Similar(_)) => Vec::new(),
+            None => self.core.plugins.query_builtins(None, query),
+        };
+        if hits != self.builtin_hits {
+            self.builtin_hits = hits;
+            self.sync_plugins();
+        }
+    }
+
     /// Searches for what the field and chip say now.
     pub(super) fn search(&mut self, cx: &mut Context<Self>) {
         if let Some(Chip::Similar(path)) = self.scope.clone() {
             return self.search_like(path, cx);
         }
         let query = self.value(cx).trim().to_string();
-        // With nothing typed, only the programs scope has something to list.
-        if query.is_empty() && !self.programs() {
+        let plugin_scope = match &self.scope {
+            Some(Chip::Plugin { id, .. }) => Some(id.clone()),
+            _ => None,
+        };
+        // With nothing typed, only the programs and plugin scopes have something to list.
+        if query.is_empty() && !self.programs() && plugin_scope.is_none() {
             return self.clear(cx);
+        }
+        self.list_plugins_sync(&query);
+        if (self.scope.is_none() || plugin_scope.is_some()) && self.core.plugins.has_external() {
+            self.plugin_gen += 1;
+            let pgen = self.plugin_gen;
+            let debounce = plugin_scope
+                .as_deref()
+                .is_some_and(|id| self.core.plugins.is_oneshot(id));
+            let core = self.core.clone();
+            let q = query.clone();
+            let sid = plugin_scope.clone();
+            cx.spawn(async move |this, cx| {
+                if debounce {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                }
+                if this
+                    .update(cx, |this, _| this.plugin_gen != pgen)
+                    .unwrap_or(true)
+                {
+                    return;
+                }
+                let ext = cx
+                    .background_executor()
+                    .spawn(async move { core.plugins.query_external(sid.as_deref(), &q) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.plugin_gen == pgen {
+                        this.external_hits = ext;
+                        this.sync_plugins();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else if !self.external_hits.is_empty() {
+            self.external_hits.clear();
+            self.sync_plugins();
+        }
+        if plugin_scope.is_some() {
+            // No model answer is coming to finish a step back.
+            self.wanted = None;
+            return;
         }
         // Matched here and now: they are in memory.
         self.list_apps(cx);
@@ -238,8 +309,12 @@ impl Launcher {
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.plugin_gen += 1;
         (self.answered, self.listed) = (self.generation, self.generation);
         self.next = None;
+        self.builtin_hits.clear();
+        self.external_hits.clear();
+        self.plugin_hits.clear();
         self.apps.clear();
         self.good_app = false;
         self.hits.clear();

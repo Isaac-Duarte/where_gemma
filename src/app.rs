@@ -60,6 +60,7 @@ pub struct Core {
     pub store: Arc<Store>,
     pub embedder: Embedder,
     pub control: Arc<Control>,
+    pub plugins: Arc<crate::plugins::Registry>,
     /// There was no model file at start: nothing is embedded until a restart finds one.
     pub model_missing: bool,
 }
@@ -103,6 +104,7 @@ impl Core {
             model_missing: !model.exists(),
             embedder: Embedder::spawn(model),
             control: Arc::default(),
+            plugins: Arc::new(crate::plugins::Registry::new()),
         })
     }
 

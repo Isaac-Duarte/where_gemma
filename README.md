@@ -68,8 +68,22 @@ you start from here come first among equal matches (counted in
   in a systemd scope of their own, so restarting where-gemma doesn't close them. Terminal apps open
   in KDE's default terminal (Konsole unless you chose another).
 
-Settings pages, calculator, unit conversion, power actions and window switching are KRunner things
-where-gemma does not do.
+Settings pages, power actions and window switching are KRunner things where-gemma does not do.
+
+## Plugins
+
+- **Built-in calculator (`=` / `calc:`):** math, percentages (`18% of 240`, `200 + 15%`),
+  hex/binary/octal literals (`0x1a00`, `255 to hex`), and unit conversions (`42 lb to kg`,
+  `72 f to c`, `1 gib to mib`, `1.5 h to min`) work directly as you type or behind `=` / `calc:`.
+  `Enter` copies the answer; `Ctrl+Enter` copies the full equation. Built-ins live in
+  `crates/builtins/` (`where-gemma-builtins`) and implement the shared `where-gemma-plugin`
+  (`crates/plugin-api/`) protocol.
+- **External plugins:** drop a directory under `~/.config/where-gemma/plugins/<name>/` with a
+  `plugin.toml` (`name`, `prefixes`, optional `unscoped = true`, `mode = "worker"` or `"oneshot"`,
+  `exec = [...]`, optional `timeout_ms`) and an executable speaking NDJSON lines over stdio.
+  External workers start lazily on demand, never block the UI thread (150 ms query timeout by
+  default), and exit automatically after 60 s idle so they cost zero CPU on battery. See
+  `examples/plugins/quick-uuid/` for a working example.
 
 ## Install
 
@@ -185,6 +199,7 @@ where-gemma search "dentist invoice from last spring"
 where-gemma search "code: retry with exponential backoff"
 where-gemma search "images: dog on a beach"   # up to 200 for images: and video:, else 40
 where-gemma search "p: fire"  # installed apps, without the model or index; "p:" lists them all
+where-gemma search "= 1280 * 1.75"  # built-in calculator & unit conversions (or any plugin prefix)
 where-gemma eval [DIR]       # recall@1/@5, MRR over DIR/corpus + DIR/queries.tsv (default evals/)
 ```
 

@@ -29,6 +29,12 @@ pub struct Catalog {
 
 impl Global for Catalog {}
 
+impl Catalog {
+    pub(super) fn icon_image(&self, name: &str) -> Option<&Arc<RenderImage>> {
+        self.icons.get(name)
+    }
+}
+
 /// Looks for installed and removed apps, in the background. At start and as the launcher opens.
 pub fn rescan(cx: &mut App) {
     let old = cx.try_global::<Catalog>().cloned().unwrap_or_default();
@@ -102,7 +108,7 @@ impl Launcher {
 
     pub(super) fn app_row(&self, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette(cx);
-        let app = &self.apps[ix];
+        let app = self.app(ix).expect("app row index in bounds");
         let selected = ix == self.selected;
         let meta = if selected { p.select_ink2 } else { p.ink3 };
         let said = [&app.generic, &app.comment]

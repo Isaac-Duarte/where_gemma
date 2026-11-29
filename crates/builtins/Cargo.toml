@@ -1,0 +1,9 @@
+[package]
+name = "where-gemma-builtins"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Built-in launcher providers for where-gemma"
+
+[dependencies]
+where-gemma-plugin = { path = "../plugin-api" }

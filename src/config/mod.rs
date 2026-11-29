@@ -211,7 +211,7 @@ pub struct Config {
 }
 
 static CONFIG: LazyLock<RwLock<Arc<Config>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(load(&dir(), &home()))));
+    LazyLock::new(|| RwLock::new(Arc::new(load(&config_dir(), &home()))));
 
 pub fn get() -> Arc<Config> {
     CONFIG.read().unwrap().clone()
@@ -219,12 +219,12 @@ pub fn get() -> Arc<Config> {
 
 /// Reads the file again, after the settings window saved it.
 pub fn reload() {
-    let new = Arc::new(load(&dir(), &home()));
+    let new = Arc::new(load(&config_dir(), &home()));
     *CONFIG.write().unwrap() = new;
 }
 
 pub fn path() -> PathBuf {
-    dir().join("config.toml")
+    config_dir().join("config.toml")
 }
 
 pub fn data_dir() -> PathBuf {
@@ -240,7 +240,7 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 }
 
-fn dir() -> PathBuf {
+pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"))

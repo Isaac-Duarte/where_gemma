@@ -7938,8 +7938,25 @@ dependencies = [
  "uuid",
  "wayland-client",
  "wayland-protocols",
+ "where-gemma-builtins",
+ "where-gemma-plugin",
  "zbus 5.19.0",
  "zip",
+]
+
+[[package]]
+name = "where-gemma-builtins"
+version = "0.1.0"
+dependencies = [
+ "where-gemma-plugin",
+]
+
+[[package]]
+name = "where-gemma-plugin"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

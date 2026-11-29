@@ -274,12 +274,16 @@ icon_assets!(
     [
         AppWindow,
         AudioLines,
+        Calculator,
         CircleMinus,
         Clock,
+        Command,
         FileCode,
         FileImage,
         Film,
-        Plug
+        Plug,
+        Puzzle,
+        Terminal
     ]
 );
 
