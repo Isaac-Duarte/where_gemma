@@ -7,10 +7,23 @@ use futures_lite::StreamExt as _;
 
 use crate::indexer::Control;
 
-/// On battery at or above this, heavy work and the catch-up walk still run.
-const HEAVY_ABOVE: f64 = 80.0;
-/// On battery below this, indexing stops.
-const PAUSE_BELOW: f64 = 20.0;
+/// The battery percentages the user can set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// On battery at or above this, heavy work and the catch-up walk still run.
+    pub full_above: f64,
+    /// On battery below this, indexing stops.
+    pub pause_below: f64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            full_above: 80.0,
+            pause_below: 20.0,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -44,16 +57,16 @@ impl Default for Power {
     }
 }
 
-/// The next mode. `prev` gives hysteresis so gauge jitter around 80% and 20% doesn't flap.
-pub fn next(prev: Mode, p: Power, user_paused: bool) -> Mode {
+/// The next mode. `prev` gives hysteresis so gauge jitter around the limits doesn't flap.
+pub fn next(prev: Mode, p: Power, user_paused: bool, limits: Limits) -> Mode {
     if user_paused {
         return Mode::UserPaused;
     }
     if !p.on_battery {
         return if p.saver { Mode::Light } else { Mode::Full };
     }
-    let pause = PAUSE_BELOW + if prev == Mode::LowPaused { 5.0 } else { 0.0 };
-    let full = HEAVY_ABOVE - if prev == Mode::Full { 2.0 } else { 0.0 };
+    let pause = limits.pause_below + if prev == Mode::LowPaused { 5.0 } else { 0.0 };
+    let full = limits.full_above - if prev == Mode::Full { 2.0 } else { 0.0 };
     if p.percent < pause {
         Mode::LowPaused
     } else if p.saver || p.percent < full {
@@ -143,6 +156,10 @@ mod tests {
     use super::*;
     use Mode::*;
 
+    fn next(prev: Mode, p: Power, user_paused: bool) -> Mode {
+        super::next(prev, p, user_paused, Limits::default())
+    }
+
     fn bat(percent: f64) -> Power {
         Power {
             on_battery: true,
@@ -184,5 +201,13 @@ mod tests {
         assert_eq!(next(LowPaused, ac, false), Full);
         assert_eq!(next(LowPaused, bat(10.0), true), UserPaused);
         assert_eq!(next(UserPaused, bat(10.0), false), LowPaused);
+
+        // The user's own limits.
+        let limits = Limits {
+            full_above: 50.0,
+            pause_below: 0.0,
+        };
+        assert_eq!(super::next(Light, bat(60.0), false, limits), Full);
+        assert_eq!(super::next(Light, bat(1.0), false, limits), Light);
     }
 }

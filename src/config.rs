@@ -1,16 +1,22 @@
 //! `~/.config/where-gemma/config.toml`: the folders to index, extra exclusions, the model path,
-//! the indexing effort. Read once at startup; hand edits apply on the next start.
+//! the indexing effort, the battery limits. Read at startup and when the settings window saves;
+//! hand edits apply on the next start.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
+use toml_edit::DocumentMut;
+
+use crate::power::Limits;
 
 const HEADER: &str = "\
-# where-gemma settings. Changes apply on restart: systemctl --user restart where-gemma
+# where-gemma settings, also in the tray menu's Settings window. Hand edits apply on restart:
+# systemctl --user restart where-gemma
 # folders: indexed recursively (code too; search it with the code: prefix).
 # exclude: gitignore-style patterns on top of the built-in skips: names (node_modules),
 #          globs (*.iso) or absolute paths (/home/me/Downloads/old).
@@ -18,6 +24,8 @@ const HEADER: &str = "\
 #          the WHERE_GEMMA_MODEL environment variable overrides it.
 # effort:  how hard indexing works the machine: \"low\", \"medium\" (default) or \"high\". Lower
 #          rests longer between batches. Searches are never slowed. Also in the tray menu.
+# battery_full_above, battery_pause_below: percent (default 80 and 20). On battery, indexing is
+#          light below the first and stops below the second.
 ";
 
 /// The longest single rest, however long the batch took.
@@ -77,16 +85,27 @@ pub struct Config {
     /// place of the user's.
     #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    battery_full_above: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    battery_pause_below: Option<toml::Value>,
     #[serde(skip)]
     home: PathBuf,
     #[serde(skip)]
     matcher: Option<Gitignore>,
 }
 
-static CONFIG: LazyLock<Config> = LazyLock::new(|| load(&dir(), &home()));
+static CONFIG: LazyLock<RwLock<Arc<Config>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(load(&dir(), &home()))));
 
-pub fn get() -> &'static Config {
-    &CONFIG
+pub fn get() -> Arc<Config> {
+    CONFIG.read().unwrap().clone()
+}
+
+/// Reads the file again, after the settings window saved it.
+pub fn reload() {
+    let new = Arc::new(load(&dir(), &home()));
+    *CONFIG.write().unwrap() = new;
 }
 
 pub fn path() -> PathBuf {
@@ -107,18 +126,59 @@ fn dir() -> PathBuf {
 impl Config {
     /// The folders that exist, with `~/` expanded.
     pub fn roots(&self) -> Vec<PathBuf> {
-        self.folders
-            .iter()
-            .map(|f| self.expand(f))
-            .filter(|p| p.is_dir())
-            .collect()
+        let mut folders = self.listed();
+        folders.retain(|p| p.is_dir());
+        folders
+    }
+
+    /// Every folder listed, there or not, with `~/` expanded.
+    pub fn listed(&self) -> Vec<PathBuf> {
+        self.folders.iter().map(|f| self.expand(f)).collect()
+    }
+
+    /// The battery limits; the defaults for values that make no sense together or alone.
+    pub fn limits(&self) -> Limits {
+        let percent = |v: &Option<toml::Value>, default: f64| match v {
+            None => default,
+            Some(v) => v
+                .as_integer()
+                .filter(|n| (0..=100).contains(n))
+                .map_or_else(
+                    || {
+                        eprintln!("where-gemma: battery limit {v} isn't 0 to 100; using {default}");
+                        default
+                    },
+                    |n| n as f64,
+                ),
+        };
+        let d = Limits::default();
+        let limits = Limits {
+            full_above: percent(&self.battery_full_above, d.full_above),
+            pause_below: percent(&self.battery_pause_below, d.pause_below),
+        };
+        if limits.pause_below < limits.full_above {
+            limits
+        } else {
+            eprintln!(
+                "where-gemma: battery_pause_below isn't under battery_full_above; using {} and {}",
+                d.pause_below, d.full_above
+            );
+            d
+        }
     }
 
     /// `WHERE_GEMMA_MODEL`, else `model`, else the GGUF in the data dir.
     pub fn model(&self, data: &Path) -> PathBuf {
         std::env::var_os("WHERE_GEMMA_MODEL")
             .map(PathBuf::from)
-            .or_else(|| self.model.as_deref().map(|m| self.expand(m)))
+            .unwrap_or_else(|| self.file_model(data))
+    }
+
+    /// The model the file asks for: `model`, else the GGUF in the data dir.
+    fn file_model(&self, data: &Path) -> PathBuf {
+        self.model
+            .as_deref()
+            .map(|m| self.expand(m))
             .unwrap_or_else(|| data.join("embeddinggemma-2-BF16.gguf"))
     }
 
@@ -201,55 +261,156 @@ fn save(cfg: &Config, file: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sets `effort` in the config file as it is on disk now, leaving every other line alone.
+/// What the settings window shows and changes, as written in the file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    pub folders: Vec<String>,
+    pub exclude: Vec<String>,
+    /// Empty for the default model.
+    pub model: String,
+    pub effort: Effort,
+    pub full_above: u8,
+    pub pause_below: u8,
+}
+
+/// The settings in the file as it is on disk now. An error if it doesn't parse, so that a broken
+/// file is never written over.
+pub fn read() -> anyhow::Result<Settings> {
+    parse(&std::fs::read_to_string(path())?)
+}
+
+fn parse(text: &str) -> anyhow::Result<Settings> {
+    let config: Config = toml::from_str(text)?;
+    let limits = config.limits();
+    Ok(Settings {
+        effort: config.effort(),
+        full_above: limits.full_above as u8,
+        pause_below: limits.pause_below as u8,
+        model: config.model.unwrap_or_default(),
+        folders: config.folders,
+        exclude: config.exclude,
+    })
+}
+
+/// `path` as the file writes it: under the home directory, `~/…`.
+pub fn tilde(path: &Path) -> String {
+    match path.strip_prefix(home()) {
+        Ok(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
+    }
+}
+
+/// Rejects what would break the next start or silently do nothing.
+pub fn check(old: &Settings, new: &Settings) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        new.pause_below < new.full_above && new.full_above <= 100,
+        "the pause level must be below the full-speed level (at most 100%)"
+    );
+    let mut patterns = GitignoreBuilder::new("/");
+    for p in &new.exclude {
+        patterns
+            .add_line(None, p)
+            .with_context(|| format!("bad exclude pattern {p:?}"))?;
+    }
+    // A model that can't be opened would keep the app, and this window, from starting.
+    if new.model != old.model {
+        // Not `model()`: the environment variable would have its file checked instead.
+        let model = Config {
+            model: (!new.model.is_empty()).then(|| new.model.clone()),
+            home: home(),
+            ..Default::default()
+        }
+        .file_model(&crate::data_dir());
+        anyhow::ensure!(model.is_absolute(), "give the model's full path");
+        let mut magic = [0; 4];
+        std::fs::File::open(&model)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .with_context(|| format!("can't read the model {}", model.display()))?;
+        anyhow::ensure!(&magic == b"GGUF", "{} isn't a GGUF model", model.display());
+    }
+    Ok(())
+}
+
+/// Writes what differs between `old` and `new` into the file as it is on disk now, leaving the
+/// rest alone, so a change made meanwhile (the tray's effort) isn't undone.
+pub fn write(old: &Settings, new: &Settings) -> anyhow::Result<()> {
+    edit(&path(), |doc| change(doc, old, new))
+}
+
+/// Sets `effort` in the config file, leaving everything else alone.
 pub fn save_effort(effort: Effort) -> anyhow::Result<()> {
+    edit(&path(), |doc| set(doc, "effort", effort.name().into()))
+}
+
+/// Rewrites `file` through `change`; a file that doesn't parse is left alone.
+fn edit(file: &Path, change: impl FnOnce(&mut DocumentMut)) -> anyhow::Result<()> {
     // Through a symlink, so the rename doesn't replace it. A missing file stays missing: one
-    // holding only `effort` would list no folders.
-    let file = path().canonicalize().context("no config file")?;
-    let new = with_effort(&std::fs::read_to_string(&file)?, effort)?;
+    // holding only a setting or two would list no folders.
+    let file = file.canonicalize().context("no config file")?;
+    let mut doc: DocumentMut = std::fs::read_to_string(&file)?
+        .parse()
+        .context("the file isn't valid TOML")?;
+    change(&mut doc);
     let tmp = file.with_extension("toml.tmp");
-    std::fs::write(&tmp, new)?;
+    std::fs::write(&tmp, doc.to_string())?;
     std::fs::rename(tmp, file)?;
     Ok(())
 }
 
-/// `text` with its `effort` line replaced, or added. An error if the result wouldn't parse.
-fn with_effort(text: &str, effort: Effort) -> anyhow::Result<String> {
-    let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
-    let set = format!("effort = \"{}\"", effort.name());
-    let found = lines
-        .iter()
-        // Top-level keys come before the first [table].
-        .take_while(|l| !l.trim_start().starts_with('['))
-        .position(|l| {
-            let rest = l.trim_start().strip_prefix("effort");
-            rest.is_some_and(|r| r.trim_start().starts_with('='))
-        });
-    if let Some(i) = found {
-        let line = lines[i].trim_end();
-        let comment = line.find('#').map(|at| format!("   {}", &line[at..]));
-        let end = &lines[i][line.len()..];
-        lines[i] = format!("{set}{}{end}", comment.unwrap_or_default());
-    } else {
-        // Below the header comments and above every key, so it's top-level.
-        let at = lines
-            .iter()
-            .take_while(|l| l.trim().is_empty() || l.trim_start().starts_with('#'))
-            .count();
-        if let Some(last) = lines[..at].last_mut()
-            && !last.ends_with('\n')
-        {
-            last.push('\n');
-        }
-        lines.insert(at, format!("{set}\n"));
+fn change(doc: &mut DocumentMut, old: &Settings, new: &Settings) {
+    if new.folders != old.folders {
+        set_list(doc, "folders", &old.folders, &new.folders);
     }
-    let new = lines.concat();
-    let table: toml::Table = toml::from_str(&new).context("the file isn't valid TOML")?;
-    anyhow::ensure!(
-        table.get("effort").and_then(|v| v.as_str()) == Some(effort.name()),
-        "can't place the effort line; edit it by hand"
-    );
-    Ok(new)
+    if new.exclude != old.exclude {
+        set_list(doc, "exclude", &old.exclude, &new.exclude);
+    }
+    if new.model != old.model {
+        if new.model.is_empty() {
+            doc.remove("model");
+        } else {
+            set(doc, "model", new.model.as_str().into());
+        }
+    }
+    if new.effort != old.effort {
+        set(doc, "effort", new.effort.name().into());
+    }
+    if new.full_above != old.full_above {
+        set(doc, "battery_full_above", i64::from(new.full_above).into());
+    }
+    if new.pause_below != old.pause_below {
+        set(
+            doc,
+            "battery_pause_below",
+            i64::from(new.pause_below).into(),
+        );
+    }
+}
+
+/// Sets a top-level `key`, keeping the comment beside its old value.
+fn set(doc: &mut DocumentMut, key: &str, mut value: toml_edit::Value) {
+    if let Some(old) = doc.get(key).and_then(|i| i.as_value()) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    doc[key] = toml_edit::Item::Value(value);
+}
+
+/// Like `set`, but takes out and adds only what changed from `old` to `new`, in place: an entry
+/// added by hand meanwhile stays, and so do the comment lines above the others.
+/// shortcut: toml_edit files a comment after an entry's comma under the next one, so removing
+/// that one drops it; move such comments over first if anyone loses one.
+fn set_list(doc: &mut DocumentMut, key: &str, old: &[String], new: &[String]) {
+    let Some(array) = doc.get_mut(key).and_then(|i| i.as_array_mut()) else {
+        return set(doc, key, new.iter().collect::<toml_edit::Array>().into());
+    };
+    array.retain(|v| {
+        v.as_str()
+            .is_none_or(|s| !old.iter().any(|o| o == s) || new.iter().any(|n| n == s))
+    });
+    for entry in new.iter().filter(|n| !old.contains(n)) {
+        if !array.iter().any(|v| v.as_str() == Some(entry)) {
+            array.push(entry);
+        }
+    }
 }
 
 /// The XDG user dirs (`~/`-relative), or the usual English names without `user-dirs.dirs`.
@@ -337,27 +498,63 @@ mod tests {
     }
 
     #[test]
-    fn saving_effort_changes_only_its_line() {
-        use Effort::{High, Low};
-        let mine = "# mine\n\nfolders = [\n  \"~/Notes\", # keep\n]\n";
-        let added = with_effort(mine, Low).unwrap();
+    fn saving_changes_only_what_differs() {
+        let mine = "# mine\n\nfolders = [\n  # keep\n  \"~/Notes\",\n  \"/srv/old\",\n]\neffort = \"lwo\" # quiet\n";
+        let edited = |old: &Settings, new: &Settings| {
+            let mut doc: DocumentMut = mine.parse().unwrap();
+            change(&mut doc, old, new);
+            doc.to_string()
+        };
+        let old = parse(mine).unwrap();
         assert_eq!(
-            added,
-            mine.replace("\nfolders", "\neffort = \"low\"\nfolders")
+            (old.effort, old.full_above, old.pause_below),
+            (Effort::Medium, 80, 20)
         );
+        assert_eq!(edited(&old, &old), mine, "nothing changed");
+
+        let mut new = old.clone();
+        new.folders = vec!["~/Notes".into(), "/srv/new".into()];
+        new.exclude = vec!["*.iso".into()];
+        new.effort = Effort::Low;
+        new.pause_below = 30;
+        let text = edited(&old, &new);
+        for kept in [
+            "# mine\n",
+            "# keep\n  \"~/Notes\",",
+            "effort = \"low\" # quiet\n",
+        ] {
+            assert!(text.contains(kept), "{kept:?} in {text}");
+        }
+        assert!(!text.contains("/srv/old") && !text.contains("battery_full_above"));
+        assert_eq!(parse(&text).unwrap(), new);
+
+        // An entry added by hand since the window read the file stays.
+        let mut stale = old.clone();
+        stale.folders = vec!["~/Notes".into()];
+        let mut removed = stale.clone();
+        removed.folders.clear();
         assert_eq!(
-            with_effort(&added, High).unwrap(),
-            added.replace("\"low\"", "\"high\"")
+            parse(&edited(&stale, &removed)).unwrap().folders,
+            ["/srv/old"]
         );
-        // A misspelled value keeps the folders, and is replaced in place with its comment.
-        let typo = "folders = [\"/srv\"]\neffort = \"lwo\" # quiet\nmodel = \"m\"";
-        let cfg: Config = toml::from_str(typo).unwrap();
-        assert_eq!((cfg.folders.len(), cfg.effort()), (1, Effort::Medium));
-        assert_eq!(
-            with_effort(typo, Low).unwrap(),
-            typo.replace("\"lwo\" # quiet", "\"low\"   # quiet")
-        );
-        // A broken file is left alone.
-        assert!(with_effort("folders = [", Low).is_err());
+
+        // A broken file is never written over, and bad values are refused before writing.
+        assert!(parse("folders = [").is_err());
+        let model = std::env::temp_dir().join(format!("wg-model-{}", std::process::id()));
+        std::fs::write(&model, "GGUF and the rest").unwrap();
+        new.model = model.display().to_string();
+        assert!(check(&old, &new).is_ok());
+        std::fs::remove_file(model).unwrap();
+        new.model = old.model.clone();
+        new.pause_below = 90;
+        assert!(check(&old, &new).is_err());
+        new.pause_below = 20;
+        for model in ["/no/such/model.gguf", "Cargo.toml", "/etc/hostname"] {
+            new.model = model.into();
+            assert!(check(&old, &new).is_err(), "{model}");
+        }
+        new.model = old.model.clone();
+        new.exclude = vec!["a{".into()];
+        assert!(check(&old, &new).is_err());
     }
 }

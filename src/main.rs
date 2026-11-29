@@ -18,6 +18,7 @@ mod menu;
 mod open;
 mod outputs;
 mod power;
+mod settings;
 mod shortcut;
 mod store;
 mod tray;
@@ -295,6 +296,7 @@ fn gui(req: Option<Cmd>) -> Result<()> {
 
     let core = Arc::new(Core::open(&data_dir().join("index.db"))?);
     core.control.set_effort(config::get().effort());
+    core.control.set_limits(config::get().limits());
     power::watch(core.control.clone());
     indexer::start(
         core.store.clone(),

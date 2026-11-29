@@ -34,6 +34,8 @@ notify = "9"
 quick-xml = { version = "0.42", features = ["escape-html"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
+# Already compiled for toml's users; rewrites single keys of config.toml, keeping comments.
+toml_edit = "0.25"
 # Already in gpui's tree; the tray menu asks where the outputs are and names gpui's display.
 uuid = { version = "1", features = ["v5"] }
 wayland-client = "0.31"

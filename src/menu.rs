@@ -5,6 +5,7 @@
 //! The output and size are settled before the window exists and it is never resized: resizing to
 //! whatever output gpui said it was on looped forever where a neighbor overlapped.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -22,7 +23,7 @@ use crate::config::{self, Effort};
 use crate::launcher::{self, accent, glass, hairline, muted, text};
 use crate::outputs::{self, Output};
 use crate::power::Mode;
-use crate::{Core, tray};
+use crate::{Core, settings, tray};
 
 actions!(tray_menu, [Next, Prev, Close]);
 const CONTEXT: &str = "TrayMenu";
@@ -155,25 +156,13 @@ impl Menu {
     }
 
     fn effort(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.core.control.effort();
-        let buttons = Effort::ALL.map(|effort| {
-            let label = match effort {
-                Effort::Low => "Low",
-                Effort::Medium => "Medium",
-                Effort::High => "High",
-            };
-            Button::new(effort.name())
-                .label(label)
-                .selected(effort == selected)
-                .when(effort == selected, |b| b.bg(accent(0.35)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.core.control.set_effort(effort);
-                    if let Err(e) = config::save_effort(effort) {
-                        eprintln!("where-gemma: effort not saved: {e:#}");
-                    }
-                    tray::refresh();
-                    cx.notify();
-                }))
+        let pick = cx.listener(|this, &effort: &Effort, _, cx| {
+            this.core.control.set_effort(effort);
+            if let Err(e) = config::save_effort(effort) {
+                eprintln!("where-gemma: effort not saved: {e:#}");
+            }
+            tray::refresh();
+            cx.notify();
         });
         h_flex()
             .px_3()
@@ -181,13 +170,33 @@ impl Menu {
             .items_center()
             .justify_between()
             .child("Effort")
-            .child(
-                ButtonGroup::new("effort")
-                    .outline()
-                    .small()
-                    .children(buttons),
-            )
+            .child(effort_buttons(self.core.control.effort(), pick))
     }
+}
+
+/// Low, Medium and High as one segmented control.
+pub fn effort_buttons(
+    selected: Effort,
+    pick: impl Fn(&Effort, &mut Window, &mut App) + 'static,
+) -> ButtonGroup {
+    let pick = Rc::new(pick);
+    let buttons = Effort::ALL.map(|effort| {
+        let label = match effort {
+            Effort::Low => "Low",
+            Effort::Medium => "Medium",
+            Effort::High => "High",
+        };
+        let pick = pick.clone();
+        Button::new(effort.name())
+            .label(label)
+            .selected(effort == selected)
+            .when(effort == selected, |b| b.bg(accent(0.35)))
+            .on_click(move |_, window, cx| pick(&effort, window, cx))
+    });
+    ButtonGroup::new("effort")
+        .outline()
+        .small()
+        .children(buttons)
 }
 
 /// A full-width row.
@@ -258,20 +267,12 @@ impl Render for Menu {
                 )))
                 .child(self.effort(cx))
                 .child(
-                    item("settings", IconName::Settings, "Edit settings…").on_click(
-                        |_, window, cx| {
-                            // shortcut: opens config.toml in the default editor; the settings window
-                            // replaces it (W4). Off the UI thread, as finding the app can stall.
-                            cx.background_executor()
-                                .spawn(async {
-                                    if let Err(e) = crate::open::open(&config::path(), "") {
-                                        eprintln!("where-gemma: {e:#}");
-                                    }
-                                })
-                                .detach();
+                    item("settings", IconName::Settings, "Settings…").on_click(cx.listener(
+                        |this, _, window, cx| {
                             window.remove_window();
+                            settings::show(this.core.clone(), cx);
                         },
-                    ),
+                    )),
                 )
                 .child(separator())
                 .child(item("quit", IconName::Close, "Quit").on_click(|_, _, cx| cx.quit()));

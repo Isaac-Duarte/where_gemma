@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use crate::config::{self, Effort};
 use crate::embed::{self, Embedder, Part, Unavailable};
 use crate::extract::{self, Piece};
-use crate::power::{self, Mode, Power};
+use crate::power::{self, Limits, Mode, Power};
 use crate::store::{Stamp, Store};
 
 /// A file event, or `None` when the mode changed.
@@ -41,6 +41,8 @@ pub struct Control {
     rate: Mutex<Rate>,
     /// Backing off because the model can't be used.
     waiting: AtomicBool,
+    /// The folders or exclusions changed: the indexer starts over.
+    reload: AtomicBool,
     state: Mutex<State>,
     tx: mpsc::Sender<Msg>,
     rx: Mutex<mpsc::Receiver<Msg>>,
@@ -51,6 +53,7 @@ struct State {
     user_paused: bool,
     mode: Mode,
     effort: Effort,
+    limits: Limits,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -128,12 +131,14 @@ impl Default for Control {
             total: AtomicUsize::new(0),
             rate: Mutex::new(Rate::new(Instant::now())),
             waiting: AtomicBool::new(false),
+            reload: AtomicBool::new(false),
             state: Mutex::new(State {
                 power: Power::default(),
                 user_paused: false,
                 mode: Mode::Full,
                 // Flat out until the config's is set: `eval` and the tests never rest.
                 effort: Effort::High,
+                limits: Limits::default(),
             }),
             tx,
             rx: Mutex::new(rx),
@@ -162,6 +167,20 @@ impl Control {
 
     pub fn set_power(&self, power: Power) -> Mode {
         self.update(|s| s.power = power)
+    }
+
+    pub fn set_limits(&self, limits: Limits) {
+        self.update(|s| s.limits = limits);
+    }
+
+    /// Makes the indexer read the folders and exclusions again.
+    pub fn reload(&self) {
+        self.reload.store(true, Ordering::Relaxed);
+        let _ = self.tx.send(None);
+    }
+
+    fn reloading(&self) -> bool {
+        self.reload.load(Ordering::Relaxed)
     }
 
     pub fn effort(&self) -> Effort {
@@ -217,7 +236,7 @@ impl Control {
     fn update(&self, f: impl FnOnce(&mut State)) -> Mode {
         let mut s = self.state.lock().unwrap();
         f(&mut s);
-        let mode = power::next(s.mode, s.power, s.user_paused);
+        let mode = power::next(s.mode, s.power, s.user_paused, s.limits);
         if mode != s.mode {
             eprintln!("where-gemma: indexing {:?} -> {mode:?}", s.mode);
             s.mode = mode;
@@ -258,6 +277,8 @@ pub fn run(
         },
         notify::Config::default().with_event_kinds(EventKindMask::CORE),
     )?;
+    // Left from watching other folders; the walk below finds anything they meant.
+    while rx.try_recv().is_ok() {}
     // Watch before scanning so changes made during the scan aren't missed.
     for root in roots {
         if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
@@ -270,7 +291,7 @@ pub fn run(
     let mut dirty = HashSet::new();
     // While the model can't be used: when to try again, and the wait that led there.
     let (mut retry, mut delay) = (None::<Instant>, Duration::ZERO);
-    loop {
+    while !ctl.reloading() {
         if retry.is_none_or(|at| Instant::now() >= at) {
             ctl.waiting.store(false, Ordering::Relaxed);
             match ix.pass(roots, &mut rescan, &mut dirty) {
@@ -322,7 +343,9 @@ pub fn run(
             None => {}
         };
         add(first);
-        while let Ok(m) = rx.recv_timeout(Duration::from_millis(quiet)) {
+        while !ctl.reloading()
+            && let Ok(m) = rx.recv_timeout(Duration::from_millis(quiet))
+        {
             add(m);
         }
     }
@@ -397,7 +420,7 @@ impl Indexer<'_> {
         }
         self.ctl.begin(todo.len());
         for path in &todo {
-            if self.ctl.mode() != Mode::Full {
+            if self.ctl.mode() != Mode::Full || self.ctl.reloading() {
                 self.flush()?;
                 self.ctl.end();
                 return Ok(false);
@@ -451,6 +474,9 @@ impl Indexer<'_> {
         let mut deferred = false;
         let mut rest = changed.into_iter();
         while let Some(path) = rest.next() {
+            if self.ctl.reloading() {
+                break;
+            }
             match self.ctl.mode() {
                 Mode::Full => {}
                 Mode::Light if extract::heavy(&path) => {
@@ -609,6 +635,19 @@ fn embed_batch(
     out
 }
 
+/// Drops what the settings no longer cover. At once, whatever the battery: something just
+/// excluded should stop showing up. `folders` is every one listed, so a folder that is only
+/// missing (an unplugged drive) keeps its files.
+fn prune(store: &Store, folders: &[PathBuf], excluded: impl Fn(&Path) -> bool) -> Result<()> {
+    let conn = store.conn()?;
+    for path in store.known(&conn)?.into_keys() {
+        if !folders.iter().any(|f| path.starts_with(f)) || excluded(&path) {
+            store.remove(&conn, &path)?;
+        }
+    }
+    Ok(())
+}
+
 fn stat(path: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(path).ok()?;
     let mtime = m
@@ -654,7 +693,17 @@ pub fn start(store: Arc<Store>, embedder: Embedder, ctl: Arc<Control>) {
                 let idle = libc::sched_param { sched_priority: 0 };
                 libc::sched_setscheduler(0, libc::SCHED_IDLE, &idle);
             }
-            if let Err(e) = run(&store, &embedder, &config::get().roots(), &ctl, true) {
+            let res = (|| -> Result<()> {
+                loop {
+                    run(&store, &embedder, &config::get().roots(), &ctl, true)?;
+                    if !ctl.reload.swap(false, Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let config = config::get();
+                    prune(&store, &config.listed(), |p| config.excluded(p, false))?;
+                }
+            })();
+            if let Err(e) = res {
                 eprintln!("where-gemma: indexer stopped: {e:#}");
             }
         })
@@ -766,6 +815,31 @@ mod tests {
         ctl.set_effort(Effort::High);
         resting.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn pruning_drops_only_what_the_settings_left_out() {
+        let dir = std::env::temp_dir().join(format!("wg-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let mut conn = store.conn().unwrap();
+        let stamp = Stamp {
+            mtime: 0,
+            size: 0,
+            mods: 0,
+        };
+        for p in ["/n/a", "/n/secret/b", "/unplugged/c", "/removed/d", "/nx/e"] {
+            store
+                .put(&mut conn, Path::new(p), stamp, false, &[], &[])
+                .unwrap();
+        }
+        // `/unplugged` isn't there, but it is still listed.
+        let folders = ["/n".into(), "/unplugged/".into()];
+        prune(&store, &folders, |p| p.starts_with("/n/secret")).unwrap();
+        let mut left: Vec<_> = store.known(&conn).unwrap().into_keys().collect();
+        left.sort();
+        assert_eq!(left, ["/n/a", "/unplugged/c"].map(PathBuf::from));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

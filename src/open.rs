@@ -243,7 +243,7 @@ fn run(cmd: &mut Command) -> Result<()> {
 /// Starts the program itself, then asks systemd to move it into a scope of its own without
 /// waiting: never wait on the user manager, which has taken 30 s to act on a busy session.
 // shortcut: an app started just before our service restarts, and not yet moved, dies with it.
-fn launch(argv: &[impl AsRef<OsStr>]) -> Result<()> {
+pub fn launch(argv: &[impl AsRef<OsStr>]) -> Result<()> {
     let (program, args) = argv.split_first().context("nothing to run")?;
     let program = Path::new(program.as_ref());
     let mut child = Command::new(program)

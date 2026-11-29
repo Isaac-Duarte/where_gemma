@@ -67,25 +67,31 @@ yourself as before.
 **Tray:** the tooltip shows the indexing state (Full / Light on battery / Paused on battery /
 Paused, and progress with the time left). A left-click opens the launcher; a right-click opens the
 app's own menu under the icon: that state (with a progress ring), Search, Pause/Resume indexing,
-Effort (Low / Medium / High), Edit settings… and Quit. `↑/↓` or `Tab` move, `Enter` picks; `Esc`,
+Effort (Low / Medium / High), Settings… and Quit. `↑/↓` or `Tab` move, `Enter` picks; `Esc`,
 a click elsewhere off the bar or a second right-click closes it. The icon stays Active: bars like
 Waybar hide Passive items entirely, which would leave no way to pause or quit.
 
-**Settings:** `~/.config/where-gemma/config.toml` (an old `folders` file is migrated once):
+**Settings:** the tray menu's **Settings…** opens a window for the folders, exclusions, effort,
+battery levels, model and shortcut. Nothing changes until **Apply**, which takes effect at once
+(the model at the next start). A removed folder or a new exclusion leaves the index right away, so
+adding it back means indexing it again. Apply rewrites only the lines you changed in
+`~/.config/where-gemma/config.toml` (an old `folders` file is migrated once):
 
 ```toml
 folders = ["~/Documents", "~/Downloads"]   # indexed recursively
 exclude = ["node_modules", "*.iso", "/home/me/Downloads/old"]   # gitignore-style
 model = "~/models/embeddinggemma-2-BF16.gguf"
 effort = "medium"                          # low, medium (default) or high
+battery_full_above = 80                    # percent: on battery, indexing is light below this
+battery_pause_below = 20                   # percent: on battery, indexing stops below this
 ```
 
-Changes apply on restart: `systemctl --user restart where-gemma`.
+Hand edits apply on restart: `systemctl --user restart where-gemma`.
 
 **Effort** sets how hard indexing works the machine. After each model call, medium rests as long
 as the call took, and low three times as long (at most 60 s at once), also sending smaller text
-batches; high never rests. Searches and `eval` are always full speed. Change it in the tray's
-Effort menu, which applies at once and rewrites only the `effort` line.
+batches; high never rests. Searches and `eval` are always full speed. Change it in the tray
+menu, which applies at once, or in Settings.
 
 ## Use
 
