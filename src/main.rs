@@ -100,7 +100,7 @@ impl Core {
     /// One line for the tray and the launcher: the indexing mode, then progress and time left.
     pub fn status_line(&self) -> String {
         let s = self.control.status();
-        if s.waiting && matches!(s.mode, Mode::Full | Mode::Light) {
+        if s.waiting && s.mode.runs() {
             return "Waiting for GPU memory".into();
         }
         let mode = match s.mode {
@@ -108,6 +108,7 @@ impl Core {
             Mode::Light if s.power.on_battery => "Light on battery".into(),
             Mode::Light => "Light (power saver)".into(),
             Mode::LowPaused => format!("Paused on battery ({:.0}%)", s.power.percent),
+            Mode::Unplugged => format!("Paused until plugged in ({:.0}%)", s.power.percent),
             Mode::UserPaused => "Paused".into(),
         };
         if s.done < s.total {

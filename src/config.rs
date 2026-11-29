@@ -1,5 +1,5 @@
 //! `~/.config/where-gemma/config.toml`: the folders to index, extra exclusions, the model path,
-//! the indexing effort, the battery limits. Read at startup and when the settings window saves;
+//! the indexing effort, the battery settings. Read at startup and when the settings window saves;
 //! hand edits apply on the next start.
 
 use std::io::Read as _;
@@ -26,6 +26,8 @@ const HEADER: &str = "\
 #          rests longer between batches. Searches are never slowed. Also in the tray menu.
 # battery_full_above, battery_pause_below: percent (default 80 and 20). On battery, indexing is
 #          light below the first and stops below the second.
+# plugged_in_only: true indexes nothing while on battery (default false). Searching still works.
+#          Also in the tray menu.
 ";
 
 /// The longest single rest, however long the batch took.
@@ -89,6 +91,8 @@ pub struct Config {
     battery_full_above: Option<toml::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     battery_pause_below: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugged_in_only: Option<toml::Value>,
     #[serde(skip)]
     home: PathBuf,
     #[serde(skip)]
@@ -136,7 +140,7 @@ impl Config {
         self.folders.iter().map(|f| self.expand(f)).collect()
     }
 
-    /// The battery limits; the defaults for values that make no sense together or alone.
+    /// The battery settings; the defaults for values that make no sense together or alone.
     pub fn limits(&self) -> Limits {
         let percent = |v: &Option<toml::Value>, default: f64| match v {
             None => default,
@@ -151,10 +155,20 @@ impl Config {
                     |n| n as f64,
                 ),
         };
-        let d = Limits::default();
+        let plugged_in_only = self.plugged_in_only.as_ref().is_some_and(|v| {
+            v.as_bool().unwrap_or_else(|| {
+                eprintln!("where-gemma: plugged_in_only = {v} isn't true or false; using false");
+                false
+            })
+        });
+        let d = Limits {
+            plugged_in_only,
+            ..Limits::default()
+        };
         let limits = Limits {
             full_above: percent(&self.battery_full_above, d.full_above),
             pause_below: percent(&self.battery_pause_below, d.pause_below),
+            plugged_in_only,
         };
         if limits.pause_below < limits.full_above {
             limits
@@ -271,6 +285,7 @@ pub struct Settings {
     pub effort: Effort,
     pub full_above: u8,
     pub pause_below: u8,
+    pub plugged_in_only: bool,
 }
 
 /// The settings in the file as it is on disk now. An error if it doesn't parse, so that a broken
@@ -286,6 +301,7 @@ fn parse(text: &str) -> anyhow::Result<Settings> {
         effort: config.effort(),
         full_above: limits.full_above as u8,
         pause_below: limits.pause_below as u8,
+        plugged_in_only: limits.plugged_in_only,
         model: config.model.unwrap_or_default(),
         folders: config.folders,
         exclude: config.exclude,
@@ -337,9 +353,9 @@ pub fn write(old: &Settings, new: &Settings) -> anyhow::Result<()> {
     edit(&path(), |doc| change(doc, old, new))
 }
 
-/// Sets `effort` in the config file, leaving everything else alone.
-pub fn save_effort(effort: Effort) -> anyhow::Result<()> {
-    edit(&path(), |doc| set(doc, "effort", effort.name().into()))
+/// Sets one top-level `key` in the config file, leaving everything else alone.
+pub fn save_key(key: &str, value: impl Into<toml_edit::Value>) -> anyhow::Result<()> {
+    edit(&path(), |doc| set(doc, key, value.into()))
 }
 
 /// Rewrites `file` through `change`; a file that doesn't parse is left alone.
@@ -383,6 +399,9 @@ fn change(doc: &mut DocumentMut, old: &Settings, new: &Settings) {
             "battery_pause_below",
             i64::from(new.pause_below).into(),
         );
+    }
+    if new.plugged_in_only != old.plugged_in_only {
+        set(doc, "plugged_in_only", new.plugged_in_only.into());
     }
 }
 
@@ -517,6 +536,7 @@ mod tests {
         new.exclude = vec!["*.iso".into()];
         new.effort = Effort::Low;
         new.pause_below = 30;
+        new.plugged_in_only = true;
         let text = edited(&old, &new);
         for kept in [
             "# mine\n",
@@ -537,6 +557,10 @@ mod tests {
             parse(&edited(&stale, &removed)).unwrap().folders,
             ["/srv/old"]
         );
+
+        // A wrong switch value reads as off and keeps the rest.
+        let typo = parse("folders = [\"/srv\"]\nplugged_in_only = \"yes\"\n").unwrap();
+        assert_eq!((typo.folders.len(), typo.plugged_in_only), (1, false));
 
         // A broken file is never written over, and bad values are refused before writing.
         assert!(parse("folders = [").is_err());

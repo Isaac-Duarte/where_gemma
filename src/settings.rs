@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -63,7 +64,7 @@ struct View {
     core: Arc<Core>,
     /// The file's settings as last read or written; why not, if it doesn't parse.
     saved: Result<Settings, String>,
-    /// The folders, exclusions and effort being edited; the rest is in the inputs.
+    /// The folders, exclusions, effort and switch being edited; the rest is in the inputs.
     draft: Settings,
     pattern: Entity<InputState>,
     model: Entity<InputState>,
@@ -277,6 +278,7 @@ impl View {
                 .child("%")
         };
         let view = cx.entity();
+        let plugged_in_only = "Only when plugged in";
         vec![
             section(
                 "Folders",
@@ -339,7 +341,8 @@ impl View {
             section(
                 "Indexing",
                 "Lower effort rests longer between batches. On battery, indexing is light below the \
-                 first level and stops below the second. Searches are never slowed.",
+                 first level and stops below the second, or never runs with Only when plugged in. \
+                 Searches are never slowed.",
             )
             .child(row("Effort").child(menu::effort_buttons(
                 self.draft.effort,
@@ -351,7 +354,18 @@ impl View {
                 },
             )))
             .child(row("Full speed on battery from").child(percent(&self.full_above)))
-            .child(row("Pause on battery below").child(percent(&self.pause_below))),
+            .child(row("Pause on battery below").child(percent(&self.pause_below)))
+            .child(
+                row(plugged_in_only).child(
+                    Switch::new("plugged-in-only")
+                        .checked(self.draft.plugged_in_only)
+                        .accessibility_label(plugged_in_only)
+                        .on_click(cx.listener(|this, &on: &bool, _, cx| {
+                            this.draft.plugged_in_only = on;
+                            cx.notify();
+                        })),
+                ),
+            ),
             section(
                 "Model",
                 "An EmbeddingGemma 2 GGUF. A change takes effect once where-gemma restarts.",

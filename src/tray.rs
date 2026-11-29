@@ -8,7 +8,6 @@ use async_channel::{Receiver, Sender};
 use futures_lite::{StreamExt as _, future};
 use zbus::object_server::SignalEmitter;
 
-use crate::power::Mode;
 use crate::{APP_ID, Cmd, Core};
 
 const PATH: &str = "/StatusNotifierItem";
@@ -123,7 +122,7 @@ async fn serve(core: Arc<Core>, tx: Sender<Cmd>) -> zbus::Result<()> {
     let mut line = core.status_line();
     loop {
         let s = core.control.status();
-        let busy = s.done < s.total || matches!(s.mode, Mode::UserPaused | Mode::LowPaused);
+        let busy = s.done < s.total || !s.mode.runs();
         // shortcut: mode changes from the power watcher show up within 30 s; push them from
         // `Control` if that lag matters.
         let tick = async {

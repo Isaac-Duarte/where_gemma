@@ -73,7 +73,7 @@ impl Status {
     /// Percent (0 to 99) through a pass worth showing progress for: running, and more than a few
     /// files.
     pub fn progress(&self) -> Option<u8> {
-        let running = !self.waiting && matches!(self.mode, Mode::Full | Mode::Light);
+        let running = !self.waiting && self.mode.runs();
         (running && self.total >= SMALL_PASS && self.done < self.total)
             .then(|| (self.done * 100 / self.total) as u8)
     }
@@ -171,6 +171,14 @@ impl Control {
 
     pub fn set_limits(&self, limits: Limits) {
         self.update(|s| s.limits = limits);
+    }
+
+    pub fn plugged_in_only(&self) -> bool {
+        self.state.lock().unwrap().limits.plugged_in_only
+    }
+
+    pub fn set_plugged_in_only(&self, on: bool) {
+        self.update(|s| s.limits.plugged_in_only = on);
     }
 
     /// Makes the indexer read the folders and exclusions again.
@@ -388,7 +396,7 @@ impl Indexer<'_> {
         if mode == Mode::Full && *rescan {
             *rescan = !self.reconcile(roots)?;
         }
-        if matches!(mode, Mode::Full | Mode::Light) {
+        if mode.runs() {
             let todo = dirty.clone();
             match self.apply(dirty) {
                 Ok(deferred) => *rescan |= deferred,
@@ -485,7 +493,7 @@ impl Indexer<'_> {
                     continue;
                 }
                 Mode::Light => {}
-                Mode::LowPaused | Mode::UserPaused => {
+                Mode::LowPaused | Mode::Unplugged | Mode::UserPaused => {
                     dirty.insert(path);
                     dirty.extend(rest);
                     break;
@@ -891,6 +899,39 @@ mod tests {
             assert_eq!((ctl.status().done, ctl.status().total), (n, n));
             store.remove(&ix.conn, &roots[0]).unwrap();
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn changes_seen_while_unplugged_index_once_back_on_ac() {
+        let dir = std::env::temp_dir().join(format!("wg-unplugged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "some words").unwrap();
+        let embedder = Embedder::fake(|inputs| Ok(vec![vec![0.; embed::DIMS]; inputs.len()]));
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let ctl = Control::default();
+        ctl.set_plugged_in_only(true);
+        ctl.set_power(Power {
+            on_battery: true,
+            ..Power::default()
+        });
+        let mut ix = Indexer {
+            store: &store,
+            conn: store.conn().unwrap(),
+            embedder: &embedder,
+            ctl: &ctl,
+            pending: Vec::new(),
+        };
+        let (mut rescan, mut dirty) = (false, HashSet::from([file]));
+        ix.pass(&[], &mut rescan, &mut dirty).unwrap();
+        assert!(store.known(&ix.conn).unwrap().is_empty());
+        assert_eq!(dirty.len(), 1);
+
+        ctl.set_power(Power::default());
+        ix.pass(&[], &mut rescan, &mut dirty).unwrap();
+        assert_eq!(store.known(&ix.conn).unwrap().len(), 1);
+        assert!(dirty.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

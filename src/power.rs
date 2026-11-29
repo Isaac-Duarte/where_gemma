@@ -7,13 +7,15 @@ use futures_lite::StreamExt as _;
 
 use crate::indexer::Control;
 
-/// The battery percentages the user can set.
+/// The battery settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
     /// On battery at or above this, heavy work and the catch-up walk still run.
     pub full_above: f64,
     /// On battery below this, indexing stops.
     pub pause_below: f64,
+    /// No indexing at all on battery.
+    pub plugged_in_only: bool,
 }
 
 impl Default for Limits {
@@ -21,6 +23,7 @@ impl Default for Limits {
         Self {
             full_above: 80.0,
             pause_below: 20.0,
+            plugged_in_only: false,
         }
     }
 }
@@ -33,8 +36,17 @@ pub enum Mode {
     Light,
     /// Battery is low: no indexing.
     LowPaused,
+    /// On battery with `plugged_in_only` set: no indexing.
+    Unplugged,
     /// The user paused indexing.
     UserPaused,
+}
+
+impl Mode {
+    /// Whether any indexing happens.
+    pub fn runs(self) -> bool {
+        matches!(self, Self::Full | Self::Light)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +76,9 @@ pub fn next(prev: Mode, p: Power, user_paused: bool, limits: Limits) -> Mode {
     }
     if !p.on_battery {
         return if p.saver { Mode::Light } else { Mode::Full };
+    }
+    if limits.plugged_in_only {
+        return Mode::Unplugged;
     }
     let pause = limits.pause_below + if prev == Mode::LowPaused { 5.0 } else { 0.0 };
     let full = limits.full_above - if prev == Mode::Full { 2.0 } else { 0.0 };
@@ -206,8 +221,25 @@ mod tests {
         let limits = Limits {
             full_above: 50.0,
             pause_below: 0.0,
+            ..Limits::default()
         };
         assert_eq!(super::next(Light, bat(60.0), false, limits), Full);
         assert_eq!(super::next(Light, bat(1.0), false, limits), Light);
+    }
+
+    #[test]
+    fn plugged_in_only_pauses_on_any_battery_level_and_lets_go_when_off() {
+        let only = Limits {
+            plugged_in_only: true,
+            ..Limits::default()
+        };
+        let with = |prev, p| super::next(prev, p, false, only);
+        assert_eq!(with(Full, bat(100.0)), Unplugged);
+        assert_eq!(with(Unplugged, bat(5.0)), Unplugged);
+        assert_eq!(with(Unplugged, Power::default()), Full);
+        assert_eq!(super::next(Unplugged, bat(90.0), true, only), UserPaused);
+        // Switched off between 20% and 25%: no low-battery hysteresis carries over.
+        assert_eq!(with(LowPaused, bat(22.0)), Unplugged);
+        assert_eq!(next(Unplugged, bat(22.0), false), Light);
     }
 }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::separator::Separator;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
@@ -158,19 +159,30 @@ impl Menu {
     fn effort(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pick = cx.listener(|this, &effort: &Effort, _, cx| {
             this.core.control.set_effort(effort);
-            if let Err(e) = config::save_effort(effort) {
+            if let Err(e) = config::save_key("effort", effort.name()) {
                 eprintln!("where-gemma: effort not saved: {e:#}");
             }
             tray::refresh();
             cx.notify();
         });
-        h_flex()
-            .px_3()
-            .py_1()
-            .items_center()
-            .justify_between()
-            .child("Effort")
-            .child(effort_buttons(self.core.control.effort(), pick))
+        row("Effort").child(effort_buttons(self.core.control.effort(), pick))
+    }
+
+    fn plugged_in_only(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = "Only when plugged in";
+        row(label).child(
+            Switch::new("plugged-in-only")
+                .checked(self.core.control.plugged_in_only())
+                .accessibility_label(label)
+                .on_click(cx.listener(|this, &on: &bool, _, cx| {
+                    this.core.control.set_plugged_in_only(on);
+                    if let Err(e) = config::save_key("plugged_in_only", on) {
+                        eprintln!("where-gemma: plugged_in_only not saved: {e:#}");
+                    }
+                    tray::refresh();
+                    cx.notify();
+                })),
+        )
     }
 }
 
@@ -197,6 +209,16 @@ pub fn effort_buttons(
         .outline()
         .small()
         .children(buttons)
+}
+
+/// A labelled control.
+fn row(label: &'static str) -> Div {
+    h_flex()
+        .px_3()
+        .py_1()
+        .items_center()
+        .justify_between()
+        .child(label)
 }
 
 /// A full-width row.
@@ -266,6 +288,7 @@ impl Render for Menu {
                     },
                 )))
                 .child(self.effort(cx))
+                .child(self.plugged_in_only(cx))
                 .child(
                     item("settings", IconName::Settings, "Settings…").on_click(cx.listener(
                         |this, _, window, cx| {
