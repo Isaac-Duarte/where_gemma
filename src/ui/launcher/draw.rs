@@ -87,10 +87,17 @@ impl Launcher {
             .children(chip)
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(&self.input)
-                        .appearance(false)
-                        .aria_label("Search your apps and files")
-                        .text_size(px(20.)),
+                    // `Input::h` is multi-line only; override `Size::Medium` (32px, py 8px,
+                    // 20px line-height) via `Styled` so 20px descenders aren't clipped.
+                    Styled::h(
+                        Input::new(&self.input)
+                            .appearance(false)
+                            .aria_label("Search your apps and files")
+                            .py_1()
+                            .text_size(px(20.))
+                            .line_height(px(28.)),
+                        px(36.),
+                    ),
                 ),
             )
             .children(notice.map(|n| self.status_chip(n, cx)))
