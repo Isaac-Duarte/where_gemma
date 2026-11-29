@@ -7,6 +7,12 @@ launcher over a local index embedded with **EmbeddingGemma 2**, running in-proce
 
 Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index.db`.
 
+![Semantic file search and preview](docs/screenshots/search.png)
+
+| Multimodal image search (`images:` / `i:`) | App launcher & light theme |
+|---|---|
+| ![Multimodal image search grid](docs/screenshots/images.png) | ![App launcher in light theme](docs/screenshots/apps.png) |
+
 ## How it works
 
 - **Indexer**: walks the `folders` in `~/.config/where-gemma/config.toml` (created with your XDG
