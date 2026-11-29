@@ -110,11 +110,15 @@ impl Row {
     /// An error if the times don't make a block.
     pub fn block(&self) -> anyhow::Result<Block> {
         let minutes = |time: &str| {
-            schedule::minutes(time.trim())
-                .with_context(|| format!("{time:?} isn't a time like 22:00"))
+            schedule::minutes(time)
+                .with_context(|| format!("{time:?} isn't a time like {}", schedule::show(22 * 60)))
         };
         let (from, to) = (minutes(&self.from)?, minutes(&self.to)?);
-        anyhow::ensure!(from != to, "a block from {0} to {0} is empty", self.from);
+        anyhow::ensure!(
+            from != to,
+            "a block from {0} to {0} is empty",
+            schedule::show(from)
+        );
         Ok(Block {
             from,
             to,

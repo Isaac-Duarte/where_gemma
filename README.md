@@ -109,13 +109,15 @@ searching works either way.
 Resume ends it early. A restart forgets it. Pause and snooze come before the battery rules, those
 before the schedule, and the schedule before the normal `effort`.
 
-The **schedule** sets the effort, or turns indexing off, by time of day; outside its blocks
-`effort` applies, and where blocks overlap the first one wins. Edit it in Settings (one line per
-block) or as `[[schedule]]` tables at the end of the file. A block that makes no sense is reported
-and skipped. During a block, picking an effort in the tray, or Resume during an off block, wins
-until that block ends (and isn't saved). A schedule never makes indexing run when Pause or the
-battery says no, `where-gemma index` ignores it, and searching is never affected. After a suspend,
-a block that started or ended meanwhile takes effect within a minute.
+The **schedule** sets the effort, or turns indexing off, by time of day; outside its blocks `effort`
+applies, and where blocks overlap the first one wins. Edit it in Settings (one line per block) or as
+`[[schedule]]` tables at the end of the file. A block that makes no sense is reported and skipped.
+During a block, picking an effort in the tray, or Resume during an off block, wins until that block
+ends (and isn't saved). Clock times in the app follow the system's 12- or 24-hour form (`LC_TIME`;
+in KDE, the Time region setting, from the next login), and either form can be typed; `config.toml`
+is 24-hour. A schedule never makes indexing run when Pause or the battery says no, `where-gemma
+index` ignores it, and searching is never affected. After a suspend, a block that started or ended
+meanwhile takes effect within a minute.
 
 ## Use
 

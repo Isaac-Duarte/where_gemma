@@ -17,7 +17,7 @@ use gpui_kit::*;
 
 use crate::config::{self, Effort, Row, Settings};
 use crate::launcher::{hairline, muted, text};
-use crate::{Core, menu, open, outputs, tray};
+use crate::{Core, menu, open, outputs, schedule, tray};
 
 /// A schedule block being edited.
 struct BlockRow {
@@ -32,10 +32,12 @@ struct BlockRow {
 impl BlockRow {
     fn new(row: &Row, window: &mut Window, cx: &mut Context<View>) -> Self {
         let [from, to] = [&row.from, &row.to].map(|time| {
+            // The row is 24-hour, as the file is; the input is as the system writes it.
+            let time = schedule::minutes(time).map_or_else(|| time.clone(), schedule::show);
             cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("22:00")
-                    .default_value(time.clone())
+                    .placeholder(schedule::show(22 * 60))
+                    .default_value(time)
             })
         });
         let _subs = [&from, &to].map(|input| cx.observe(input, |_, _, cx| cx.notify()));
@@ -178,7 +180,10 @@ impl View {
     }
 
     fn row(&self, block: &BlockRow, cx: &App) -> Row {
-        let time = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        let time = |input: &Entity<InputState>| {
+            let typed = input.read(cx).value().trim().to_string();
+            schedule::minutes(&typed).map_or(typed, schedule::hhmm)
+        };
         Row {
             at: block.at,
             from: time(&block.from),
@@ -195,7 +200,7 @@ impl View {
         };
         let time = |input: &Entity<InputState>, label: &'static str| {
             div()
-                .w(px(64.))
+                .w(px(84.))
                 .child(Input::new(input).small().aria_label(label))
         };
         let mut list = v_flex().gap_2();

@@ -1,5 +1,8 @@
-//! Daily time blocks, in local time, that set the effort or switch indexing off.
+//! Daily time blocks, in local time, that set the effort or switch indexing off, and how clock
+//! times read: the UI follows the system's 12- or 24-hour form, the config file is 24-hour.
 
+use std::ffi::CStr;
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Effort;
@@ -36,17 +39,67 @@ pub fn current(blocks: &[Block], minute: u16) -> Option<(usize, u16)> {
     Some((i, end))
 }
 
-/// `"22:00"`, or `"22:00:00"` as TOML writes an unquoted time.
+/// Either clock form, "18:00" or "6:00 PM", and TOML's "18:00:00".
 pub fn minutes(time: &str) -> Option<u16> {
+    let time = time.trim().to_ascii_lowercase().replace('.', "");
+    let (time, noon) = match (time.strip_suffix("am"), time.strip_suffix("pm")) {
+        (Some(rest), _) => (rest.trim_end(), Some(0)),
+        (_, Some(rest)) => (rest.trim_end(), Some(12)),
+        _ => (time.as_str(), None),
+    };
     let mut parts = time.split(':');
     let mut part = |below| parts.next()?.parse::<u16>().ok().filter(|&n| n < below);
-    let (hour, minute) = (part(24)?, part(60)?);
+    let (mut hour, minute) = (part(24)?, part(60)?);
     let seconds = parts.next().is_none_or(|s| s == "00");
+    if let Some(noon) = noon {
+        // 12 AM is midnight and 12 PM is noon.
+        hour = (1..=12).contains(&hour).then_some(hour % 12 + noon)?;
+    }
     (seconds && parts.next().is_none()).then_some(hour * 60 + minute)
 }
 
+/// As the config file writes it: "18:00".
 pub fn hhmm(minute: u16) -> String {
     format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+/// As the system writes clock times: "18:00" or "6:00 PM".
+pub fn show(minute: u16) -> String {
+    written(minute, *TWELVE_HOUR)
+}
+
+fn written(minute: u16, twelve_hour: bool) -> String {
+    if !twelve_hour {
+        return hhmm(minute);
+    }
+    let (hour, minute) = (minute / 60, minute % 60);
+    let half = if hour < 12 { "AM" } else { "PM" };
+    format!("{}:{minute:02} {half}", (hour + 11) % 12 + 1)
+}
+
+/// Read from a locale object of our own: the process's locale stays "C", so nothing else changes
+/// how it formats or parses. 24-hour if `LC_TIME` names a locale that isn't installed.
+static TWELVE_HOUR: LazyLock<bool> = LazyLock::new(|| {
+    // SAFETY: the name is a C string, and the locale outlives the string borrowed from it.
+    unsafe {
+        let locale = libc::newlocale(libc::LC_TIME_MASK, c"".as_ptr(), std::ptr::null_mut());
+        if locale.is_null() {
+            return false;
+        }
+        let format = CStr::from_ptr(libc::nl_langinfo_l(libc::T_FMT, locale));
+        let twelve = is_twelve_hour(&format.to_string_lossy());
+        libc::freelocale(locale);
+        twelve
+    }
+});
+
+/// Whether a `strftime` time format counts hours to 12: `%I`, `%l`, or `%r` for the whole time.
+fn is_twelve_hour(format: &str) -> bool {
+    let flags = ['-', '_', '0', '^', '#', 'O', 'E'];
+    format
+        .split('%')
+        .skip(1)
+        .any(|s| s.trim_start_matches(flags).starts_with(['I', 'l', 'r']))
 }
 
 fn local(at: SystemTime) -> libc::tm {
@@ -87,9 +140,9 @@ pub fn whole_minute(at: SystemTime) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(secs.div_ceil(60) * 60)
 }
 
-/// `at` on the local clock, as "18:30".
+/// `at` on the local clock, as the system writes it.
 pub fn clock(at: SystemTime) -> String {
-    hhmm(minute_of_day(at))
+    show(minute_of_day(at))
 }
 
 #[cfg(test)]
@@ -134,6 +187,35 @@ mod tests {
             assert_eq!(minute_of_day(then), minute);
             let wait = then.duration_since(now).unwrap();
             assert!(wait <= Duration::from_secs(25 * 3600), "{wait:?}");
+        }
+    }
+
+    #[test]
+    fn clock_times_round_trip_in_both_forms() {
+        for minute in 0..DAY {
+            for twelve_hour in [false, true] {
+                let text = written(minute, twelve_hour);
+                assert_eq!(minutes(&text), Some(minute), "{text}");
+            }
+        }
+        let shown = |m| (written(m, false), written(m, true));
+        let both = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(shown(0), both("00:00", "12:00 AM"));
+        assert_eq!(shown(12 * 60), both("12:00", "12:00 PM"));
+        assert_eq!(shown(18 * 60 + 30), both("18:30", "6:30 PM"));
+        for (typed, minute) in [("6:00pm", 1080), ("06:00 p.m.", 1080), (" 12:05 am ", 5)] {
+            assert_eq!(minutes(typed), Some(minute), "{typed}");
+        }
+        for bad in ["0:00 AM", "13:00 PM", "6 PM", "pm", "6:00 xm"] {
+            assert_eq!(minutes(bad), None, "{bad}");
+        }
+
+        // As glibc gives them: en_US, en_GB, C, and the other ways to say 12 hours.
+        for format in ["%r", "%I:%M:%S %p", "%p %l:%M", "%-I:%M"] {
+            assert!(is_twelve_hour(format), "{format}");
+        }
+        for format in ["%T", "%H:%M:%S", "%H.%M.%S", "%k:%M", "%R"] {
+            assert!(!is_twelve_hour(format), "{format}");
         }
     }
 }
