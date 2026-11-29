@@ -1,6 +1,7 @@
 //! Brings the index in line with the folders, then keeps it there with inotify, as far as the
 //! battery policy (`power::Mode`) allows.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -200,6 +201,7 @@ impl Indexer<'_> {
         for gone in known.keys().filter(|p| !seen.contains(*p)) {
             self.store.remove(&self.conn, gone)?;
         }
+        newest_first(&mut todo);
         self.ctl.begin(todo.len());
         for path in &todo {
             if self.ctl.mode() != Mode::Full || self.ctl.reloading() {
@@ -252,6 +254,7 @@ impl Indexer<'_> {
         changed.sort();
         changed.dedup();
         changed.retain(|p| self.changed(p));
+        newest_first(&mut changed);
         self.ctl.begin(changed.len());
 
         let mut deferred = false;
@@ -289,6 +292,10 @@ impl Indexer<'_> {
     /// Text-only files join the pending batch; media is embedded now. Errors and panics are per
     /// file; only `Unavailable` is returned.
     fn index(&mut self, path: &Path) -> Result<()> {
+        // Media goes in at once and can take minutes: the newer text waiting goes in first.
+        if extract::heavy(path) {
+            self.flush()?;
+        }
         // The stamp of what is being read, to remember a failure by.
         let mut read = None;
         let res = catching(|| {
@@ -430,6 +437,11 @@ fn prune(store: &Store, folders: &[PathBuf], excluded: impl Fn(&Path) -> bool) -
     Ok(())
 }
 
+/// The order to index in, so that what was just worked on is searchable first.
+fn newest_first(paths: &mut [PathBuf]) {
+    paths.sort_by_cached_key(|p| Reverse(stat(p).map(|s| s.mtime)));
+}
+
 fn stat(path: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(path).ok()?;
     let mtime = m
@@ -540,6 +552,63 @@ mod tests {
         let out = embed_batch(&[&a, &bad, &c], fake);
         assert_eq!(calls.get(), 4);
         assert!(out[0].is_ok() && out[1].is_err() && out[2].is_ok());
+    }
+
+    #[test]
+    fn the_newest_files_are_indexed_first() {
+        use std::sync::Mutex;
+        let dir = std::env::temp_dir().join(format!("wg-order-{}", std::process::id()));
+        let files = dir.join("files");
+        std::fs::create_dir_all(files.join("sub")).unwrap();
+        // Neither the names' order nor the walk's.
+        let ages = [
+            ("a.txt", 30),
+            ("sub/b.txt", 10),
+            ("c.txt", 40),
+            ("d.txt", 20),
+        ];
+        let write = |text: &str| {
+            for (name, age) in ages {
+                let path = files.join(name);
+                std::fs::write(&path, format!("{text} {name}")).unwrap();
+                let then = std::time::SystemTime::now() - Duration::from_secs(age * 86_400);
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(then).unwrap();
+            }
+            ages.map(|(name, _)| files.join(name))
+        };
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let seen = order.clone();
+        let embedder = Embedder::fake(move |inputs| {
+            let mut seen = seen.lock().unwrap();
+            seen.extend(inputs.iter().map(|i| format!("{i:?}")));
+            Ok(vec![vec![0.; embed::DIMS]; inputs.len()])
+        });
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let ctl = Control::default();
+        let mut ix = Indexer {
+            store: &store,
+            conn: store.conn().unwrap(),
+            embedder: &embedder,
+            ctl: &ctl,
+            pending: Vec::new(),
+        };
+        let newest_first = || {
+            let seen = std::mem::take(&mut *order.lock().unwrap());
+            let names = ["b.txt", "d.txt", "a.txt", "c.txt"];
+            assert_eq!(seen.len(), names.len());
+            for (input, name) in seen.iter().zip(names) {
+                assert!(input.contains(name), "{name}: {input}");
+            }
+        };
+        write("first");
+        // The walk (a first scan or a catch-up), then the paths noted while paused.
+        ix.reconcile(std::slice::from_ref(&files)).unwrap();
+        newest_first();
+        let mut dirty = HashSet::from(write("changed since"));
+        ix.apply(&mut dirty).unwrap();
+        newest_first();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

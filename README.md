@@ -20,7 +20,9 @@ one (from here on) refuses to start with a database from a newer one, and leaves
 
 - **Indexer**: walks the `folders` in `~/.config/where-gemma/config.toml` (created with your XDG
   user dirs on first run), then follows changes with inotify. Hidden folders, build output,
-  anything that looks like a key or credential, and your `exclude` patterns are skipped.
+  anything that looks like a key or credential, and your `exclude` patterns are skipped. The most
+  recently modified files go first, in the first walk, in a catch-up after a pause and in a rebuild
+  for a new model, so what you worked on lately is searchable soonest.
 - **Files that can't be read** (too large, binary, corrupt, an unsupported format) are logged
   `skip` once and remembered. They are found by name, and by whatever was read of them before; a
   new one has no meaning or word matches. They are tried again when the file changes, when what the
