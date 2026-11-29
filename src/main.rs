@@ -378,6 +378,7 @@ fn gui(req: Option<Cmd>) -> Result<()> {
             theme::init(cx);
             launcher::init(cx);
             menu::init(cx);
+            settings::init(cx);
             if let Some(cmd) = req {
                 handle(core.clone(), cmd, cx);
             }

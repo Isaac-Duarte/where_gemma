@@ -80,11 +80,14 @@ rows, `←/→` within Snooze and Effort, `Enter` picks; `Esc`, a click elsewher
 right-click closes it. The icon stays Active: bars like Waybar hide Passive items entirely, which
 would leave no way to pause or quit.
 
-**Settings:** the tray menu's **Settings…** opens a window with the tabs **Folders** (folders,
-exclusions), **Indexing** (effort; when to index: plugged in only and the schedule; battery levels)
-and **General** (model, shortcut). Nothing changes until **Apply**, which covers all three and takes
-effect at once (the model at the next start). A removed folder or a new exclusion leaves the index
-right away, so adding it back means indexing it again. Apply rewrites only the lines you changed in
+**Settings:** the tray menu's **Settings…** opens a window with the tabs **Folders** (folders with
+their file counts, and exclusions; **Locate…** points a missing folder at where it went),
+**Indexing** (effort; when to index: plugged in only and the schedule; battery levels) and
+**General** (model, theme, shortcut). `Ctrl+Tab` moves between them. Nothing changes until
+**Apply**, which covers all three, names the tabs with changes, and takes effect at once (the model
+at the next start); if it refuses something, it opens that tab and marks the field. A removed
+folder, a new exclusion or a folder located elsewhere leaves the index right away, so adding it back
+means indexing it again. Apply rewrites only what you changed in
 `~/.config/where-gemma/config.toml` (an old `folders` file is migrated once):
 
 ```toml
@@ -105,10 +108,10 @@ effort = "high"                            # off, low, medium or high
 
 Hand edits apply on restart: `systemctl --user restart where-gemma`.
 
-**Theme** (`theme`, for now only in the file): the launcher, tray menu and settings window are dark
-unless set to `light`, or to `system` to follow the desktop's colour scheme. A value that is none of
-these reads as dark. The text is IBM Plex, built into the binary (`assets/fonts`, SIL Open Font
-License).
+**Theme** (`theme`, or **General** in Settings): the launcher, tray menu and settings window are
+dark unless set to `light`, or to `system` to follow the desktop's colour scheme. A value that is
+none of these reads as dark. The text is IBM Plex, built into the binary (`assets/fonts`, SIL Open
+Font License).
 
 **Effort** sets how hard indexing works the machine. After each model call, medium rests as long
 as the call took, and low three times as long (at most 60 s at once), also sending smaller text
@@ -123,8 +126,10 @@ Resume ends it early. A restart forgets it. Pause and snooze come before the bat
 before the schedule, and the schedule before the normal `effort`.
 
 The **schedule** sets the effort, or turns indexing off, by time of day; outside its blocks `effort`
-applies, and where blocks overlap the first one wins. Edit it in Settings (one line per block) or as
-`[[schedule]]` tables at the end of the file. A block that makes no sense is reported and skipped.
+applies, and where blocks overlap the first one wins. Edit it in Settings (a 24-hour strip shows the
+day; a block that loses time to an earlier one says so; **Move up** or `Alt+↑/↓` reorders, and a
+removed block can be undone) or as `[[schedule]]` tables at the end of the file. A block that makes
+no sense is reported and skipped.
 During a block, picking an effort in the tray, or Resume during an off block, wins until that block
 ends (and isn't saved). Clock times in the app follow the system's 12- or 24-hour form (`LC_TIME`;
 in KDE, the Time region setting, from the next login), and either form can be typed; `config.toml`

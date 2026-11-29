@@ -29,6 +29,7 @@ const HEADER: &str = "\
 #          light below the first and stops below the second.
 # plugged_in_only: true indexes nothing while on battery (default false). Searching still works.
 # theme:   \"dark\" (default), \"light\" or \"system\" (follows the desktop's colour scheme).
+#          Also in Settings.
 # [[schedule]]: daily blocks, local time, that set the effort or switch indexing off; outside
 #          them `effort` applies. They may cross midnight, and the first match wins. Put them at
 #          the end of the file, below every setting:
@@ -164,6 +165,19 @@ pub enum ThemeChoice {
     Light,
     /// The desktop's light or dark.
     System,
+}
+
+impl ThemeChoice {
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::System];
+
+    /// As written in the config file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::System => "system",
+        }
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -329,18 +343,13 @@ impl Config {
         let Some(v) = &self.theme else {
             return ThemeChoice::default();
         };
-        let named = |name: &str| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name));
-        match () {
-            _ if named("dark") => ThemeChoice::Dark,
-            _ if named("light") => ThemeChoice::Light,
-            _ if named("system") => ThemeChoice::System,
-            _ => {
-                eprintln!(
-                    "where-gemma: theme = {v} isn't \"dark\", \"light\" or \"system\"; using dark"
-                );
-                ThemeChoice::default()
-            }
-        }
+        let named = |t: &ThemeChoice| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(t.name()));
+        ThemeChoice::ALL.into_iter().find(named).unwrap_or_else(|| {
+            eprintln!(
+                "where-gemma: theme = {v} isn't \"dark\", \"light\" or \"system\"; using dark"
+            );
+            ThemeChoice::default()
+        })
     }
 
     /// True if `path` (absolute) or one of its parents matches an `exclude` pattern.
@@ -448,6 +457,7 @@ pub struct Settings {
     pub pause_below: u8,
     pub plugged_in_only: bool,
     pub schedule: Vec<Row>,
+    pub theme: ThemeChoice,
 }
 
 /// The settings in the file as it is on disk now. An error if it doesn't parse, so that a broken
@@ -465,6 +475,7 @@ fn parse(text: &str) -> anyhow::Result<Settings> {
         pause_below: limits.pause_below as u8,
         plugged_in_only: limits.plugged_in_only,
         schedule: config.rows(),
+        theme: config.theme(),
         model: config.model.unwrap_or_default(),
         folders: config.folders,
         exclude: config.exclude,
@@ -479,37 +490,76 @@ pub fn tilde(path: &Path) -> String {
     }
 }
 
-/// Rejects what would break the next start or silently do nothing.
-pub fn check(old: &Settings, new: &Settings) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        new.pause_below < new.full_above && new.full_above <= 100,
-        "the pause level must be below the full-speed level (at most 100%)"
-    );
+/// `path` as the settings write it, with `~/` expanded.
+pub fn untilde(path: &str) -> PathBuf {
+    Config {
+        home: home(),
+        ..Default::default()
+    }
+    .expand(path)
+}
+
+/// The file a `model` setting asks for; empty is the default.
+// Not `Config::model`: the environment variable would have its file looked at instead.
+pub fn model_file(setting: &str) -> PathBuf {
+    Config {
+        model: (!setting.is_empty()).then(|| setting.to_string()),
+        home: home(),
+        ..Default::default()
+    }
+    .file_model(&crate::data_dir())
+}
+
+/// The setting `check` refused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Field {
+    Levels,
+    /// A place in `Settings::schedule`.
+    Block(usize),
+    /// A place in `Settings::exclude`.
+    Pattern(usize),
+    Model,
+}
+
+/// Rejects what would break the next start or silently do nothing, saying which field it is.
+pub fn check(old: &Settings, new: &Settings) -> Result<(), (Field, anyhow::Error)> {
+    let levels = || {
+        anyhow::ensure!(
+            new.full_above <= 100 && new.pause_below <= 100,
+            "the battery levels are whole numbers from 0 to 100"
+        );
+        anyhow::ensure!(
+            new.pause_below < new.full_above,
+            "the pause level must be below the full-speed level"
+        );
+        Ok(())
+    };
+    levels().map_err(|e| (Field::Levels, e))?;
     for (i, row) in new.schedule.iter().enumerate() {
         row.block()
-            .with_context(|| format!("schedule block {}", i + 1))?;
+            .with_context(|| format!("schedule block {}", i + 1))
+            .map_err(|e| (Field::Block(i), e))?;
     }
     let mut patterns = GitignoreBuilder::new("/");
-    for p in &new.exclude {
+    for (i, p) in new.exclude.iter().enumerate() {
         patterns
             .add_line(None, p)
-            .with_context(|| format!("bad exclude pattern {p:?}"))?;
+            .with_context(|| format!("bad exclude pattern {p:?}"))
+            .map_err(|e| (Field::Pattern(i), e))?;
     }
     // A model that can't be opened would keep the app, and this window, from starting.
-    if new.model != old.model {
-        // Not `model()`: the environment variable would have its file checked instead.
-        let model = Config {
-            model: (!new.model.is_empty()).then(|| new.model.clone()),
-            home: home(),
-            ..Default::default()
-        }
-        .file_model(&crate::data_dir());
+    let model = || {
+        let model = model_file(&new.model);
         anyhow::ensure!(model.is_absolute(), "give the model's full path");
         let mut magic = [0; 4];
         std::fs::File::open(&model)
             .and_then(|mut f| f.read_exact(&mut magic))
             .with_context(|| format!("can't read the model {}", model.display()))?;
         anyhow::ensure!(&magic == b"GGUF", "{} isn't a GGUF model", model.display());
+        Ok(())
+    };
+    if new.model != old.model {
+        model().map_err(|e| (Field::Model, e))?;
     }
     Ok(())
 }
@@ -573,33 +623,59 @@ fn change(doc: &mut DocumentMut, old: &Settings, new: &Settings) {
     if new.schedule != old.schedule {
         set_schedule(doc, &old.schedule, &new.schedule);
     }
+    if new.theme != old.theme {
+        set(doc, "theme", new.theme.name().into());
+    }
 }
 
-/// Edits, removes and adds `[[schedule]]` tables as the rows went from `old` to `new`. Blocks the
-/// window doesn't show (bad ones), and any changed by hand meanwhile, stay as they are.
+/// Edits, removes, adds and reorders `[[schedule]]` tables as the rows went from `old` to `new`.
+/// Blocks the window doesn't show (bad ones), and any changed by hand meanwhile, stay as they are.
 fn set_schedule(doc: &mut DocumentMut, old: &[Row], new: &[Row]) {
     let disk = parse(&doc.to_string()).map_or_else(|_| Vec::new(), |s| s.schedule);
     let item = doc.entry("schedule").or_insert(Item::None);
-    let mut tables = std::mem::take(item)
+    let tables = std::mem::take(item)
         .into_array_of_tables()
         .unwrap_or_default();
+    // Each table with its row's place in `new`; `None` for those left alone.
+    let mut tables: Vec<(Option<usize>, Table)> = tables.into_iter().map(|t| (None, t)).collect();
     // Back to front, so removing one doesn't move those still to be visited.
     for was in old.iter().rev().filter(|r| disk.contains(r)) {
         let Some(at) = was.at else { continue };
-        let Some(now) = new.iter().find(|r| r.at == was.at) else {
+        let Some(now) = new.iter().position(|r| r.at == was.at) else {
             tables.remove(at);
             continue;
         };
-        if let Some(table) = tables.get_mut(at) {
-            set_block(table, Some(was), now);
+        if let Some((place, table)) = tables.get_mut(at) {
+            *place = Some(now);
+            set_block(table, Some(was), &new[now]);
         }
     }
-    for row in new.iter().filter(|r| r.at.is_none()) {
+    for (place, row) in new.iter().enumerate().filter(|(_, r)| r.at.is_none()) {
         let mut table = Table::new();
         set_block(&mut table, None, row);
-        tables.push(table);
+        tables.push((Some(place), table));
     }
-    *item = Item::ArrayOfTables(tables);
+    let places: Vec<usize> = tables.iter().filter_map(|t| t.0).collect();
+    if !places.is_sorted() {
+        // The window's blocks trade places among themselves; the others keep theirs.
+        let slots: Vec<usize> = (0..tables.len())
+            .filter(|&i| tables[i].0.is_some())
+            .collect();
+        let mut moved: Vec<_> = slots
+            .iter()
+            .map(|&i| std::mem::take(&mut tables[i]))
+            .collect();
+        moved.sort_by_key(|t| t.0);
+        for (slot, table) in slots.into_iter().zip(moved) {
+            tables[slot] = table;
+        }
+        // Tables are written by position, so that has to stop telling them apart.
+        let first = tables.iter().filter_map(|t| t.1.position()).min();
+        for (_, table) in &mut tables {
+            table.set_position(first);
+        }
+    }
+    *item = Item::ArrayOfTables(tables.into_iter().map(|t| t.1).collect());
 }
 
 /// Writes the keys of `row` that differ from `was`.
@@ -632,6 +708,20 @@ fn set_list(doc: &mut DocumentMut, key: &str, old: &[String], new: &[String]) {
     let Some(array) = doc.get_mut(key).and_then(|i| i.as_array_mut()) else {
         return set(doc, key, new.iter().collect::<toml_edit::Array>().into());
     };
+    // An entry changed in its place (a folder located again) keeps the comment above it.
+    for (was, now) in old.iter().zip(new) {
+        if new.contains(was) || old.contains(now) {
+            continue;
+        }
+        let at = array.iter().position(|v| v.as_str() == Some(was));
+        if let Some(i) = at
+            && let Some(decor) = array.get(i).map(|v| v.decor().clone())
+        {
+            let mut value = toml_edit::Value::from(now.as_str());
+            *value.decor_mut() = decor;
+            array.replace_formatted(i, value);
+        }
+    }
     array.retain(|v| {
         v.as_str()
             .is_none_or(|s| !old.iter().any(|o| o == s) || new.iter().any(|n| n == s))
@@ -792,16 +882,101 @@ mod tests {
         assert!(check(&old, &new).is_ok());
         std::fs::remove_file(model).unwrap();
         new.model = old.model.clone();
+        let at = |new: &Settings| check(&old, new).err().map(|(field, _)| field);
         new.pause_below = 90;
-        assert!(check(&old, &new).is_err());
+        assert_eq!(at(&new), Some(Field::Levels));
         new.pause_below = 20;
+        new.full_above = u8::MAX;
+        assert_eq!(at(&new), Some(Field::Levels), "not a number");
+        new.full_above = 80;
         for model in ["/no/such/model.gguf", "Cargo.toml", "/etc/hostname"] {
             new.model = model.into();
-            assert!(check(&old, &new).is_err(), "{model}");
+            assert_eq!(at(&new), Some(Field::Model), "{model}");
         }
         new.model = old.model.clone();
-        new.exclude = vec!["a{".into()];
-        assert!(check(&old, &new).is_err());
+        new.exclude = vec!["*.iso".into(), "a{".into()];
+        assert_eq!(at(&new), Some(Field::Pattern(1)));
+    }
+
+    #[test]
+    fn the_theme_and_a_folder_located_again_are_written_in_place() {
+        let mine =
+            "folders = [\n  # scans\n  \"/mnt/old\",\n  \"~/Notes\",\n]\ntheme = \"Light\" # day\n";
+        let old = parse(mine).unwrap();
+        assert_eq!(old.theme, ThemeChoice::Light);
+        let mut new = old.clone();
+        new.theme = ThemeChoice::System;
+        new.folders[0] = "/mnt/new".into();
+        let mut doc: DocumentMut = mine.parse().unwrap();
+        change(&mut doc, &old, &new);
+        assert_eq!(
+            doc.to_string(),
+            mine.replace("/mnt/old", "/mnt/new")
+                .replace("\"Light\"", "\"system\"")
+        );
+    }
+
+    #[test]
+    fn reordered_blocks_take_their_comments_and_leave_the_bad_ones() {
+        let block = |note: &str, from: &str, effort: &str| {
+            format!(
+                "\n# {note}\n[[schedule]]\nfrom = \"{from}\"\nto = \"23:00\"\neffort = \"{effort}\"\n"
+            )
+        };
+        let [one, bad, two, three] = [
+            block("one", "01:00", "low"),
+            block("bad", "23:00", "low"),
+            block("two", "02:00", "high"),
+            block("three", "03:00", "off"),
+        ];
+        let mine = format!("folders = [\"/srv\"]\n{one}{bad}{two}{three}");
+        let old = parse(&mine).unwrap();
+        let written = |new: &Settings| {
+            let mut doc: DocumentMut = mine.parse().unwrap();
+            change(&mut doc, &old, new);
+            doc.to_string()
+        };
+
+        // Three moves to the top: the block that makes no sense stays second.
+        let mut new = old.clone();
+        new.schedule.rotate_right(1);
+        assert_eq!(
+            written(&new),
+            format!("folders = [\"/srv\"]\n{three}{bad}{one}{two}")
+        );
+
+        // A new block ahead of the old ones, one of them removed and one edited.
+        new.schedule.remove(1);
+        new.schedule[1].effort = Some(Effort::Medium);
+        new.schedule.insert(
+            0,
+            Row {
+                at: None,
+                from: "04:00".into(),
+                to: "05:00".into(),
+                effort: None,
+            },
+        );
+        let text = written(&new);
+        let froms: Vec<_> = parse(&text)
+            .unwrap()
+            .schedule
+            .iter()
+            .map(|r| (r.from.clone(), r.effort))
+            .collect();
+        assert_eq!(
+            froms,
+            [
+                ("04:00".to_string(), None),
+                ("03:00".to_string(), None),
+                ("02:00".to_string(), Some(Effort::Medium)),
+            ],
+            "{text}"
+        );
+        for kept in ["# bad\n", "# two\n", "# three\n", "folders = [\"/srv\"]\n"] {
+            assert!(text.contains(kept), "{kept:?} in {text}");
+        }
+        assert!(!text.contains("# one"), "{text}");
     }
 
     #[test]

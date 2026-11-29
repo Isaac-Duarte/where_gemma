@@ -78,7 +78,7 @@ pub fn supports(m: Modality) -> bool {
     }
 }
 
-fn find_mmproj(model: &Path) -> Result<Option<(PathBuf, MmProjConfig)>> {
+pub fn find_mmproj(model: &Path) -> Result<Option<(PathBuf, MmProjConfig)>> {
     let hidden = Config::from_gguf(&Gguf::open(model)?)?.hidden;
     let Some(path) = find_mmproj_beside(model, hidden)? else {
         return Ok(None);

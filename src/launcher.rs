@@ -857,7 +857,7 @@ impl Launcher {
                     model: config::tilde(path),
                     ..old.clone()
                 };
-                config::check(&old, &new)?;
+                config::check(&old, &new).map_err(|(_, e)| e)?;
                 config::write(&old, &new)
             })();
             let error = match saved {

@@ -28,18 +28,22 @@ impl Block {
     }
 }
 
-/// The first block covering `minute`: the one in force.
-fn first(blocks: &[Block], minute: u16) -> Option<usize> {
-    blocks.iter().position(|b| b.covers(minute))
+/// The first block covering `minute`: the one in force. `None` stands for a block that makes no
+/// sense yet, which covers nothing.
+fn first(blocks: impl IntoIterator<Item = Option<Block>>, minute: u16) -> Option<usize> {
+    blocks
+        .into_iter()
+        .position(|b| b.is_some_and(|b| b.covers(minute)))
 }
 
 /// The block in force at `minute`, and the minute it stops being so: its end, or the start of an
 /// earlier-listed one.
 pub fn current(blocks: &[Block], minute: u16) -> Option<(usize, u16)> {
-    let i = first(blocks, minute)?;
+    let first = |m| first(blocks.iter().copied().map(Some), m);
+    let i = first(minute)?;
     let end = (1..DAY)
         .map(|d| (minute + d) % DAY)
-        .find(|&m| first(blocks, m) != Some(i))?;
+        .find(|&m| first(m) != Some(i))?;
     Some((i, end))
 }
 
@@ -47,7 +51,59 @@ pub fn current(blocks: &[Block], minute: u16) -> Option<(usize, u16)> {
 pub fn next_start(blocks: &[Block], minute: u16) -> Option<(usize, u16)> {
     (1..=DAY)
         .map(|d| (minute + d) % DAY)
-        .find_map(|m| Some((first(blocks, m)?, m)))
+        .find_map(|m| Some((first(blocks.iter().copied().map(Some), m)?, m)))
+}
+
+/// Puts `minute` on the end of the last run if `key` carries it on, else starts a run.
+fn extend<T: PartialEq>(runs: &mut Vec<(u16, u16, T)>, minute: u16, key: T) {
+    match runs.last_mut() {
+        Some((_, to, last)) if *to == minute && *last == key => *to += 1,
+        _ => runs.push((minute, minute + 1, key)),
+    }
+}
+
+/// The day from midnight to midnight as runs of `(from, to, block in force)`.
+pub fn day(blocks: &[Option<Block>]) -> Vec<(u16, u16, Option<usize>)> {
+    let mut runs = Vec::new();
+    for m in 0..DAY {
+        extend(&mut runs, m, first(blocks.iter().copied(), m));
+    }
+    runs
+}
+
+/// What earlier-listed blocks take of a block.
+#[derive(Debug, PartialEq)]
+pub struct Lost {
+    /// All of it.
+    pub never: bool,
+    /// From and to; a stretch across midnight is one.
+    pub spans: Vec<(u16, u16)>,
+    /// The blocks it goes to.
+    pub to: Vec<usize>,
+}
+
+/// What block `i` loses; `None` if it runs whenever it says.
+pub fn lost(blocks: &[Option<Block>], i: usize) -> Option<Lost> {
+    let block = blocks[i]?;
+    let mut runs = Vec::new();
+    let (mut to, mut never) = (Vec::new(), true);
+    for m in (0..DAY).filter(|&m| block.covers(m)) {
+        match first(blocks.iter().copied(), m) {
+            Some(winner) if winner != i => {
+                to.push(winner);
+                extend(&mut runs, m, ());
+            }
+            _ => never = false,
+        }
+    }
+    let mut spans: Vec<(u16, u16)> = runs.into_iter().map(|(from, to, ())| (from, to)).collect();
+    if let [(0, early), .., (late, DAY)] = spans[..] {
+        spans.remove(0);
+        *spans.last_mut()? = (late, early);
+    }
+    to.sort_unstable();
+    to.dedup();
+    (!spans.is_empty()).then_some(Lost { never, spans, to })
 }
 
 /// Either clock form, "18:00" or "6:00 PM", and TOML's "18:00:00".
@@ -205,6 +261,43 @@ mod tests {
             let wait = then.duration_since(now).unwrap();
             assert!(wait <= Duration::from_secs(25 * 3600), "{wait:?}");
         }
+    }
+
+    #[test]
+    fn overlaps_go_to_the_earlier_block() {
+        let block = |from: u16, to: u16| {
+            Some(Block {
+                from: from * 60,
+                to: to * 60,
+                effort: None,
+            })
+        };
+        // The third is partly under the second, the fourth wholly, and one makes no sense yet.
+        let blocks = [None, block(22, 8), block(7, 9), block(23, 2), block(21, 23)];
+        assert_eq!(
+            day(&blocks),
+            [
+                (0, 8 * 60, Some(1)),
+                (8 * 60, 9 * 60, Some(2)),
+                (9 * 60, 21 * 60, None),
+                (21 * 60, 22 * 60, Some(4)),
+                (22 * 60, DAY, Some(1)),
+            ]
+        );
+        let lost_by = |i| lost(&blocks, i);
+        assert_eq!(lost_by(0), None);
+        assert_eq!(lost_by(1), None);
+        let part = |never, from: u16, to: u16| {
+            Some(Lost {
+                never,
+                spans: vec![(from * 60, to * 60)],
+                to: vec![1],
+            })
+        };
+        assert_eq!(lost_by(2), part(false, 7, 8));
+        // Across midnight, as one stretch.
+        assert_eq!(lost_by(3), part(true, 23, 2));
+        assert_eq!(lost_by(4), part(false, 22, 23));
     }
 
     #[test]

@@ -267,7 +267,7 @@ pub fn header(
     )
 }
 
-fn capitalized(line: String) -> String {
+pub fn capitalized(line: String) -> String {
     let mut chars = line.chars();
     chars
         .next()

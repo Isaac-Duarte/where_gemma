@@ -5,13 +5,11 @@
 //! The output and size are settled before the window exists and it is never resized: resizing to
 //! whatever output gpui said it was on looped forever where a neighbor overlapped.
 
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use gpui_kit::component::button::{Button, ButtonGroup};
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -443,36 +441,6 @@ pub fn effort_label(effort: Effort) -> &'static str {
         Effort::Medium => "Medium",
         Effort::High => "High",
     }
-}
-
-/// Low, Medium and High as one segmented control.
-pub fn effort_buttons(
-    selected: Option<Effort>,
-    p: Palette,
-    pick: impl Fn(&Effort, &mut Window, &mut App) + 'static,
-) -> ButtonGroup {
-    let choices = Effort::ALL.map(|e| (e, effort_label(e)));
-    segmented("effort", choices, selected, p, pick)
-}
-
-/// A segmented control over `choices`, each a value and its label.
-pub fn segmented<T: Copy + PartialEq + 'static>(
-    id: &'static str,
-    choices: impl IntoIterator<Item = (T, &'static str)>,
-    selected: Option<T>,
-    p: Palette,
-    pick: impl Fn(&T, &mut Window, &mut App) + 'static,
-) -> ButtonGroup {
-    let pick = Rc::new(pick);
-    let buttons = choices.into_iter().map(|(value, label)| {
-        let (pick, on) = (pick.clone(), selected == Some(value));
-        Button::new(label)
-            .label(label)
-            .selected(on)
-            .when(on, |b| b.bg(p.select).text_color(p.select_ink))
-            .on_click(move |_, window, cx| pick(&value, window, cx))
-    });
-    ButtonGroup::new(id).outline().small().children(buttons)
 }
 
 /// What a level does.

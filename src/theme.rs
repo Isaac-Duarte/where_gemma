@@ -47,6 +47,8 @@ pub struct Palette {
     pub warn_bg: Hsla,
     pub error: Hsla,
     pub error_bg: Hsla,
+    /// Model found.
+    pub ok: Hsla,
 }
 
 impl Global for Palette {}
@@ -73,6 +75,7 @@ impl Palette {
             warn_bg: pick(0xfff1dc, 0x33260f),
             error: pick(0x8c1d18, 0xff8a80),
             error_bg: pick(0xfdecea, 0x3a1d1b),
+            ok: pick(0x1e6b3a, 0x6fd394),
         }
     }
 }
@@ -341,6 +344,8 @@ mod tests {
                 (p.marker_ink, p.marker),
                 (p.warn, p.warn_bg),
                 (p.error, p.error_bg),
+                (p.ok, p.surface),
+                (p.warn, p.surface),
                 (p.warn, p.surface),
             ] {
                 assert!(contrast(text, on) >= 4.5, "dark {}: {text:?}", p.dark);
