@@ -1541,10 +1541,13 @@ impl Launcher {
                     )
                     .when(more > 0, |list| list.child(format!("and {more} more"))),
             )
-            .child(div().text_size(px(13.)).text_color(p.ink2).child(
+            .child(div().text_size(px(13.)).text_color(p.ink2).child(format!(
                 "You can search already; results fill in as files are read. Everything stays on \
-                 this computer. Ctrl Space opens this from anywhere.",
-            ))
+                 this computer.{}",
+                crate::shortcut::bound()
+                    .map(|key| format!(" {key} opens this from anywhere."))
+                    .unwrap_or_default(),
+            )))
             .child(
                 h_flex()
                     .gap_2()

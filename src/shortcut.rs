@@ -1,12 +1,22 @@
 //! The global shortcut through the XDG GlobalShortcuts portal. KDE asks the user to confirm the
 //! key once and remembers it in kglobalaccel; `where-gemma` over the socket stays the fallback.
 
+use std::sync::OnceLock;
+
 use anyhow::{Context as _, Result};
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use async_channel::Sender;
 use futures_lite::StreamExt as _;
 
 use crate::{APP_ID, Cmd};
+
+static BOUND: OnceLock<String> = OnceLock::new();
+
+/// The key KDE has bound to the search, as KDE words it; `None` if there is none.
+// shortcut: read once at startup; follow `ShortcutsChanged` if rebinding while running matters.
+pub fn bound() -> Option<&'static str> {
+    BOUND.get().map(String::as_str).filter(|k| !k.is_empty())
+}
 
 pub fn spawn(tx: Sender<Cmd>) {
     std::thread::Builder::new()
@@ -41,6 +51,9 @@ async fn run(tx: Sender<Cmd>) -> Result<()> {
             s.id(),
             s.trigger_description()
         );
+        if s.id() == "toggle" {
+            let _ = BOUND.set(s.trigger_description().to_string());
+        }
     }
     while let Some(hit) = hits.next().await {
         if hit.shortcut_id() == "toggle" {

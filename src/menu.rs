@@ -20,7 +20,7 @@ use crate::notice::{self, Header, Tone};
 use crate::outputs::{self, Output};
 use crate::power::Mode;
 use crate::theme::{self, Palette, palette};
-use crate::{Core, launcher, schedule, settings, tray};
+use crate::{Core, launcher, schedule, settings, shortcut, tray};
 
 actions!(tray_menu, [NextRow, PrevRow, Left, Right, Close]);
 const CONTEXT: &str = "TrayMenu";
@@ -511,13 +511,13 @@ impl Render for Menu {
             .overflow_y_scroll()
             .child(
                 self.row(SEARCH, "Search files", p)
-                    .child(
+                    .children(shortcut::bound().map(|key| {
                         div()
                             .font_family(theme::MONO)
                             .font_weight(FontWeight::MEDIUM)
                             .text_size(px(11.))
-                            .child("Ctrl Space"),
-                    )
+                            .child(key)
+                    }))
                     .on_click(cx.listener(|this, _, window, cx| {
                         window.remove_window();
                         launcher::show(this.core.clone(), cx);

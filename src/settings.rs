@@ -1176,20 +1176,20 @@ impl View {
     }
 
     fn shortcut(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        section(
-            "Shortcut",
-            "KDE keeps the global shortcut that opens the search: Ctrl+Space unless you changed it.",
-            p,
-        )
-        .child(
+        let key = crate::shortcut::bound();
+        let hint = match key {
+            Some(_) => "KDE keeps the global shortcut that opens the search.",
+            None => "No shortcut is set. Give where-gemma one in System Settings.",
+        };
+        section("Shortcut", hint, p).child(
             h_flex()
                 .gap_3()
-                .child(
-                    theme::keycap("Ctrl+Space", p)
+                .children(key.map(|key| {
+                    theme::keycap(key, p)
                         .px(px(10.))
                         .py(px(3.))
-                        .text_size(px(13.)),
-                )
+                        .text_size(px(13.))
+                }))
                 .child(
                     Button::new("shortcut")
                         .outline()
