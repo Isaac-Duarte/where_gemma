@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use anyhow::Result;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -74,7 +73,7 @@ impl BlockRow {
 }
 
 /// What is on disk behind the folders and the model; gathered off the UI thread.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Facts {
     /// By folder as listed; one not here hasn't been looked at.
     folders: HashMap<String, Folder>,
@@ -88,7 +87,7 @@ enum Folder {
     Files(usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Model {
     Missing,
     Found,
@@ -186,37 +185,95 @@ fn warning(lost: &schedule::Lost) -> String {
     format!("{} goes to {to}.", and(&spans))
 }
 
+/// Checks and writes what changed, and puts it into effect; the settings as now on disk, or
+/// which field was refused. Blocks, and works with the window gone.
+fn put(
+    core: &Core,
+    old: &Settings,
+    new: &Settings,
+) -> Result<Settings, (Option<Field>, anyhow::Error)> {
+    config::check(old, new).map_err(|(field, e)| (Some(field), e))?;
+    let written = config::write(old, new)
+        .and_then(|()| config::read())
+        .map_err(|e| (None, e))?;
+    config::reload();
+    let config = config::get();
+    core.control.set_effort(config.effort());
+    core.control.set_limits(config.limits());
+    core.control.set_schedule(config.schedule());
+    if written.folders != old.folders || written.exclude != old.exclude {
+        core.control.reload();
+    }
+    tray::refresh();
+    // Without a model there is nothing to finish first: load it now.
+    if written.model != old.model && core.model_missing {
+        eprintln!("where-gemma: can't restart: {}", crate::restart());
+    }
+    Ok(written)
+}
+
 struct OpenSettings(AnyWindowHandle, Entity<View>);
 impl Global for OpenSettings {}
 
 /// Opens the settings window at the tab that explains a state.
 pub fn show_tab(core: Arc<Core>, tab: usize, cx: &mut App) {
-    show(core, cx);
-    let Some((handle, view)) = cx.try_global::<OpenSettings>().map(|s| (s.0, s.1.clone())) else {
-        return;
-    };
-    let _ = handle.update(cx, |_, _, cx| {
-        view.update(cx, |view, cx| {
-            view.tab = tab;
-            cx.notify();
-        })
-    });
+    show_at(core, Some(tab), cx);
 }
 
 /// Opens the settings window, or brings the open one to the front.
 pub fn show(core: Arc<Core>, cx: &mut App) {
-    if let Some(handle) = cx.try_global::<OpenSettings>().map(|s| s.0)
-        && handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-    {
+    show_at(core, None, cx);
+}
+
+/// Brings the open window to the front, at `tab` if given; false if there is none.
+fn activate(tab: Option<usize>, cx: &mut App) -> bool {
+    let Some((handle, view)) = cx.try_global::<OpenSettings>().map(|s| (s.0, s.1.clone())) else {
+        return false;
+    };
+    let activated = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        if let Some(tab) = tab {
+            view.update(cx, |view, cx| {
+                view.tab = tab;
+                cx.notify();
+            });
+        }
+    });
+    activated.is_ok()
+}
+
+fn show_at(core: Arc<Core>, tab: Option<usize>, cx: &mut App) {
+    if activate(tab, cx) {
         return;
     }
+    // Asking the compositor and reading the file: not on the UI thread.
+    let asked = cx.background_executor().spawn(async {
+        let shortest = outputs::all()
+            .ok()
+            .and_then(|all| all.iter().map(|o| o.height).min());
+        (shortest, config::read().map_err(|e| format!("{e:#}")))
+    });
+    cx.spawn(async move |cx| {
+        let (shortest, saved) = asked.await;
+        cx.update(|cx| {
+            // Asked for again before the first one opened.
+            if !activate(tab, cx) {
+                open_window(core, saved, shortest, tab.unwrap_or(FOLDERS_TAB), cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn open_window(
+    core: Arc<Core>,
+    saved: Result<Settings, String>,
+    shortest: Option<i32>,
+    tab: usize,
+    cx: &mut App,
+) {
     // KWin doesn't shrink a window to fit, and Apply is at the bottom: leave room for a bar and
     // the title on the shortest screen.
-    let shortest = outputs::all()
-        .ok()
-        .and_then(|all| all.iter().map(|o| o.height).min());
     let height = shortest.map_or(700, |h| (h - 100).min(900)) as f32;
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -236,7 +293,7 @@ pub fn show(core: Arc<Core>, cx: &mut App) {
     match gpui_kit::open_window(options, cx, |window, cx| {
         theme::follow(window, cx);
         window.activate_window();
-        cx.new(|cx| View::new(core, window, cx))
+        cx.new(|cx| View::new(core, saved, tab, window, cx))
     }) {
         Ok((handle, view)) => cx.set_global(OpenSettings(handle, view)),
         Err(e) => eprintln!("where-gemma: can't open settings: {e:#}"),
@@ -268,14 +325,21 @@ struct View {
     refused: Option<(Settings, Field, String)>,
     /// What Apply or a button had to say, and whether it is an error.
     note: Option<(String, bool)>,
+    /// A write is on its way.
+    applying: bool,
     /// Moves the strip's "now" along, and looks at the disk again.
     _clock: Task<()>,
     _subs: [Subscription; 7],
 }
 
 impl View {
-    fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let saved = config::read().map_err(|e| format!("{e:#}"));
+    fn new(
+        core: Arc<Core>,
+        saved: Result<Settings, String>,
+        tab: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let draft = saved.clone().unwrap_or_default();
         let pattern = cx.new(|cx| {
             InputState::new(window, cx).placeholder("node_modules, *.iso or a full path")
@@ -321,7 +385,10 @@ impl View {
                 cx.background_executor().timer(wait).await;
                 let alive = this.update(cx, |this, cx| {
                     this.look(cx);
-                    cx.notify();
+                    // Only the strip shows the time.
+                    if this.tab == INDEXING_TAB {
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -349,9 +416,10 @@ impl View {
             model,
             full_above,
             pause_below,
-            tab: FOLDERS_TAB,
+            tab,
             refused: None,
             note: None,
+            applying: false,
             _clock,
             _subs: [enter, typed, a, b, c, d, lost],
         };
@@ -370,8 +438,10 @@ impl View {
         self.looking = cx.spawn(async move |this, cx| {
             let facts = facts.await;
             let _ = this.update(cx, |this, cx| {
-                this.facts = facts;
-                cx.notify();
+                if this.facts != facts {
+                    this.facts = facts;
+                    cx.notify();
+                }
             });
         });
     }
@@ -519,29 +589,46 @@ impl View {
         });
     }
 
+    /// Writes the edit off the UI thread, then starts editing from what is on disk.
+    // shortcut: what is typed in the milliseconds the write takes is lost when it lands.
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(old) = self.saved.clone() else {
             return;
         };
+        if self.applying {
+            return;
+        }
+        self.applying = true;
         // A pattern typed but not added yet is meant too.
         self.add_pattern(window, cx);
         let new = self.edited(cx);
         self.note = None;
         self.refused = None;
-        if let Err((field, e)) = config::check(&old, &new) {
-            self.tab = tab_of(field);
-            let why = notice::capitalized(format!("{e:#}."));
-            self.refused = Some((new, field, why));
-            return cx.notify();
-        }
-        match config::write(&old, &new).and_then(|()| config::read()) {
-            Ok(new) => self.saved_as(old, new, window, cx),
-            Err(e) => self.note = Some((format!("{e:#}"), true)),
-        }
-        cx.notify();
+        let core = self.core.clone();
+        let (was, edit) = (old.clone(), new.clone());
+        let task = cx
+            .background_executor()
+            .spawn(async move { put(&core, &was, &edit) });
+        cx.spawn_in(window, async move |this, cx| {
+            let done = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.applying = false;
+                match done {
+                    Ok(written) => this.saved_as(old, written, window, cx),
+                    Err((Some(field), e)) => {
+                        this.tab = tab_of(field);
+                        let why = notice::capitalized(format!("{e:#}."));
+                        this.refused = Some((new, field, why));
+                    }
+                    Err((None, e)) => this.note = Some((format!("{e:#}"), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    /// Puts what was just written into effect, and starts editing from it.
+    /// Starts editing from what was just written.
     fn saved_as(
         &mut self,
         old: Settings,
@@ -549,23 +636,9 @@ impl View {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        config::reload();
-        let config = config::get();
-        self.core.control.set_effort(config.effort());
-        self.core.control.set_limits(config.limits());
-        self.core.control.set_schedule(config.schedule());
-        if new.folders != old.folders || new.exclude != old.exclude {
-            self.core.control.reload();
-        }
-        tray::refresh();
         let model = new.model != old.model;
         // The theme may also have been edited by hand since the window opened.
         theme::apply(window.appearance(), cx);
-        // Without a model there is nothing to finish first: load it now.
-        let failed = (model && self.core.model_missing).then(crate::restart);
-        if let Some(e) = failed {
-            eprintln!("where-gemma: can't restart: {e}");
-        }
         // Saved blocks have new places in the file.
         let first = self.next_id;
         self.next_id += new.schedule.len();
@@ -1176,7 +1249,7 @@ impl View {
                 Button::new("apply")
                     .primary()
                     .label("Apply")
-                    .disabled(!changed)
+                    .disabled(!changed || self.applying)
                     .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
             )
     }

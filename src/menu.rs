@@ -16,7 +16,7 @@ use gpui_kit::*;
 use uuid::Uuid;
 
 use crate::config::{self, Effort};
-use crate::notice::{self, Tone};
+use crate::notice::{self, Header, Tone};
 use crate::outputs::{self, Output};
 use crate::power::Mode;
 use crate::theme::{self, Palette, palette};
@@ -69,18 +69,25 @@ fn step(row: usize, down: bool, link: bool) -> usize {
     }
 }
 
-struct OpenMenu(AnyWindowHandle);
+#[derive(Default)]
+struct OpenMenu {
+    window: Option<AnyWindowHandle>,
+    /// Waiting to hear where the outputs are.
+    opening: Option<Task<()>>,
+}
 impl Global for OpenMenu {}
 
-/// Closes the menu; false if it wasn't open.
+/// Closes the menu; false if it wasn't open or on its way.
 pub fn close(cx: &mut App) -> bool {
-    let Some(handle) = cx.try_global::<OpenMenu>().map(|m| m.0) else {
-        return false;
+    let menu = cx.default_global::<OpenMenu>();
+    // Dropping the task calls off an open still on its way.
+    let opening = menu.opening.take().is_some();
+    let Some(handle) = menu.window.take() else {
+        return opening;
     };
     // Fails once the window is gone, however it was closed.
-    handle
-        .update(cx, |_, window, _| window.remove_window())
-        .is_ok()
+    let open = handle.update(cx, |_, window, _| window.remove_window());
+    open.is_ok() || opening
 }
 
 /// Opens the menu for a click at `at` (as the tray host reports it), or closes the open one.
@@ -88,15 +95,26 @@ pub fn toggle(core: Arc<Core>, at: (i32, i32), cx: &mut App) {
     if close(cx) {
         return;
     }
-    // shortcut: no layer shell, no menu; KWin and wlroots have it, GNOME has no tray anyway.
-    if let Err(e) = open(core, at, cx) {
-        eprintln!("where-gemma: can't open the tray menu: {e:#}");
-    }
+    // Asking the compositor takes round trips: not on the UI thread.
+    let outputs = cx.background_executor().spawn(async { outputs::all() });
+    let opening = cx.spawn(async move |cx| {
+        let outputs = outputs.await;
+        cx.update(|cx| {
+            // This task: let go of it without calling it off.
+            if let Some(task) = cx.default_global::<OpenMenu>().opening.take() {
+                task.detach();
+            }
+            // shortcut: no layer shell, no menu; KWin and wlroots have it, GNOME has no tray anyway.
+            if let Err(e) = outputs.and_then(|outputs| open(core, &outputs, at, cx)) {
+                eprintln!("where-gemma: can't open the tray menu: {e:#}");
+            }
+        });
+    });
+    cx.default_global::<OpenMenu>().opening = Some(opening);
 }
 
-fn open(core: Arc<Core>, at: (i32, i32), cx: &mut App) -> Result<()> {
-    let outputs = outputs::all()?;
-    let (output, left, bottom) = locate(&outputs, at).context("no outputs")?;
+fn open(core: Arc<Core>, outputs: &[Output], at: (i32, i32), cx: &mut App) -> Result<()> {
+    let (output, left, bottom) = locate(outputs, at).context("no outputs")?;
     // gpui names a display only by a hash of the output's name.
     let uuid = Uuid::new_v5(&Uuid::NAMESPACE_DNS, output.name.as_bytes());
     let display = cx
@@ -132,7 +150,7 @@ fn open(core: Arc<Core>, at: (i32, i32), cx: &mut App) -> Result<()> {
         theme::follow(window, cx);
         cx.new(|cx| Menu::new(core, left, bottom, height, window, cx))
     })?;
-    cx.set_global(OpenMenu(handle.into()));
+    cx.default_global::<OpenMenu>().window = Some(handle.into());
     Ok(())
 }
 
@@ -151,6 +169,21 @@ fn locate(outputs: &[Output], (x, y): (i32, i32)) -> Option<(&Output, f32, bool)
         }
         None => outputs.first().map(|o| (o, right(o), false)),
     }
+}
+
+/// Everything of the indexing state that the menu draws.
+#[derive(PartialEq)]
+struct Shown {
+    header: Header,
+    /// The row says Resume rather than Pause.
+    held: bool,
+    /// When a Resume pressed now would end.
+    resume_until: Option<String>,
+    /// When the schedule block in force ends, and whether a pick overrides it.
+    block_until: Option<String>,
+    overridden: bool,
+    effort: Option<Effort>,
+    caption: String,
 }
 
 struct Menu {
@@ -200,7 +233,7 @@ impl Menu {
         .detach();
         tray::refresh();
         Self {
-            _ticker: launcher::watch_status(core.clone(), cx),
+            _ticker: launcher::watch(cx, Self::shown),
             core,
             left,
             bottom,
@@ -254,16 +287,40 @@ impl Menu {
         cx.notify();
     }
 
-    fn header(&self, p: Palette) -> Div {
-        let limits = config::get().limits();
+    /// What there is to draw: the menu repaints only when this changes.
+    fn shown(&self) -> Shown {
+        let control = &self.core.control;
+        let status = control.status();
+        let effort = control.shown_effort();
         let header = notice::header(
-            &self.core.control.status(),
-            self.core.control.effort(),
+            &status,
+            control.effort(),
             self.core.model_missing,
             self.files,
             // Past the level that paused it by the same margin `power::next` asks.
-            limits.pause_below + 5.,
+            config::get().limits().pause_below + 5.,
         );
+        let held = matches!(
+            status.mode,
+            Mode::UserPaused | Mode::Snoozed | Mode::ScheduledOff
+        );
+        let block_until = status.scheduled.map(|b| schedule::clock(b.until));
+        let next = control
+            .next_block()
+            .map(|(at, effort)| (schedule::show(at), effort));
+        Shown {
+            header,
+            held,
+            // Resuming during an off block runs it until the block ends.
+            resume_until: block_until.clone().filter(|_| held && effort.is_none()),
+            block_until,
+            overridden: status.scheduled.is_some_and(|b| b.overridden),
+            effort,
+            caption: notice::caption(&status, control.normal_effort(), next),
+        }
+    }
+
+    fn header(&self, header: Header, p: Palette) -> Div {
         let (bg, fg) = match header.tone {
             Tone::Plain => (p.well, p.ink),
             Tone::Warn => (p.warn_bg, p.warn),
@@ -308,22 +365,17 @@ impl Menu {
             .child(label)
     }
 
-    fn pause(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let status = self.core.control.status();
-        let held = matches!(
-            status.mode,
-            Mode::UserPaused | Mode::Snoozed | Mode::ScheduledOff
-        );
+    fn pause(&self, shown: &Shown, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let held = shown.held;
         let label = if held {
             "Resume indexing"
         } else {
             "Pause indexing"
         };
-        // Resuming during an off block runs it until the block ends.
-        let until = status
-            .scheduled
-            .filter(|_| held && self.core.control.shown_effort().is_none())
-            .map(|b| format!("until {}", schedule::clock(b.until)));
+        let until = shown
+            .resume_until
+            .as_ref()
+            .map(|until| format!("until {until}"));
         self.row(PAUSE, label, p)
             .children(until.map(|until| hint(until, p)))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -358,18 +410,17 @@ impl Menu {
             .child(theme::track(p).children(choices))
     }
 
-    fn effort(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let status = self.core.control.status();
-        let label = status.scheduled.map_or_else(
+    fn effort(&self, shown: &Shown, p: Palette, cx: &mut Context<Self>) -> Div {
+        let label = shown.block_until.as_ref().map_or_else(
             || "Indexing effort".to_string(),
-            |b| format!("Effort until {}", schedule::clock(b.until)),
+            |until| format!("Effort until {until}"),
         );
-        let shown = self.core.control.shown_effort();
+        let chosen = shown.effort;
         let choices = Effort::ALL.into_iter().enumerate().map(|(i, effort)| {
             theme::segment(
                 ("effort", i),
                 effort_label(effort),
-                shown == Some(effort),
+                chosen == Some(effort),
                 p,
             )
             .track_focus(&self.rows[EFFORT][i])
@@ -384,13 +435,7 @@ impl Menu {
                 this.changed(cx);
             }))
         });
-        let next = self
-            .core
-            .control
-            .next_block()
-            .map(|(at, effort)| (schedule::show(at), effort));
-        let caption = notice::caption(&status, self.core.control.normal_effort(), next);
-        let link = status.scheduled.is_some_and(|b| b.overridden).then(|| {
+        let link = shown.overridden.then(|| {
             div()
                 .id("use-schedule")
                 .role(Role::Button)
@@ -425,7 +470,7 @@ impl Menu {
                 h_flex()
                     .gap_2()
                     .justify_between()
-                    .child(hint(caption, p))
+                    .child(hint(shown.caption.clone(), p))
                     .children(link.map(|link| link.text_size(px(12.)))),
             )
     }
@@ -456,6 +501,7 @@ impl Render for Menu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (left, bottom) = (self.left, self.bottom);
         let p = palette(cx);
+        let shown = self.shown();
         let body = v_flex()
             .id("body")
             .flex_1()
@@ -477,9 +523,9 @@ impl Render for Menu {
                         launcher::show(this.core.clone(), cx);
                     })),
             )
-            .child(self.pause(p, cx))
+            .child(self.pause(&shown, p, cx))
             .child(self.snooze(p, cx))
-            .child(self.effort(p, cx))
+            .child(self.effort(&shown, p, cx))
             .child(self.row(SETTINGS, "Settings…", p).on_click(cx.listener(
                 |this, _, window, cx| {
                     window.remove_window();
@@ -511,7 +557,7 @@ impl Render for Menu {
             .shadow_lg()
             .occlude()
             .on_mouse_down_out(|_, window, _| window.remove_window())
-            .child(self.header(p))
+            .child(self.header(shown.header, p))
             .child(body);
 
         div()

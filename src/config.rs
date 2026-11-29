@@ -4,7 +4,7 @@
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -575,8 +575,13 @@ pub fn save_key(key: &str, value: impl Into<toml_edit::Value>) -> anyhow::Result
     edit(&path(), |doc| set(doc, key, value.into()))
 }
 
+/// One write at a time: the settings window writes off the UI thread, and writers share a
+/// temp file.
+static WRITING: Mutex<()> = Mutex::new(());
+
 /// Rewrites `file` through `change`; a file that doesn't parse is left alone.
 fn edit(file: &Path, change: impl FnOnce(&mut DocumentMut)) -> anyhow::Result<()> {
+    let _writing = WRITING.lock().unwrap();
     // Through a symlink, so the rename doesn't replace it. A missing file stays missing: one
     // holding only a setting or two would list no folders.
     let file = file.canonicalize().context("no config file")?;

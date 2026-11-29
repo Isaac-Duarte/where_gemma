@@ -54,16 +54,12 @@ const FIRST_RUN_FOLDERS: usize = 6;
 /// surfaces get the frame too, since they have no server-side decorations.
 const PAD: f32 = 20.;
 
-/// Repaints the view when the indexing status changes, until the task is dropped.
-pub fn watch_status<V: 'static>(core: Arc<Core>, cx: &mut Context<V>) -> Task<()> {
-    watch(cx, move |_| (core.status_line(), core.schedule_note()))
-}
-
 /// The notice, whether this is the first run, and the counts and time left where shown.
 type Drawn = (Option<Notice>, bool, Option<(usize, usize, Option<String>)>);
 
-/// Looks every second and repaints only when what `drawn` says the view draws has changed.
-fn watch<V: 'static, T: PartialEq + 'static>(
+/// Looks every second and repaints only when what `drawn` says the view draws has changed, until
+/// the task is dropped.
+pub fn watch<V: 'static, T: PartialEq + 'static>(
     cx: &mut Context<V>,
     drawn: impl Fn(&V) -> T + 'static,
 ) -> Task<()> {
