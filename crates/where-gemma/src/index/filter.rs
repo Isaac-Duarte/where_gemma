@@ -1,5 +1,6 @@
 //! Inline query filters (`ext:`/`type:`, `in:`, `-ext:`/`-type:`, `-in:`, `last:`, `after:`, `before:`).
 
+use std::ops::Range;
 use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -10,6 +11,10 @@ pub struct Filter {
     pub not_paths: Vec<String>,
     pub after: Option<i64>,
     pub before: Option<i64>,
+    /// Not a filter: files from these seconds rank higher. Plain date words (`dates`) set it.
+    pub prefer: Option<Range<i64>>,
+    /// Files from the `prefer` days come before all others: the date is all the query says.
+    pub date_first: bool,
 }
 
 impl Filter {
@@ -20,6 +25,18 @@ impl Filter {
             && self.not_paths.is_empty()
             && self.after.is_none()
             && self.before.is_none()
+    }
+
+    /// Whether plain date words ask for this file's days (see `dates::of_file`).
+    pub fn prefers(&self, path: &Path, mtime: i64) -> bool {
+        let date = || crate::index::dates::of_file(path, mtime);
+        self.prefer.as_ref().is_some_and(|p| p.contains(&date()))
+    }
+
+    /// What `prefer` adds to a file's score: past any meaning score when the date is all the query
+    /// says, else enough to reorder near matches only.
+    pub fn date_boost(&self) -> f32 {
+        if self.date_first { 1.0 } else { 0.04 }
     }
 
     pub fn matches(&self, path: &Path, mtime: i64) -> bool {
@@ -267,7 +284,7 @@ fn is_leap(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
-fn days_in_month(y: i64, m: u32) -> u32 {
+pub(crate) fn days_in_month(y: i64, m: u32) -> u32 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -278,7 +295,7 @@ fn days_in_month(y: i64, m: u32) -> u32 {
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's civil-from-days inverse).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);

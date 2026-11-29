@@ -57,6 +57,29 @@ one (from here on) refuses to start with a database from a newer one, and leaves
   `eval`'s best match leads the next by about 0.1), so nothing passes a match more than 0.02 better.
   Among name matches it can pass a name at most one character shorter. `search` and `eval` ignore
   what you have opened, and so do the word matches listed without the model.
+- **Dates in plain words** rank files from those days higher and hide nothing ("dentist invoice
+  from last spring", "notes from yesterday", "photos from March 2025", "receipt from two weeks
+  ago", "trip in 2024"); `last:`, `after:` and `before:` are the strict way. A phrase counts after
+  `from`, `in` or `during`: `today`, `yesterday`; `last` or `this` with `week` (from Monday),
+  `month`, `year`, a month or a season; a month or season with a year; a year from 1990 on; or a
+  month alone at the end of the query. Without one, only `<n> days/weeks/months/years ago` counts
+  (`a`, `one` to `twelve`, or digits). Seasons are the northern ones by month (spring is March to
+  May; winter 2025 runs into February 2026), and `last` means the latest one that is over. So
+  "spring boot tutorial", "march madness", "may report", "yesterday lyrics" and "tax 2024
+  checklist" search as before. The model, the keyword boost and name matches get the words without
+  the phrase (all of them if nothing else is left). A file from those days gets 0.04 added, and
+  among name and word matches comes first. 0.04 reorders files of one kind (alike invoices or
+  photos are within about 0.03), and is less than the smallest lead of a right photo over a wrong
+  one we measured (0.042; text leads by more), so an unrelated file from those days doesn't pass a
+  clearly better match, nor does it a file named for your words. When the phrase is all you typed,
+  or the other words fit any such file ("my photos from last summer", "videos from 2024"), files
+  from those days come before all others instead. A file is from the date in its
+  name when it has one (`PXL_20250314_…`, `IMG_20250314_…`, `Screenshot_20250314…`,
+  `2025-03-14`, also with `_` or `.`; from 1990 and no later than two days after the file was
+  last changed), else from when it was last changed: copied or synced photos keep the date in
+  their name but not their modification time. Capture dates inside photos and videos aren't used.
+  Only for files, images, audio and video: `code:` queries describe what code does, and the
+  clipboard and `recent:` match words as they are.
 - **Code** lives in its own index: source files and everything inside a git repository (READMEs,
   configs and images too). Start the query with `code:` (or `c:`).
 - **One kind of media**: start the query with `images:` (`image:`, `i:`), `audio:` (`a:`) or

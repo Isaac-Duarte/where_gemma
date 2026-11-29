@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 use rusqlite::{Connection, Statement, params};
 
+use crate::index::dates;
 use crate::index::embed::{DIMS, Identity, Modality};
 use crate::index::extract::{self, Piece};
 use crate::index::filter::Filter;
@@ -21,6 +22,7 @@ const SHORTLIST: usize = 300;
 const KEYWORD_BOOST: f32 = 0.08;
 /// Added for files whose name has every query word: typing a name should find the file.
 const NAME_BOOST: f32 = 0.15;
+/// Added for files from the days asked for in plain words ("from last spring").
 /// Most name matches a semantic search brings in, and chunks of each it scores.
 const NAMED: usize = 20;
 const NAMED_CHUNKS: usize = 50;
@@ -236,6 +238,8 @@ struct Mem {
     ids: Vec<i64>,
     /// Each row's file's own scope.
     scopes: Vec<Scope>,
+    /// Each row's file's `dates::of_file`.
+    dates: Vec<i64>,
     vecs: Vec<f32>, // SHORT floats per row, renormalized
 }
 
@@ -261,13 +265,15 @@ impl Store {
         reclassify(&conn)?;
         let mut mem = Mem::default();
         let mut stmt = conn.prepare(
-            "SELECT c.id, f.code, c.vec, f.path FROM chunks c JOIN files f ON f.id = c.file_id",
+            "SELECT c.id, f.code, c.vec, f.path, f.mtime
+             FROM chunks c JOIN files f ON f.id = c.file_id",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             mem.ids.push(r.get(0)?);
             let file = PathBuf::from(r.get::<_, String>(3)?);
             mem.scopes.push(Scope::of(&file, r.get(1)?));
+            mem.dates.push(dates::of_file(&file, r.get(4)?));
             mem.vecs.extend(short(&from_blob(&r.get::<_, Vec<u8>>(2)?)));
         }
         drop(rows);
@@ -386,9 +392,11 @@ impl Store {
         let mut mem = self.mem.write().unwrap();
         mem.forget(&removed);
         let own = Scope::of(path, code);
+        let date = dates::of_file(path, stamp.mtime);
         for (id, v) in added {
             mem.ids.push(id);
             mem.scopes.push(own);
+            mem.dates.push(date);
             mem.vecs.extend(v);
         }
         self.count.store(mem.ids.len(), Ordering::Relaxed);
@@ -472,6 +480,7 @@ impl Store {
             } else {
                 let idx = words.len();
                 let mut first_hit = hit;
+                first_hit.score = date_score(filter, &first_hit);
                 first_hit.matches.push(Match {
                     loc: first_hit.loc.clone(),
                     text: first_hit.text.clone(),
@@ -501,9 +510,12 @@ impl Store {
                 let id = first.query_row([file], |r| r.get(0)).ok()?;
                 let mut hit = chunk(&mut stmt, id)?.hit;
                 hit.loc.clear();
+                hit.score = date_score(filter, &hit);
                 Some(hit)
             })
             .collect();
+        // Stable: the files from the asked-for days first, each part as the words ranked it.
+        words.sort_by(|a, b| b.score.total_cmp(&a.score));
         words.truncate(k);
         Ok(Quick { names, words })
     }
@@ -701,7 +713,8 @@ impl Store {
     }
 
     /// Best chunk per file, best files first. `query_vec` is a full `DIMS` vector;
-    /// `words` feed the keyword and name boosts; `exclude` drops one file (search by example).
+    /// `words` feed the keyword and name boosts, `filter.prefer` the date one; `exclude` drops
+    /// one file (search by example).
     #[expect(
         clippy::too_many_arguments,
         reason = "internal retrieval entry taking connection, vector, query, scope, filter, exclude, and limit"
@@ -737,7 +750,19 @@ impl Store {
                             .as_ref()
                             .is_none_or(|allowed| allowed.contains(&mem.ids[*i]))
                 })
-                .map(|(i, v)| (dot(&q, v), mem.ids[i]))
+                // Boosted before the cut too: many files are too alike for it to keep the right days.
+                .map(|(i, v)| {
+                    let date = if filter
+                        .prefer
+                        .as_ref()
+                        .is_some_and(|p| p.contains(&mem.dates[i]))
+                    {
+                        filter.date_boost()
+                    } else {
+                        0.0
+                    };
+                    (dot(&q, v) + date, mem.ids[i])
+                })
                 .collect();
             let n = scored.len().min(shortlist);
             if n > 0 {
@@ -786,7 +811,7 @@ impl Store {
             {
                 continue;
             }
-            let mut boost = 0.0;
+            let mut boost = date_score(filter, &hit);
             if keyword_hits.contains(&id) {
                 boost += KEYWORD_BOOST;
             }
@@ -940,6 +965,15 @@ fn relative_dir_components(parent: &Path, home: Option<&Path>, roots: &[PathBuf]
         .collect()
 }
 
+/// `Filter::date_boost` if plain date words ask for this file's days, else nothing.
+fn date_score(filter: &Filter, hit: &Hit) -> f32 {
+    if filter.prefers(&hit.path, hit.mtime) {
+        filter.date_boost()
+    } else {
+        0.0
+    }
+}
+
 impl Mem {
     fn forget(&mut self, ids: &HashSet<i64>) {
         if ids.is_empty() {
@@ -950,6 +984,7 @@ impl Mem {
             if !ids.contains(&self.ids[i]) {
                 self.ids[keep] = self.ids[i];
                 self.scopes[keep] = self.scopes[i];
+                self.dates[keep] = self.dates[i];
                 self.vecs
                     .copy_within(i * SHORT..(i + 1) * SHORT, keep * SHORT);
                 keep += 1;
@@ -957,6 +992,7 @@ impl Mem {
         }
         self.ids.truncate(keep);
         self.scopes.truncate(keep);
+        self.dates.truncate(keep);
         self.vecs.truncate(keep * SHORT);
     }
 }
@@ -1049,7 +1085,7 @@ fn fts(
 }
 
 /// (id, path) of the files whose name has, for every query word, a word starting with it.
-/// Shortest name (the closest match) first, then newest.
+/// Files from `filter.prefer` first, then the shortest name (the closest match), then newest.
 // shortcut: reads every file row on each keystroke; index the names (FTS5) if a big library lags.
 fn named(
     conn: &Connection,
@@ -1084,7 +1120,8 @@ fn named(
             && scope.holds(Scope::of(&path, scope == Scope::Code))
             && filter.matches(&path, mtime)
         {
-            let rank = (name.len(), -mtime);
+            let other_days = !filter.prefers(&path, mtime);
+            let rank = (other_days, name.len(), -mtime);
             found.push((rank, r.get::<_, i64>(0)?, path));
         }
     }
@@ -1484,6 +1521,96 @@ mod tests {
         let weak: Vec<f32> = unit(1).iter().map(|x| x * 0.1).collect();
         assert_eq!(top(&weak), Path::new("/d/tax_2024_checklist.md"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn date_words_lift_near_matches_from_those_days_only() {
+        let dir = std::env::temp_dir().join(format!("wg-dates-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        let mut conn = store.conn().unwrap();
+        // Everything was copied in later; one file's name says when it is from.
+        let copied = 2_000_000_000;
+        let mut put = |path: &str, text: &str, cos: f32, other: usize| {
+            let mut vec = unit(0);
+            vec[0] = cos;
+            vec[other] = (1. - cos * cos).sqrt();
+            let piece = Piece {
+                loc: "L1".into(),
+                text: text.into(),
+                media: None,
+            };
+            let stamp = Stamp {
+                mtime: copied,
+                size: 1,
+                mods: 0,
+            };
+            let path = Path::new(path);
+            store
+                .put(&mut conn, path, stamp, false, &[piece], &[vec])
+                .unwrap();
+        };
+        // More alike files than the shortlist keeps, all a little closer than the one wanted.
+        for i in 0..SHORTLIST + 50 {
+            put(&format!("/d/note-{i}.md"), "minutes", 0.9, 1 + i % 200);
+        }
+        put("/d/best.md", "minutes", 0.95, 201);
+        put("/d/scan_2025-03-14.md", "invoice minutes", 0.88, 202);
+        put("/d/invoice.md", "invoice", 0.2, 203);
+        put("/d/billing.md", "invoice invoice invoice", 0.2, 204);
+        drop(put);
+        let day = crate::index::filter::days_from_civil(2025, 3, 14) * 86_400;
+        let spring = Filter {
+            prefer: Some(day..day + 86_400),
+            ..Filter::default()
+        };
+        let none = Filter::default();
+        let names = |hits: Vec<Hit>| -> Vec<String> {
+            let name = |h: &Hit| h.path.file_name().unwrap().to_string_lossy().into_owned();
+            hits.iter().map(name).collect()
+        };
+        let top = |filter: &Filter| {
+            let hits = store.search(&conn, &unit(0), "", Scope::Files, filter, None, 3);
+            names(hits.unwrap())
+        };
+        let before = top(&none);
+        assert!(before[0] == "best.md" && before[1..].iter().all(|n| n.starts_with("note-")));
+        // Past the near matches (from beyond the shortlist), not past the clearly better one.
+        assert_eq!(top(&spring)[..2], ["best.md", "scan_2025-03-14.md"]);
+        // By name and by words: those days first, then as before.
+        let quick = |filter: &Filter| {
+            let found = store
+                .quick(&conn, "invoice", Scope::Files, filter, 9)
+                .unwrap();
+            (names(found.names), names(found.words))
+        };
+        let (named, words) = quick(&none);
+        assert_eq!(
+            (named, words),
+            (
+                vec!["invoice.md".to_string()],
+                vec!["billing.md".to_string(), "scan_2025-03-14.md".to_string()]
+            )
+        );
+        assert_eq!(quick(&spring).1, ["scan_2025-03-14.md", "billing.md"]);
+        put_named(&store, "/d/invoice_from_the_dentist_2025-03-14.pdf");
+        let named = |filter: &Filter| quick(filter).0;
+        assert_eq!(named(&none)[0], "invoice.md", "shortest first");
+        assert_eq!(named(&spring)[0], "invoice_from_the_dentist_2025-03-14.pdf");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn put_named(store: &Store, path: &str) {
+        let (path, pieces) = one(path, "nothing to see");
+        let stamp = Stamp {
+            mtime: 2_000_000_000,
+            size: 1,
+            mods: 0,
+        };
+        let mut conn = store.conn().unwrap();
+        store
+            .put(&mut conn, &path, stamp, false, &pieces, &[unit(300)])
+            .unwrap();
     }
 
     #[test]

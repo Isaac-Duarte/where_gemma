@@ -148,7 +148,11 @@ impl Searches {
             let name = h.path.file_name().map_or(0, |n| n.len());
             name as f32 - FAVOR_CHARS * self.freshness(&h.path, now)
         };
-        hits.sort_by(|a, b| length(a).total_cmp(&length(b)));
+        // A name hit's score is its date boost: those days stay first.
+        hits.sort_by(|a, b| {
+            let days = b.score.total_cmp(&a.score);
+            days.then_with(|| length(a).total_cmp(&length(b)))
+        });
     }
 
     /// Reorders meaning matches, best first, so a file in use wins a near-tie. Scores are

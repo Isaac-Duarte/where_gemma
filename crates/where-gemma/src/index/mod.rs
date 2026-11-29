@@ -1,6 +1,7 @@
 //! The index: walking and watching the folders, extraction, embedding, the store and the eval.
 
 pub mod control;
+pub mod dates;
 pub mod embed;
 pub mod eval;
 pub mod extract;

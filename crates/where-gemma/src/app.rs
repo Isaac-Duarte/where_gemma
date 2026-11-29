@@ -12,6 +12,7 @@ use crate::config::power::Mode;
 use crate::config::{self, data_dir, schedule};
 use crate::history;
 use crate::index::control::Control;
+use crate::index::dates;
 use crate::index::embed::{self, Embedder};
 use crate::index::extract;
 use crate::index::filter::{self, Filter};
@@ -355,14 +356,64 @@ pub fn time_left(left: Duration) -> String {
     }
 }
 
-/// The scope and inline filters a query names, and its remaining search words.
+/// The scope and inline filters a query names, and its remaining search words. In a file
+/// search a plain date phrase leaves the words too, and only ranks (`Filter::prefer`).
 pub(crate) fn parse_query(query: &str) -> (Scope, Filter, String) {
-    let (scope, rest) = Scope::split(query).unwrap_or((Scope::Files, query));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let (filter, words) = filter::parse(rest, now);
+    parse_query_at(query, now)
+}
+
+fn parse_query_at(query: &str, now: i64) -> (Scope, Filter, String) {
+    let (scope, rest) = Scope::split(query).unwrap_or((Scope::Files, query));
+    let (mut filter, mut words) = filter::parse(rest, now);
+    // Not `code:`, where the words describe what the code does ("delete logs from last week").
+    if matches!(
+        scope,
+        Scope::Files | Scope::Images | Scope::Audio | Scope::Video
+    ) && let Some((days, rest)) = dates::phrase(&words, now)
+    {
+        // Only the date, or with words any such file fits ("my photos"): the date is the point.
+        let date_only = rest.split_whitespace().count() == words.split_whitespace().count();
+        filter.date_first = date_only || rest.split_whitespace().all(any_file);
+        (filter.prefer, words) = (Some(days), rest);
+    }
     (scope, filter, words)
+}
+
+/// A word that names no file in particular, only a kind ("photos", "videos").
+fn any_file(word: &str) -> bool {
+    const ANY: &[&str] = &[
+        "photo",
+        "photos",
+        "picture",
+        "pictures",
+        "pic",
+        "pics",
+        "image",
+        "images",
+        "video",
+        "videos",
+        "clip",
+        "clips",
+        "screenshot",
+        "screenshots",
+        "recording",
+        "recordings",
+        "file",
+        "files",
+        "document",
+        "documents",
+        "doc",
+        "docs",
+        "my",
+        "the",
+        "all",
+        "any",
+        "some",
+    ];
+    ANY.contains(&word.to_lowercase().as_str())
 }
 
 fn results(scope: Scope) -> usize {
@@ -387,6 +438,45 @@ mod tests {
         }
         assert_eq!(Cmd::parse("bogus"), None);
         assert_eq!(Cmd::parse("quit"), None, "the socket can't quit the app");
+    }
+
+    #[test]
+    fn date_words_rank_file_searches_only() {
+        let now = 1_796_000_000;
+        let parsed = |q: &str| {
+            let (_, filter, words) = parse_query_at(q, now);
+            (words, filter.prefer.is_some(), filter.after.is_some())
+        };
+        let is = |words: &str, prefer, after| (words.to_string(), prefer, after);
+        for scope in ["", "images: ", "i:", "audio:", "v:"] {
+            let query = format!("{scope}invoice from last spring");
+            assert_eq!(parsed(&query), is("invoice", true, false), "{scope}");
+        }
+        for scope in ["code:", "cb:", "recent:", "p:"] {
+            let query = format!("{scope}invoice from last spring");
+            let kept = is("invoice from last spring", false, false);
+            assert_eq!(parsed(&query), kept, "{scope}");
+        }
+        // Beside the strict filters, which stay filters.
+        assert_eq!(
+            parsed("invoice from last spring last:7d"),
+            is("invoice", true, true)
+        );
+        assert_eq!(
+            parsed("spring boot tutorial"),
+            is("spring boot tutorial", false, false)
+        );
+        let first = |q: &str| parse_query_at(q, now).1.date_first;
+        for q in [
+            "images: my photos from last summer",
+            "from last summer",
+            "videos from 2024",
+        ] {
+            assert!(first(q), "{q}");
+        }
+        for q in ["invoice from last spring", "beach photos from last summer"] {
+            assert!(!first(q), "{q}");
+        }
     }
 
     #[test]
