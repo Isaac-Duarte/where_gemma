@@ -1,5 +1,5 @@
 //! The settings window: folders and exclusions, indexing effort, battery settings and schedule,
-//! the model and the shortcut. Nothing is written until Apply: dropping a folder drops it from the index,
+//! the model and the shortcut, in tabs. Nothing is written until Apply: dropping a folder drops it from the index,
 //! and indexing it again costs GPU hours.
 
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -47,6 +48,9 @@ impl BlockRow {
         }
     }
 }
+
+/// Each tab's name, and which of `View::form`'s sections it holds: the first, and how many.
+const TABS: [(&str, usize, usize); 3] = [("Folders", 0, 2), ("Indexing", 2, 3), ("General", 5, 2)];
 
 struct OpenSettings(AnyWindowHandle);
 impl Global for OpenSettings {}
@@ -101,6 +105,8 @@ struct View {
     full_above: Entity<InputState>,
     pause_below: Entity<InputState>,
     blocks: Vec<BlockRow>,
+    tab: usize,
+    focus: FocusHandle,
     /// What Apply or a button had to say, and whether it is an error.
     note: Option<(String, bool)>,
     _subs: [Subscription; 5],
@@ -140,8 +146,12 @@ impl View {
             .iter()
             .map(|row| BlockRow::new(row, window, cx))
             .collect();
+        // With nothing focused, no key reaches the window, so Tab couldn't get started.
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         Self {
             core,
+            focus,
             blocks,
             saved,
             draft,
@@ -149,6 +159,7 @@ impl View {
             model,
             full_above,
             pause_below,
+            tab: 0,
             note: None,
             _subs: [enter, a, b, c, d],
         }
@@ -456,10 +467,8 @@ impl View {
                     ),
             ),
             section(
-                "Indexing",
-                "Lower effort rests longer between batches. On battery, indexing is light below the \
-                 first level and stops below the second, or never runs with Only when plugged in. \
-                 Searches are never slowed.",
+                "Effort",
+                "Lower effort rests longer between batches. Searches are never slowed.",
             )
             .child(row("Effort").child(menu::effort_buttons(
                 Some(self.draft.effort),
@@ -469,9 +478,13 @@ impl View {
                         cx.notify();
                     })
                 },
-            )))
-            .child(row("Full speed on battery from").child(percent(&self.full_above)))
-            .child(row("Pause on battery below").child(percent(&self.pause_below)))
+            ))),
+            section(
+                "When to index",
+                "Only when plugged in indexes nothing on battery. Schedule blocks repeat daily, in \
+                 local time, and set the effort or turn indexing off; outside them the effort above \
+                 applies, and where they overlap the first one wins.",
+            )
             .child(
                 row(plugged_in_only).child(
                     Switch::new("plugged-in-only")
@@ -484,11 +497,13 @@ impl View {
                 ),
             )
             .child(div().pt_2().child("Schedule"))
-            .child(div().text_xs().text_color(muted()).child(
-                "Daily blocks, in local time, that set the effort or turn indexing off. Outside \
-                 them the effort above applies; where blocks overlap, the first one wins.",
-            ))
             .child(self.schedule(cx)),
+            section(
+                "Battery levels",
+                "On battery, indexing is light below the first level and stops below the second.",
+            )
+            .child(row("Full speed on battery from").child(percent(&self.full_above)))
+            .child(row("Pause on battery below").child(percent(&self.pause_below))),
             section(
                 "Model",
                 "An EmbeddingGemma 2 GGUF. A change takes effect once where-gemma restarts.",
@@ -544,13 +559,31 @@ impl View {
 impl Render for View {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match &self.saved {
-            Ok(_) => v_flex()
-                .size_full()
-                .overflow_y_scrollbar()
-                .p_4()
-                .gap_4()
-                .children(self.form(cx))
-                .into_any_element(),
+            Ok(_) => {
+                let (_, first, count) = TABS[self.tab];
+                // One tab stop: the arrows move along it, Enter or Space picks.
+                let tabs = TabBar::new("tabs")
+                    .underline()
+                    .px_4()
+                    .selected_index(self.tab)
+                    .children(TABS.map(|(name, ..)| Tab::new().label(name)))
+                    .on_click(cx.listener(|this, &tab: &usize, _, cx| {
+                        this.tab = tab;
+                        cx.notify();
+                    }));
+                let page = v_flex()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .p_4()
+                    .gap_4()
+                    .children(self.form(cx).into_iter().skip(first).take(count));
+                v_flex()
+                    .size_full()
+                    .child(tabs)
+                    // Its own id, so that each tab keeps its own scroll position.
+                    .child(div().id(("page", self.tab)).flex_1().min_h_0().child(page))
+                    .into_any_element()
+            }
             Err(e) => v_flex()
                 .p_4()
                 .gap_3()
@@ -600,6 +633,7 @@ impl Render for View {
                     .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
             );
         v_flex()
+            .track_focus(&self.focus)
             .size_full()
             .text_sm()
             .text_color(text())

@@ -72,10 +72,11 @@ Effort (Low / Medium / High), Only when plugged in, Settings… and Quit. `↑/�
 picks; `Esc`, a click elsewhere off the bar or a second right-click closes it. The icon stays
 Active: bars like Waybar hide Passive items entirely, which would leave no way to pause or quit.
 
-**Settings:** the tray menu's **Settings…** opens a window for the folders, exclusions, effort,
-battery settings, schedule, model and shortcut. Nothing changes until **Apply**, which takes effect at once
-(the model at the next start). A removed folder or a new exclusion leaves the index right away, so
-adding it back means indexing it again. Apply rewrites only the lines you changed in
+**Settings:** the tray menu's **Settings…** opens a window with the tabs **Folders** (folders,
+exclusions), **Indexing** (effort; when to index: plugged in only and the schedule; battery levels)
+and **General** (model, shortcut). Nothing changes until **Apply**, which covers all three and takes
+effect at once (the model at the next start). A removed folder or a new exclusion leaves the index
+right away, so adding it back means indexing it again. Apply rewrites only the lines you changed in
 `~/.config/where-gemma/config.toml` (an old `folders` file is migrated once):
 
 ```toml
