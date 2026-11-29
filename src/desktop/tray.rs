@@ -1,5 +1,5 @@
 //! The tray icon: our own StatusNotifierItem. It has no `Menu` property, so hosts (Waybar,
-//! Plasma) call `ContextMenu` and [`crate::menu`] draws the menu.
+//! Plasma) call `ContextMenu` and [`crate::ui::menu`] draws the menu.
 
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;

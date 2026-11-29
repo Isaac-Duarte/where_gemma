@@ -9,7 +9,7 @@ use exif::{In, Tag, Value};
 use lily::embeddinggemma2::media::ImageLimits;
 
 use super::{Piece, file_name, media_piece, mmss, thumbs_dir};
-use crate::embed::{self, Modality, Part};
+use crate::index::embed::{self, Modality, Part};
 
 const FRAME_EVERY_S: usize = 10;
 const MAX_FRAMES: usize = 360;

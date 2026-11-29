@@ -10,11 +10,11 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::embed::Modality;
-use crate::extract::{self, Facts};
-use crate::schedule;
-use crate::store::Hit;
-use crate::theme::{self, Palette, RADIUS_ROW};
+use crate::config::schedule;
+use crate::index::embed::Modality;
+use crate::index::extract::{self, Facts};
+use crate::index::store::Hit;
+use crate::ui::theme::{self, Palette, RADIUS_ROW};
 
 const EXCERPT_LEN: usize = 500;
 const CONTEXT_BEFORE: usize = 60;
@@ -207,7 +207,7 @@ pub struct Details {
 
 pub fn details(path: &Path, loc: &str) -> Details {
     Details {
-        verb: crate::open::action(path, loc),
+        verb: crate::desktop::open::action(path, loc),
         size: std::fs::metadata(path).ok().map(|m| m.len()),
         facts: extract::facts(path),
     }

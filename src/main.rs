@@ -9,23 +9,9 @@
 //! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
 
 mod config;
-mod embed;
-mod eval;
-mod extract;
-mod indexer;
-mod launcher;
-mod menu;
-mod notice;
-mod open;
-mod outputs;
-mod power;
-mod preview;
-mod schedule;
-mod settings;
-mod shortcut;
-mod store;
-mod theme;
-mod tray;
+mod desktop;
+mod index;
+mod ui;
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -36,10 +22,14 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 
-use embed::Embedder;
-use indexer::Control;
-use power::Mode;
-use store::{Hit, Quick, Store};
+use config::power::{self, Mode};
+use config::schedule;
+use desktop::{shortcut, tray};
+use index::embed::{self, Embedder};
+use index::indexer::{self, Control};
+use index::store::{Hit, Quick, Store};
+use index::{eval, extract};
+use ui::{launcher, menu, settings_window, theme};
 
 const RESULTS: usize = 40;
 /// Window app id, `.desktop` file and icon name, and the portal's app id.
@@ -378,7 +368,7 @@ fn gui(req: Option<Cmd>) -> Result<()> {
             theme::init(cx);
             launcher::init(cx);
             menu::init(cx);
-            settings::init(cx);
+            settings_window::init(cx);
             if let Some(cmd) = req {
                 handle(core.clone(), cmd, cx);
             }

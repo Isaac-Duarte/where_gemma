@@ -6,11 +6,11 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 
 use crate::config::Effort;
-use crate::indexer::Status;
-use crate::menu::{effort_label, effort_text};
-use crate::power::Mode;
-use crate::schedule;
-use crate::settings::{GENERAL_TAB, INDEXING_TAB};
+use crate::config::power::Mode;
+use crate::config::schedule;
+use crate::index::indexer::Status;
+use crate::ui::menu::{effort_label, effort_text};
+use crate::ui::settings_window::{GENERAL_TAB, INDEXING_TAB};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -313,8 +313,8 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::indexer::Scheduled;
-    use crate::power::Power;
+    use crate::config::power::Power;
+    use crate::index::indexer::Scheduled;
 
     fn status(mode: Mode, done: usize, total: usize) -> Status {
         Status {

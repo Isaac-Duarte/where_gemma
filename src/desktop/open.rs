@@ -8,8 +8,8 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
 
-use crate::embed::Modality;
-use crate::extract;
+use crate::index::embed::Modality;
+use crate::index::extract;
 
 /// Where a hit is in its file, as numbers parsed from the untrusted `loc`.
 #[derive(Debug, Clone, Copy, PartialEq)]

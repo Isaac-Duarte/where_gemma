@@ -6,7 +6,8 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 
-use crate::{Core, indexer};
+use crate::Core;
+use crate::index::indexer;
 
 pub fn run(dir: &Path) -> Result<()> {
     let corpus = dir.join("corpus").canonicalize().context("DIR/corpus")?;

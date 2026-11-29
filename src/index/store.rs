@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 use rusqlite::{Connection, Statement, params};
 
-use crate::embed::DIMS;
-use crate::extract::{self, Piece};
+use crate::index::embed::DIMS;
+use crate::index::extract::{self, Piece};
 
 /// Matryoshka prefix kept in RAM for the shortlist.
 const SHORT: usize = 256;

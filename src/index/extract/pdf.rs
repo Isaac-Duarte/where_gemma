@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{Piece, chunk, media_piece, thumbs_dir};
-use crate::embed::{self, Modality, Part};
+use crate::index::embed::{self, Modality, Part};
 
 const MAX_PAGE_IMAGES: usize = 200;
 

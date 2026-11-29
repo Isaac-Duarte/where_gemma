@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures_lite::StreamExt as _;
 
-use crate::indexer::Control;
+use crate::index::indexer::Control;
 
 /// The battery settings.
 #[derive(Clone, Copy, Debug, PartialEq)]

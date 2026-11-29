@@ -17,11 +17,15 @@ use gpui_kit::component::{Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::Core;
+use crate::config::schedule;
 use crate::config::{self, Effort, Field, Row, Settings, ThemeChoice};
-use crate::menu::{effort_label, effort_text};
-use crate::store::Store;
-use crate::theme::{self, Palette, RADIUS_ROW, palette};
-use crate::{Core, embed, notice, open, outputs, schedule, tray};
+use crate::desktop::{open, outputs, tray};
+use crate::index::embed;
+use crate::index::store::Store;
+use crate::ui::menu::{effort_label, effort_text};
+use crate::ui::notice;
+use crate::ui::theme::{self, Palette, RADIUS_ROW, palette};
 
 actions!(settings_window, [NextTab, PrevTab, MoveUp, MoveDown]);
 const CONTEXT: &str = "Settings";
@@ -1176,7 +1180,7 @@ impl View {
     }
 
     fn shortcut(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let key = crate::shortcut::bound();
+        let key = crate::desktop::shortcut::bound();
         let hint = match key {
             Some(_) => "KDE keeps the global shortcut that opens the search.",
             None => "No shortcut is set. Give where-gemma one in System Settings.",

@@ -15,14 +15,16 @@ use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOpti
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::Core;
+use crate::config::power::Mode;
 use crate::config::{self, Settings};
-use crate::embed::{self, Unavailable};
-use crate::notice::{Click, Notice, Tone, notice};
-use crate::power::Mode;
-use crate::preview::{self, Details, Source, file_name, tilde};
-use crate::store::{Hit, Quick};
-use crate::theme::{self, Palette, RADIUS, RADIUS_ROW, palette};
-use crate::{Core, settings, tray};
+use crate::desktop::tray;
+use crate::index::embed::{self, Unavailable};
+use crate::index::store::{Hit, Quick};
+use crate::ui::notice::{Click, Notice, Tone, notice};
+use crate::ui::preview::{self, Details, Source, file_name, tilde};
+use crate::ui::settings_window;
+use crate::ui::theme::{self, Palette, RADIUS, RADIUS_ROW, palette};
 
 actions!(
     launcher,
@@ -807,9 +809,9 @@ impl Launcher {
         let (path, loc) = (hit.path.clone(), hit.loc.clone());
         let task = cx.background_executor().spawn(async move {
             if reveal {
-                crate::open::reveal(&path)
+                crate::desktop::open::reveal(&path)
             } else {
-                crate::open::open(&path, &loc)
+                crate::desktop::open::open(&path, &loc)
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -862,7 +864,7 @@ impl Launcher {
             };
             eprintln!("where-gemma: model not changed: {error:#}");
             // The settings window shows the model and says what is wrong with it.
-            cx.update(|cx| settings::show(core, cx));
+            cx.update(|cx| settings_window::show(core, cx));
         })
         .detach();
     }
@@ -932,7 +934,7 @@ impl Launcher {
             let (path, loc) = key.clone();
             let edge = (PICTURE * window.scale_factor()).ceil() as u32;
             let image = cx.background_executor().spawn(async move {
-                let file = crate::extract::preview_image(&path, &loc)?;
+                let file = crate::index::extract::preview_image(&path, &loc)?;
                 preview::thumbnail(&file, edge)
             });
             let key = key.clone();
@@ -1102,7 +1104,7 @@ impl Launcher {
                 }
                 Click::Settings(tab) => {
                     close(window, cx);
-                    settings::show_tab(this.core.clone(), tab, cx);
+                    settings_window::show_tab(this.core.clone(), tab, cx);
                 }
             }))
     }
@@ -1340,7 +1342,7 @@ impl Launcher {
             _ if unread == 0 && !held => Some(step("Check folders").on_click(cx.listener(
                 |this, _, window, cx| {
                     close(window, cx);
-                    settings::show(this.core.clone(), cx);
+                    settings_window::show(this.core.clone(), cx);
                 },
             ))),
             scope => {
@@ -1544,7 +1546,7 @@ impl Launcher {
             .child(div().text_size(px(13.)).text_color(p.ink2).child(format!(
                 "You can search already; results fill in as files are read. Everything stays on \
                  this computer.{}",
-                crate::shortcut::bound()
+                crate::desktop::shortcut::bound()
                     .map(|key| format!(" {key} opens this from anywhere."))
                     .unwrap_or_default(),
             )))
@@ -1557,7 +1559,7 @@ impl Launcher {
                             .label("Choose folders…")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 close(window, cx);
-                                settings::show(this.core.clone(), cx);
+                                settings_window::show(this.core.clone(), cx);
                             })),
                     )
                     .child(
@@ -1697,7 +1699,7 @@ impl Render for Launcher {
 mod tests {
     // Not `super::*`: the gpui glob would shadow `#[test]`.
     use super::{Found, Quick, bands, code_prefix, reselect, without_model};
-    use crate::store::Hit;
+    use crate::index::store::Hit;
     use std::path::Path;
 
     fn hit(path: &str) -> Hit {

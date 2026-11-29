@@ -5,7 +5,7 @@ use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use crate::embed::{self, Modality, Part};
+use crate::index::embed::{self, Modality, Part};
 
 mod mail;
 mod markup;

@@ -15,12 +15,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
 
+use crate::Core;
+use crate::config::power::Mode;
+use crate::config::schedule;
 use crate::config::{self, Effort};
-use crate::notice::{self, Header, Tone};
-use crate::outputs::{self, Output};
-use crate::power::Mode;
-use crate::theme::{self, Palette, palette};
-use crate::{Core, launcher, schedule, settings, shortcut, tray};
+use crate::desktop::outputs::{self, Output};
+use crate::desktop::{shortcut, tray};
+use crate::ui::notice::{self, Header, Tone};
+use crate::ui::theme::{self, Palette, palette};
+use crate::ui::{launcher, settings_window};
 
 actions!(tray_menu, [NextRow, PrevRow, Left, Right, Close]);
 const CONTEXT: &str = "TrayMenu";
@@ -529,7 +532,7 @@ impl Render for Menu {
             .child(self.row(SETTINGS, "Settings…", p).on_click(cx.listener(
                 |this, _, window, cx| {
                     window.remove_window();
-                    settings::show(this.core.clone(), cx);
+                    settings_window::show(this.core.clone(), cx);
                 },
             )))
             .child(

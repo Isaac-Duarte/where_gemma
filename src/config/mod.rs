@@ -12,8 +12,11 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Table};
 
-use crate::power::Limits;
-use crate::schedule::{self, Block};
+pub mod power;
+pub mod schedule;
+
+use power::Limits;
+use schedule::Block;
 
 const HEADER: &str = "\
 # where-gemma settings, also in the tray menu's Settings window. Hand edits apply on restart:
@@ -92,7 +95,7 @@ impl Effort {
     pub fn batch(self) -> usize {
         match self {
             Self::Low => 16,
-            _ => crate::embed::MAX_BATCH,
+            _ => crate::index::embed::MAX_BATCH,
         }
     }
 }

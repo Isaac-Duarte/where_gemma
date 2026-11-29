@@ -88,11 +88,11 @@ pub fn palette(cx: &App) -> Palette {
 /// Loads the fonts and puts the configured theme on. After `gpui_kit::init`.
 pub fn init(cx: &mut App) {
     let fonts: [&[u8]; 5] = [
-        include_bytes!("../assets/fonts/IBMPlexSans-Regular.otf"),
-        include_bytes!("../assets/fonts/IBMPlexSans-Medium.otf"),
-        include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.otf"),
-        include_bytes!("../assets/fonts/IBMPlexMono-Regular.otf"),
-        include_bytes!("../assets/fonts/IBMPlexMono-Medium.otf"),
+        include_bytes!("../../assets/fonts/IBMPlexSans-Regular.otf"),
+        include_bytes!("../../assets/fonts/IBMPlexSans-Medium.otf"),
+        include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.otf"),
+        include_bytes!("../../assets/fonts/IBMPlexMono-Regular.otf"),
+        include_bytes!("../../assets/fonts/IBMPlexMono-Medium.otf"),
     ];
     if let Err(e) = cx
         .text_system()

@@ -12,12 +12,12 @@ use anyhow::Result;
 use notify::{EventKindMask, RecursiveMode, Watcher as _};
 use rusqlite::Connection;
 
+use crate::config::power::{self, Limits, Mode, Power};
+use crate::config::schedule::{self, Block};
 use crate::config::{self, Effort};
-use crate::embed::{self, Embedder, Part, Unavailable};
-use crate::extract::{self, Piece};
-use crate::power::{self, Limits, Mode, Power};
-use crate::schedule::{self, Block};
-use crate::store::{Stamp, Store};
+use crate::index::embed::{self, Embedder, Part, Unavailable};
+use crate::index::extract::{self, Piece};
+use crate::index::store::{Stamp, Store};
 
 /// A file event, or `None` when the mode changed.
 type Msg = Option<notify::Result<notify::Event>>;
