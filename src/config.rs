@@ -1,5 +1,5 @@
 //! `~/.config/where-gemma/config.toml`: the folders to index, extra exclusions, the model path,
-//! the indexing effort, the battery settings. Read at startup and when the settings window saves;
+//! the indexing effort, the battery settings, the schedule. Read at startup and when the settings window saves;
 //! hand edits apply on the next start.
 
 use std::io::Read as _;
@@ -10,9 +10,10 @@ use std::time::Duration;
 use anyhow::Context as _;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
-use toml_edit::DocumentMut;
+use toml_edit::{DocumentMut, Item, Table};
 
 use crate::power::Limits;
+use crate::schedule::{self, Block};
 
 const HEADER: &str = "\
 # where-gemma settings, also in the tray menu's Settings window. Hand edits apply on restart:
@@ -28,7 +29,25 @@ const HEADER: &str = "\
 #          light below the first and stops below the second.
 # plugged_in_only: true indexes nothing while on battery (default false). Searching still works.
 #          Also in the tray menu.
+# [[schedule]]: daily blocks, local time, that set the effort or switch indexing off; outside
+#          them `effort` applies. They may cross midnight, and the first match wins. Put them at
+#          the end of the file, below every setting:
+#
+# [[schedule]]
+# from = \"22:00\"
+# to = \"08:00\"
+# effort = \"high\"   # \"off\", \"low\", \"medium\" or \"high\"
 ";
+
+/// The keys a `[[schedule]]` block above them would take in.
+const TOP_KEYS: [&str; 6] = [
+    "folders",
+    "exclude",
+    "model",
+    "battery_full_above",
+    "battery_pause_below",
+    "plugged_in_only",
+];
 
 /// The longest single rest, however long the batch took.
 const MAX_REST: Duration = Duration::from_secs(60);
@@ -76,6 +95,63 @@ impl Effort {
     }
 }
 
+/// One `[[schedule]]` block as the settings window shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    /// Which `[[schedule]]` table of the file; `None` for one not saved yet.
+    pub at: Option<usize>,
+    pub from: String,
+    pub to: String,
+    /// `None` is off.
+    pub effort: Option<Effort>,
+}
+
+impl Row {
+    /// An error if the times don't make a block.
+    pub fn block(&self) -> anyhow::Result<Block> {
+        let minutes = |time: &str| {
+            schedule::minutes(time.trim())
+                .with_context(|| format!("{time:?} isn't a time like 22:00"))
+        };
+        let (from, to) = (minutes(&self.from)?, minutes(&self.to)?);
+        anyhow::ensure!(from != to, "a block from {0} to {0} is empty", self.from);
+        Ok(Block {
+            from,
+            to,
+            effort: self.effort,
+        })
+    }
+
+    /// The `effort` the file writes.
+    fn level(&self) -> &'static str {
+        self.effort.map_or("off", Effort::name)
+    }
+
+    fn read(at: usize, block: &toml::Value) -> anyhow::Result<Self> {
+        // TOML 1.1 reads an unquoted 22:00 as a time, not a string.
+        let field = |key| {
+            let v = block.get(key).with_context(|| format!("no `{key}`"))?;
+            anyhow::Ok(v.as_str().map_or_else(|| v.to_string(), |s| s.to_string()))
+        };
+        let level = field("effort")?;
+        let named = |e: &Effort| level.eq_ignore_ascii_case(e.name());
+        let effort = Effort::ALL.into_iter().find(named);
+        anyhow::ensure!(
+            effort.is_some() || level.eq_ignore_ascii_case("off"),
+            "effort = {level:?} isn't \"off\", \"low\", \"medium\" or \"high\""
+        );
+        let mut row = Self {
+            at: Some(at),
+            from: field("from")?,
+            to: field("to")?,
+            effort,
+        };
+        let block = row.block()?;
+        (row.from, row.to) = (schedule::hhmm(block.from), schedule::hhmm(block.to));
+        Ok(row)
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -93,6 +169,8 @@ pub struct Config {
     battery_pause_below: Option<toml::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plugged_in_only: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule: Option<toml::Value>,
     #[serde(skip)]
     home: PathBuf,
     #[serde(skip)]
@@ -181,6 +259,28 @@ impl Config {
         }
     }
 
+    /// The schedule blocks that make sense, first match first.
+    pub fn schedule(&self) -> Vec<Block> {
+        self.rows().iter().filter_map(|r| r.block().ok()).collect()
+    }
+
+    /// The `[[schedule]]` blocks; one that makes no sense is reported and skipped.
+    fn rows(&self) -> Vec<Row> {
+        let Some(v) = &self.schedule else {
+            return Vec::new();
+        };
+        let Some(blocks) = v.as_array() else {
+            eprintln!("where-gemma: schedule isn't a list of [[schedule]] blocks; ignoring it");
+            return Vec::new();
+        };
+        let read = |(i, block)| {
+            Row::read(i, block)
+                .map_err(|e| eprintln!("where-gemma: skipping schedule block {}: {e:#}", i + 1))
+                .ok()
+        };
+        blocks.iter().enumerate().filter_map(read).collect()
+    }
+
     /// `WHERE_GEMMA_MODEL`, else `model`, else the GGUF in the data dir.
     pub fn model(&self, data: &Path) -> PathBuf {
         std::env::var_os("WHERE_GEMMA_MODEL")
@@ -227,12 +327,21 @@ impl Config {
 fn load(dir: &Path, home: &Path) -> Config {
     let file = dir.join("config.toml");
     let mut cfg = match std::fs::read_to_string(&file) {
-        Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-            eprintln!("where-gemma: {}: {e}; using defaults", file.display());
-            Config {
+        Ok(text) => from_text(&text).unwrap_or_else(|e| {
+            // A typo in a block (`effort = off`) mustn't cost the folders above it.
+            let above = text
+                .split_once("\n[[schedule]]")
+                .and_then(|(above, _)| from_text(above).ok())
+                .filter(|c| !c.folders.is_empty());
+            let instead = match above {
+                Some(_) => "ignoring the schedule",
+                None => "using defaults",
+            };
+            eprintln!("where-gemma: {}: {e}; {instead}", file.display());
+            above.unwrap_or_else(|| Config {
                 folders: default_folders(home),
                 ..Default::default()
-            }
+            })
         }),
         Err(_) => {
             let folders = std::fs::read_to_string(dir.join("folders"))
@@ -266,6 +375,24 @@ fn load(dir: &Path, home: &Path) -> Config {
     cfg
 }
 
+/// `text` as a `Config`. A `[[schedule]]` block takes in the keys under it, so settings below one
+/// pasted above them are lifted back out rather than lost, folders and all.
+fn from_text(text: &str) -> Result<Config, toml::de::Error> {
+    let mut table: toml::Table = toml::from_str(text)?;
+    let mut stray = Vec::new();
+    let blocks = table.get_mut("schedule").and_then(|s| s.as_array_mut());
+    for block in blocks.into_iter().flatten() {
+        if let Some(block) = block.as_table_mut() {
+            stray.extend(TOP_KEYS.iter().filter_map(|&k| block.remove_entry(k)));
+        }
+    }
+    for (key, value) in stray {
+        eprintln!("where-gemma: `{key}` is inside a [[schedule]] block; move the block below it");
+        table.entry(key).or_insert(value);
+    }
+    table.try_into()
+}
+
 /// Written whole to a temp file, then renamed over the old one.
 fn save(cfg: &Config, file: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))?;
@@ -286,6 +413,7 @@ pub struct Settings {
     pub full_above: u8,
     pub pause_below: u8,
     pub plugged_in_only: bool,
+    pub schedule: Vec<Row>,
 }
 
 /// The settings in the file as it is on disk now. An error if it doesn't parse, so that a broken
@@ -295,13 +423,14 @@ pub fn read() -> anyhow::Result<Settings> {
 }
 
 fn parse(text: &str) -> anyhow::Result<Settings> {
-    let config: Config = toml::from_str(text)?;
+    let config = from_text(text)?;
     let limits = config.limits();
     Ok(Settings {
         effort: config.effort(),
         full_above: limits.full_above as u8,
         pause_below: limits.pause_below as u8,
         plugged_in_only: limits.plugged_in_only,
+        schedule: config.rows(),
         model: config.model.unwrap_or_default(),
         folders: config.folders,
         exclude: config.exclude,
@@ -322,6 +451,10 @@ pub fn check(old: &Settings, new: &Settings) -> anyhow::Result<()> {
         new.pause_below < new.full_above && new.full_above <= 100,
         "the pause level must be below the full-speed level (at most 100%)"
     );
+    for (i, row) in new.schedule.iter().enumerate() {
+        row.block()
+            .with_context(|| format!("schedule block {}", i + 1))?;
+    }
     let mut patterns = GitignoreBuilder::new("/");
     for p in &new.exclude {
         patterns
@@ -403,14 +536,58 @@ fn change(doc: &mut DocumentMut, old: &Settings, new: &Settings) {
     if new.plugged_in_only != old.plugged_in_only {
         set(doc, "plugged_in_only", new.plugged_in_only.into());
     }
+    if new.schedule != old.schedule {
+        set_schedule(doc, &old.schedule, &new.schedule);
+    }
 }
 
-/// Sets a top-level `key`, keeping the comment beside its old value.
-fn set(doc: &mut DocumentMut, key: &str, mut value: toml_edit::Value) {
-    if let Some(old) = doc.get(key).and_then(|i| i.as_value()) {
+/// Edits, removes and adds `[[schedule]]` tables as the rows went from `old` to `new`. Blocks the
+/// window doesn't show (bad ones), and any changed by hand meanwhile, stay as they are.
+fn set_schedule(doc: &mut DocumentMut, old: &[Row], new: &[Row]) {
+    let disk = parse(&doc.to_string()).map_or_else(|_| Vec::new(), |s| s.schedule);
+    let item = doc.entry("schedule").or_insert(Item::None);
+    let mut tables = std::mem::take(item)
+        .into_array_of_tables()
+        .unwrap_or_default();
+    // Back to front, so removing one doesn't move those still to be visited.
+    for was in old.iter().rev().filter(|r| disk.contains(r)) {
+        let Some(at) = was.at else { continue };
+        let Some(now) = new.iter().find(|r| r.at == was.at) else {
+            tables.remove(at);
+            continue;
+        };
+        if let Some(table) = tables.get_mut(at) {
+            set_block(table, Some(was), now);
+        }
+    }
+    for row in new.iter().filter(|r| r.at.is_none()) {
+        let mut table = Table::new();
+        set_block(&mut table, None, row);
+        tables.push(table);
+    }
+    *item = Item::ArrayOfTables(tables);
+}
+
+/// Writes the keys of `row` that differ from `was`.
+fn set_block(table: &mut Table, was: Option<&Row>, row: &Row) {
+    let Ok(block) = row.block() else { return };
+    if was.is_none_or(|w| w.from != row.from) {
+        set(table, "from", schedule::hhmm(block.from).into());
+    }
+    if was.is_none_or(|w| w.to != row.to) {
+        set(table, "to", schedule::hhmm(block.to).into());
+    }
+    if was.is_none_or(|w| w.effort != row.effort) {
+        set(table, "effort", row.level().into());
+    }
+}
+
+/// Sets a `key`, keeping the comment beside its old value.
+fn set(table: &mut Table, key: &str, mut value: toml_edit::Value) {
+    if let Some(old) = table.get(key).and_then(|i| i.as_value()) {
         *value.decor_mut() = old.decor().clone();
     }
-    doc[key] = toml_edit::Item::Value(value);
+    table[key] = Item::Value(value);
 }
 
 /// Like `set`, but takes out and adds only what changed from `old` to `new`, in place: an entry
@@ -580,5 +757,92 @@ mod tests {
         new.model = old.model.clone();
         new.exclude = vec!["a{".into()];
         assert!(check(&old, &new).is_err());
+    }
+
+    #[test]
+    fn bad_schedule_blocks_cost_neither_the_file_nor_their_neighbors() {
+        use Effort::{High, Low};
+        let mine = "folders = [\"/srv\"]\n\
+            \n[[schedule]] # nights\nfrom = 22:00\nto = \"8:00\"\neffort = \"High\" # go\n\
+            \n[[schedule]]\nfrom = \"9:00\"\nto = \"9:00\"\neffort = \"low\"\n\
+            \n[[schedule]]\nfrom = \"12:00\"\nto = \"13:00\"\neffort = \"off\"\n";
+        let old = parse(mine).unwrap();
+        assert_eq!(old.folders, ["/srv"]);
+        let row = |at, from: &str, to: &str, effort| Row {
+            at,
+            from: from.into(),
+            to: to.into(),
+            effort,
+        };
+        assert_eq!(
+            old.schedule,
+            [
+                row(Some(0), "22:00", "08:00", Some(High)),
+                row(Some(2), "12:00", "13:00", None),
+            ]
+        );
+
+        // The window edits one, removes one and adds one; the bad block and comments stay, and a
+        // setting added meanwhile goes above the tables.
+        let mut new = old.clone();
+        new.schedule[0].effort = Some(Low);
+        new.schedule.remove(1);
+        new.schedule.push(row(None, "18:00", "19:30", None));
+        new.plugged_in_only = true;
+        let mut doc: DocumentMut = mine.parse().unwrap();
+        change(&mut doc, &old, &new);
+        let text = doc.to_string();
+        for kept in [
+            "[[schedule]] # nights\nfrom = 22:00\n",
+            "effort = \"low\" # go\n",
+            "to = \"9:00\"\n",
+        ] {
+            assert!(text.contains(kept), "{kept:?} in {text}");
+        }
+        let saved = parse(&text).unwrap();
+        assert_eq!((saved.folders.len(), saved.plugged_in_only), (1, true));
+        let times = |s: &Settings| {
+            let row = |r: &Row| (r.from.clone(), r.effort);
+            s.schedule.iter().map(row).collect::<Vec<_>>()
+        };
+        assert_eq!(times(&saved), times(&new));
+        assert!(check(&old, &new).is_ok());
+        new.schedule[0].to = "late".into();
+        assert!(check(&old, &new).is_err());
+
+        // The tray's saver puts a new key above the tables, and leaves their `effort` alone.
+        let mut doc: DocumentMut = mine.parse().unwrap();
+        set(&mut doc, "effort", "medium".into());
+        let text = doc.to_string();
+        assert!(
+            text.find("effort = \"medium\"") < text.find("[[schedule]]"),
+            "{text}"
+        );
+        assert!(text.contains("effort = \"High\" # go"), "{text}");
+
+        // A block pasted above the settings doesn't take them with it.
+        let above = "[[schedule]]\nfrom = \"1:00\"\nto = \"2:00\"\neffort = \"off\"\n\nfolders = [\"/srv\"]\n";
+        let cfg = from_text(above).unwrap();
+        assert_eq!((cfg.folders.len(), cfg.schedule().len()), (1, 1));
+
+        // Nor does a syntax error in one, at the next start.
+        let dir = std::env::temp_dir().join(format!("wg-schedule-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = mine.replace("\"off\"", "off");
+        std::fs::write(dir.join("config.toml"), broken).unwrap();
+        let cfg = load(&dir, Path::new("/home/u"));
+        assert_eq!(
+            (cfg.folders.clone(), cfg.schedule().len()),
+            (vec!["/srv".to_string()], 0)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The commented example in the header is a block once uncommented.
+        let example: String = HEADER
+            .split_once("#\n# [[schedule]]")
+            .map(|(_, rest)| format!("[[schedule]]{rest}"))
+            .unwrap()
+            .replace("\n# ", "\n");
+        assert_eq!(from_text(&example).unwrap().schedule().len(), 1);
     }
 }

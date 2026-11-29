@@ -65,7 +65,7 @@ file; without it the shortcut is skipped and logged, and you can bind the `where
 yourself as before.
 
 **Tray:** the tooltip shows the indexing state (Full / Light on battery / Paused on battery /
-Paused until plugged in / Paused, and progress with the time left). A left-click opens the
+Paused until plugged in / Off until 18:00 (schedule) / Paused, and progress with the time left). A left-click opens the
 launcher; a right-click opens the app's own menu under the icon: that state (with a progress ring),
 Search, Pause/Resume indexing, Effort (Low / Medium / High), Only when plugged in, Settings… and
 Quit. `↑/↓` or `Tab` move, `Enter` picks; `Esc`, a click elsewhere off the bar or a second
@@ -73,7 +73,7 @@ right-click closes it. The icon stays Active: bars like Waybar hide Passive item
 would leave no way to pause or quit.
 
 **Settings:** the tray menu's **Settings…** opens a window for the folders, exclusions, effort,
-battery settings, model and shortcut. Nothing changes until **Apply**, which takes effect at once
+battery settings, schedule, model and shortcut. Nothing changes until **Apply**, which takes effect at once
 (the model at the next start). A removed folder or a new exclusion leaves the index right away, so
 adding it back means indexing it again. Apply rewrites only the lines you changed in
 `~/.config/where-gemma/config.toml` (an old `folders` file is migrated once):
@@ -86,6 +86,11 @@ effort = "medium"                          # low, medium (default) or high
 battery_full_above = 80                    # percent: on battery, indexing is light below this
 battery_pause_below = 20                   # percent: on battery, indexing stops below this
 plugged_in_only = false                    # true: index nothing while on battery
+
+[[schedule]]                               # any number, below every setting above
+from = "22:00"                             # local time, every day; may cross midnight
+to = "08:00"
+effort = "high"                            # off, low, medium or high
 ```
 
 Hand edits apply on restart: `systemctl --user restart where-gemma`.
@@ -98,6 +103,14 @@ menu, which applies at once, or in Settings.
 **Only when plugged in** (`plugged_in_only`, off by default; a switch in the tray menu and in
 Settings) indexes nothing at all on battery. Files changed meanwhile are picked up on AC, and
 searching works either way.
+
+The **schedule** sets the effort, or turns indexing off, by time of day; outside its blocks
+`effort` applies, and where blocks overlap the first one wins. Edit it in Settings (one line per
+block) or as `[[schedule]]` tables at the end of the file. A block that makes no sense is reported
+and skipped. During a block, picking an effort in the tray, or Resume during an off block, wins
+until that block ends (and isn't saved). A schedule never makes indexing run when Pause or the
+battery says no, `where-gemma index` ignores it, and searching is never affected. After a suspend,
+a block that started or ended meanwhile takes effect within a minute.
 
 ## Use
 

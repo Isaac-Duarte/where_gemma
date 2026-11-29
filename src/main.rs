@@ -18,6 +18,7 @@ mod menu;
 mod open;
 mod outputs;
 mod power;
+mod schedule;
 mod settings;
 mod shortcut;
 mod store;
@@ -109,6 +110,10 @@ impl Core {
             Mode::Light => "Light (power saver)".into(),
             Mode::LowPaused => format!("Paused on battery ({:.0}%)", s.power.percent),
             Mode::Unplugged => format!("Paused until plugged in ({:.0}%)", s.power.percent),
+            Mode::ScheduledOff => {
+                let until = s.scheduled.map(|b| schedule::clock(b.until));
+                format!("Off until {} (schedule)", until.unwrap_or_default())
+            }
             Mode::UserPaused => "Paused".into(),
         };
         if s.done < s.total {
@@ -124,6 +129,19 @@ impl Core {
             line
         } else {
             format!("{mode} · {} passages", self.store.chunk_count())
+        }
+    }
+
+    /// What the schedule is doing, where the status line doesn't say.
+    pub fn schedule_note(&self) -> Option<String> {
+        let s = self.control.status();
+        let block = s.scheduled?;
+        let until = schedule::clock(block.until);
+        match block.effort {
+            _ if block.overridden => Some(format!("Schedule overridden until {until}")),
+            Some(effort) => Some(format!("Schedule: {} effort until {until}", effort.name())),
+            None if s.mode != Mode::ScheduledOff => Some(format!("Schedule: off until {until}")),
+            None => None,
         }
     }
 
@@ -298,6 +316,8 @@ fn gui(req: Option<Cmd>) -> Result<()> {
     let core = Arc::new(Core::open(&data_dir().join("index.db"))?);
     core.control.set_effort(config::get().effort());
     core.control.set_limits(config::get().limits());
+    core.control.set_schedule(config::get().schedule());
+    indexer::keep_time(core.control.clone());
     power::watch(core.control.clone());
     indexer::start(
         core.store.clone(),

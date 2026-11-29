@@ -1,5 +1,5 @@
-//! The settings window: folders and exclusions, indexing effort and battery limits, the model
-//! and the shortcut. Nothing is written until Apply: dropping a folder drops it from the index,
+//! The settings window: folders and exclusions, indexing effort, battery settings and schedule,
+//! the model and the shortcut. Nothing is written until Apply: dropping a folder drops it from the index,
 //! and indexing it again costs GPU hours.
 
 use std::sync::Arc;
@@ -14,9 +14,39 @@ use gpui_kit::component::{Disableable as _, IconName, Sizable as _, h_flex, v_fl
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::config::{self, Settings};
+use crate::config::{self, Effort, Row, Settings};
 use crate::launcher::{hairline, muted, text};
 use crate::{Core, menu, open, outputs, tray};
+
+/// A schedule block being edited.
+struct BlockRow {
+    /// As in `Row`.
+    at: Option<usize>,
+    from: Entity<InputState>,
+    to: Entity<InputState>,
+    effort: Option<Effort>,
+    _subs: [Subscription; 2],
+}
+
+impl BlockRow {
+    fn new(row: &Row, window: &mut Window, cx: &mut Context<View>) -> Self {
+        let [from, to] = [&row.from, &row.to].map(|time| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("22:00")
+                    .default_value(time.clone())
+            })
+        });
+        let _subs = [&from, &to].map(|input| cx.observe(input, |_, _, cx| cx.notify()));
+        Self {
+            at: row.at,
+            from,
+            to,
+            effort: row.effort,
+            _subs,
+        }
+    }
+}
 
 struct OpenSettings(AnyWindowHandle);
 impl Global for OpenSettings {}
@@ -70,6 +100,7 @@ struct View {
     model: Entity<InputState>,
     full_above: Entity<InputState>,
     pause_below: Entity<InputState>,
+    blocks: Vec<BlockRow>,
     /// What Apply or a button had to say, and whether it is an error.
     note: Option<(String, bool)>,
     _subs: [Subscription; 5],
@@ -104,8 +135,14 @@ impl View {
         // Typing changes whether there is anything to apply.
         let [a, b, c, d] = [&pattern, &model, &full_above, &pause_below]
             .map(|input| cx.observe(input, |_, _, cx| cx.notify()));
+        let blocks = draft
+            .schedule
+            .iter()
+            .map(|row| BlockRow::new(row, window, cx))
+            .collect();
         Self {
             core,
+            blocks,
             saved,
             draft,
             pattern,
@@ -124,8 +161,81 @@ impl View {
             model: self.model.read(cx).value().trim().to_string(),
             full_above: percent(&self.full_above)?,
             pause_below: percent(&self.pause_below)?,
+            schedule: self.blocks.iter().map(|b| self.row(b, cx)).collect(),
             ..self.draft.clone()
         })
+    }
+
+    fn row(&self, block: &BlockRow, cx: &App) -> Row {
+        let time = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        Row {
+            at: block.at,
+            from: time(&block.from),
+            to: time(&block.to),
+            effort: block.effort,
+        }
+    }
+
+    /// The schedule editor: a line per block, then Add.
+    fn schedule(&self, cx: &mut Context<Self>) -> Div {
+        let levels = || {
+            let efforts = Effort::ALL.map(|e| (Some(e), menu::effort_label(e)));
+            [(None, "Off")].into_iter().chain(efforts)
+        };
+        let time = |input: &Entity<InputState>, label: &'static str| {
+            div()
+                .w(px(64.))
+                .child(Input::new(input).small().aria_label(label))
+        };
+        let mut list = v_flex().gap_2();
+        for (i, block) in self.blocks.iter().enumerate() {
+            let pick = cx.listener(move |this, &effort: &Option<Effort>, _, cx| {
+                this.blocks[i].effort = effort;
+                cx.notify();
+            });
+            list = list.child(
+                h_flex()
+                    .id(("block", i))
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(time(&block.from, "From"))
+                    .child("to")
+                    .child(time(&block.to, "To"))
+                    .child(div().flex_1())
+                    .child(menu::segmented("level", levels(), Some(block.effort), pick))
+                    .child(
+                        Button::new("remove-block")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .accessibility_label("Remove block")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.blocks.remove(i);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        list.child(
+            h_flex().child(
+                Button::new("add-block")
+                    .outline()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label("Add block")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let night = Row {
+                            at: None,
+                            from: "22:00".into(),
+                            to: "08:00".into(),
+                            effort: None,
+                        };
+                        this.blocks.push(BlockRow::new(&night, window, cx));
+                        cx.notify();
+                    })),
+            ),
+        )
     }
 
     fn add_pattern(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -185,11 +295,18 @@ impl View {
                 let config = config::get();
                 self.core.control.set_effort(config.effort());
                 self.core.control.set_limits(config.limits());
+                self.core.control.set_schedule(config.schedule());
                 if new.folders != old.folders || new.exclude != old.exclude {
                     self.core.control.reload();
                 }
                 tray::refresh();
                 let model = new.model != old.model;
+                // Saved blocks have new places in the file.
+                self.blocks = new
+                    .schedule
+                    .iter()
+                    .map(|row| BlockRow::new(row, window, cx))
+                    .collect();
                 self.draft = new.clone();
                 self.saved = Ok(new);
                 let note = if model {
@@ -345,7 +462,7 @@ impl View {
                  Searches are never slowed.",
             )
             .child(row("Effort").child(menu::effort_buttons(
-                self.draft.effort,
+                Some(self.draft.effort),
                 move |&effort, _, cx| {
                     view.update(cx, |this, cx| {
                         this.draft.effort = effort;
@@ -365,7 +482,13 @@ impl View {
                             cx.notify();
                         })),
                 ),
-            ),
+            )
+            .child(div().pt_2().child("Schedule"))
+            .child(div().text_xs().text_color(muted()).child(
+                "Daily blocks, in local time, that set the effort or turn indexing off. Outside \
+                 them the effort above applies; where blocks overlap, the first one wins.",
+            ))
+            .child(self.schedule(cx)),
             section(
                 "Model",
                 "An EmbeddingGemma 2 GGUF. A change takes effect once where-gemma restarts.",

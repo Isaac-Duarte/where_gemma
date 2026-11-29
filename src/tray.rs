@@ -68,7 +68,7 @@ impl Item {
             String::new(),
             Vec::new(),
             "where-gemma".into(),
-            self.core.status_line(),
+            description(&self.core),
         )
     }
     #[zbus(property)]
@@ -85,6 +85,15 @@ impl Item {
 
     #[zbus(signal)]
     async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
+/// The tooltip's text: the status line, and what the schedule is doing.
+fn description(core: &Core) -> String {
+    let line = core.status_line();
+    match core.schedule_note() {
+        Some(note) => format!("{line}\n{note}"),
+        None => line,
+    }
 }
 
 /// Registers the tray, then keeps its status current.
@@ -119,7 +128,7 @@ async fn serve(core: Arc<Core>, tx: Sender<Cmd>) -> zbus::Result<()> {
         .await?;
     let emitter = SignalEmitter::new(&c, PATH)?;
     register(&c, &name).await;
-    let mut line = core.status_line();
+    let mut line = description(&core);
     loop {
         let s = core.control.status();
         let busy = s.done < s.total || !s.mode.runs();
@@ -146,7 +155,7 @@ async fn serve(core: Arc<Core>, tx: Sender<Cmd>) -> zbus::Result<()> {
             }
             Some(_) => {}
         }
-        let now = core.status_line();
+        let now = description(&core);
         if now != line {
             line = now;
             Item::new_tool_tip(&emitter).await?;

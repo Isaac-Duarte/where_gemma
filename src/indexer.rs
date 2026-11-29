@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use notify::{EventKindMask, RecursiveMode, Watcher as _};
@@ -16,6 +16,7 @@ use crate::config::{self, Effort};
 use crate::embed::{self, Embedder, Part, Unavailable};
 use crate::extract::{self, Piece};
 use crate::power::{self, Limits, Mode, Power};
+use crate::schedule::{self, Block};
 use crate::store::{Stamp, Store};
 
 /// A file event, or `None` when the mode changed.
@@ -52,8 +53,73 @@ struct State {
     power: Power,
     user_paused: bool,
     mode: Mode,
+    /// The effort outside the schedule.
     effort: Effort,
     limits: Limits,
+    schedule: Vec<Block>,
+    /// The block in force, as of the last look at the clock.
+    block: Option<Scheduled>,
+    over: Option<Override>,
+}
+
+/// The schedule block in force.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scheduled {
+    index: usize,
+    pub until: SystemTime,
+    /// The block's own level; `None` is off.
+    pub effort: Option<Effort>,
+    /// The user picked otherwise, until it ends.
+    pub overridden: bool,
+}
+
+/// What the user picked during a block.
+#[derive(Clone, Copy)]
+struct Override {
+    index: usize,
+    until: SystemTime,
+    /// `None` is the effort outside the schedule.
+    effort: Option<Effort>,
+}
+
+impl State {
+    /// Finds the block in force at `now` and drops an override that has run out.
+    fn settle(&mut self, now: SystemTime) {
+        let found = schedule::current(&self.schedule, schedule::minute_of_day(now));
+        self.over = self
+            .over
+            .filter(|o| now < o.until && found.is_some_and(|(i, _)| i == o.index));
+        self.block = found.map(|(index, end)| Scheduled {
+            index,
+            until: schedule::next_at(now, end),
+            effort: self.schedule[index].effort,
+            overridden: self.over.is_some(),
+        });
+    }
+
+    /// The effort to work at now.
+    fn effective(&self) -> Effort {
+        match self.over {
+            Some(o) => o.effort,
+            None => self.block.and_then(|b| b.effort),
+        }
+        .unwrap_or(self.effort)
+    }
+
+    /// The schedule says no indexing.
+    fn off(&self) -> bool {
+        self.over.is_none() && self.block.is_some_and(|b| b.effort.is_none())
+    }
+
+    /// Overrides the block in force, if any, until it ends.
+    fn override_block(&mut self, effort: Option<Effort>) -> bool {
+        self.over = self.block.map(|b| Override {
+            index: b.index,
+            until: b.until,
+            effort,
+        });
+        self.over.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +133,7 @@ pub struct Status {
     pub eta: Option<Duration>,
     /// Waiting to try the GPU again.
     pub waiting: bool,
+    pub scheduled: Option<Scheduled>,
 }
 
 impl Status {
@@ -139,6 +206,9 @@ impl Default for Control {
                 // Flat out until the config's is set: `eval` and the tests never rest.
                 effort: Effort::High,
                 limits: Limits::default(),
+                schedule: Vec::new(),
+                block: None,
+                over: None,
             }),
             tx,
             rx: Mutex::new(rx),
@@ -158,11 +228,18 @@ impl Control {
             total,
             eta: self.rate.lock().unwrap().left(done, total),
             waiting: self.waiting.load(Ordering::Relaxed),
+            scheduled: s.block,
         }
     }
 
+    /// Pauses, or resumes: during a scheduled off block, resuming overrides it until it ends.
     pub fn set_user_paused(&self, paused: bool) {
-        self.update(|s| s.user_paused = paused);
+        self.update(|s| {
+            s.user_paused = paused;
+            if !paused && s.off() {
+                s.override_block(None);
+            }
+        });
     }
 
     pub fn set_power(&self, power: Power) -> Mode {
@@ -191,16 +268,47 @@ impl Control {
         self.reload.load(Ordering::Relaxed)
     }
 
+    /// The effort to work at now: the schedule's, or the one outside it.
     pub fn effort(&self) -> Effort {
-        self.state.lock().unwrap().effort
+        self.state.lock().unwrap().effective()
     }
 
+    /// The effort to show as chosen; none while the schedule says off.
+    pub fn shown_effort(&self) -> Option<Effort> {
+        let s = self.state.lock().unwrap();
+        (!s.off()).then(|| s.effective())
+    }
+
+    /// The effort outside the schedule, as configured.
     pub fn set_effort(&self, effort: Effort) {
-        let was = std::mem::replace(&mut self.state.lock().unwrap().effort, effort);
-        if was != effort {
-            let slower = f64::from(effort.slowdown()) / f64::from(was.slowdown());
-            self.rate.lock().unwrap().repace(slower);
-        }
+        self.update(|s| s.effort = effort);
+    }
+
+    /// An effort picked in the tray. During a block it only lasts until the block ends; otherwise
+    /// true: it is the configured one now, for the caller to save.
+    pub fn pick_effort(&self, effort: Effort) -> bool {
+        let mut keep = false;
+        self.update(|s| {
+            keep = !s.override_block(Some(effort));
+            if keep {
+                s.effort = effort;
+            }
+        });
+        keep
+    }
+
+    pub fn set_schedule(&self, schedule: Vec<Block>) {
+        self.update(|s| {
+            if s.schedule != schedule {
+                s.over = None;
+                s.schedule = schedule;
+            }
+        });
+    }
+
+    /// Looks at the clock again.
+    fn tick(&self) {
+        self.update(|_| {});
     }
 
     /// Rests after a background model call that took `busy`, as the effort asks. A pause, another
@@ -242,9 +350,25 @@ impl Control {
     }
 
     fn update(&self, f: impl FnOnce(&mut State)) -> Mode {
+        self.update_at(SystemTime::now(), f)
+    }
+
+    fn update_at(&self, now: SystemTime, f: impl FnOnce(&mut State)) -> Mode {
         let mut s = self.state.lock().unwrap();
+        let was = s.effective();
+        s.settle(now);
         f(&mut s);
-        let mode = power::next(s.mode, s.power, s.user_paused, s.limits);
+        s.settle(now);
+        let effort = s.effective();
+        if effort != was {
+            let slower = f64::from(effort.slowdown()) / f64::from(was.slowdown());
+            self.rate.lock().unwrap().repace(slower);
+        }
+        // The schedule only ever holds back: pausing and the battery come first.
+        let mode = match power::next(s.mode, s.power, s.user_paused, s.limits) {
+            m if m.runs() && s.off() => Mode::ScheduledOff,
+            m => m,
+        };
         if mode != s.mode {
             eprintln!("where-gemma: indexing {:?} -> {mode:?}", s.mode);
             s.mode = mode;
@@ -493,7 +617,7 @@ impl Indexer<'_> {
                     continue;
                 }
                 Mode::Light => {}
-                Mode::LowPaused | Mode::Unplugged | Mode::UserPaused => {
+                Mode::LowPaused | Mode::Unplugged | Mode::ScheduledOff | Mode::UserPaused => {
                     dirty.insert(path);
                     dirty.extend(rest);
                     break;
@@ -688,6 +812,24 @@ fn walk(dir: &Path, depth: Option<usize>, f: &mut dyn FnMut(&Path)) {
             f(entry.path());
         }
     }
+}
+
+/// Rechecks the wall clock each minute, so schedule blocks start and end on time, and soon after
+/// a suspend, which the sleep doesn't count.
+pub fn keep_time(ctl: Arc<Control>) {
+    std::thread::Builder::new()
+        .name("clock".into())
+        .spawn(move || {
+            loop {
+                let secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                std::thread::sleep(Duration::from_secs(60 - secs % 60));
+                ctl.tick();
+            }
+        })
+        .expect("spawn clock");
 }
 
 pub fn start(store: Arc<Store>, embedder: Embedder, ctl: Arc<Control>) {
@@ -933,5 +1075,80 @@ mod tests {
         assert_eq!(store.known(&ix.conn).unwrap().len(), 1);
         assert!(dirty.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_schedule_holds_back_last_and_overrides_end_with_the_block() {
+        use Effort::{High, Low, Medium};
+        // Blocks around a fixed instant, whatever the time zone.
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let minute = schedule::minute_of_day(now);
+        let block = |effort| Block {
+            from: minute,
+            to: (minute + 60) % (24 * 60),
+            effort,
+        };
+        let later = now + Duration::from_secs(2 * 3600);
+        let ctl = Control::default();
+        let at = |time, f: &dyn Fn(&mut State)| ctl.update_at(time, f);
+        let nothing = |_: &mut State| {};
+        let effort = || ctl.state.lock().unwrap().effective();
+
+        at(now, &|s| {
+            s.effort = Medium;
+            s.schedule = vec![block(None)];
+        });
+        assert_eq!(ctl.mode(), Mode::ScheduledOff);
+        let until = ctl.status().scheduled.unwrap().until;
+        assert_eq!(until, schedule::next_at(now, block(None).to));
+        // Pause and the battery come first.
+        assert_eq!(at(now, &|s| s.user_paused = true), Mode::UserPaused);
+        at(now, &|s| s.user_paused = false);
+        let unplugged = |s: &mut State| {
+            s.power.on_battery = true;
+            s.limits.plugged_in_only = true;
+        };
+        assert_eq!(at(now, &unplugged), Mode::Unplugged);
+        at(now, &|s| s.power = Power::default());
+        assert_eq!(at(later, &nothing), Mode::Full, "the block ended");
+
+        // Resuming during an off block lasts until it ends.
+        at(now, &nothing);
+        at(now, &|s| {
+            s.override_block(None);
+        });
+        assert_eq!((ctl.mode(), effort()), (Mode::Full, Medium));
+        assert!(ctl.status().scheduled.unwrap().overridden);
+        // It never beats the battery.
+        assert_eq!(at(now, &unplugged), Mode::Unplugged);
+        at(now, &|s| s.power = Power::default());
+        at(later, &nothing);
+        assert_eq!(at(now, &nothing), Mode::ScheduledOff, "next time it is off");
+
+        // A block's effort applies, a pick overrides it, and both end with it.
+        at(now, &|s| s.schedule = vec![block(Some(High))]);
+        assert_eq!((ctl.mode(), effort()), (Mode::Full, High));
+        at(now, &|s| {
+            s.override_block(Some(Low));
+        });
+        assert_eq!(effort(), Low);
+        at(later, &nothing);
+        assert_eq!(effort(), Medium);
+
+        // Through the public calls, at the real time: a block over the whole day but a minute.
+        let minute = schedule::minute_of_day(SystemTime::now());
+        let ctl = Control::default();
+        ctl.set_schedule(vec![Block {
+            from: (minute + 24 * 60 - 2) % (24 * 60),
+            to: (minute + 24 * 60 - 3) % (24 * 60),
+            effort: None,
+        }]);
+        assert_eq!((ctl.mode(), ctl.shown_effort()), (Mode::ScheduledOff, None));
+        ctl.set_user_paused(false);
+        assert_eq!(ctl.mode(), Mode::Full);
+        assert!(!ctl.pick_effort(Low), "not saved during a block");
+        assert_eq!(ctl.shown_effort(), Some(Low));
+        ctl.set_schedule(Vec::new());
+        assert!(ctl.pick_effort(High));
     }
 }

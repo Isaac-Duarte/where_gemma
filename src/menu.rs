@@ -158,14 +158,16 @@ impl Menu {
 
     fn effort(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pick = cx.listener(|this, &effort: &Effort, _, cx| {
-            this.core.control.set_effort(effort);
-            if let Err(e) = config::save_key("effort", effort.name()) {
+            // During a schedule block the pick is only until it ends, so nothing to save.
+            if this.core.control.pick_effort(effort)
+                && let Err(e) = config::save_key("effort", effort.name())
+            {
                 eprintln!("where-gemma: effort not saved: {e:#}");
             }
             tray::refresh();
             cx.notify();
         });
-        row("Effort").child(effort_buttons(self.core.control.effort(), pick))
+        row("Effort").child(effort_buttons(self.core.control.shown_effort(), pick))
     }
 
     fn plugged_in_only(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -186,29 +188,40 @@ impl Menu {
     }
 }
 
+pub fn effort_label(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => "Low",
+        Effort::Medium => "Medium",
+        Effort::High => "High",
+    }
+}
+
 /// Low, Medium and High as one segmented control.
 pub fn effort_buttons(
-    selected: Effort,
+    selected: Option<Effort>,
     pick: impl Fn(&Effort, &mut Window, &mut App) + 'static,
 ) -> ButtonGroup {
+    let choices = Effort::ALL.map(|e| (e, effort_label(e)));
+    segmented("effort", choices, selected, pick)
+}
+
+/// A segmented control over `choices`, each a value and its label.
+pub fn segmented<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    choices: impl IntoIterator<Item = (T, &'static str)>,
+    selected: Option<T>,
+    pick: impl Fn(&T, &mut Window, &mut App) + 'static,
+) -> ButtonGroup {
     let pick = Rc::new(pick);
-    let buttons = Effort::ALL.map(|effort| {
-        let label = match effort {
-            Effort::Low => "Low",
-            Effort::Medium => "Medium",
-            Effort::High => "High",
-        };
-        let pick = pick.clone();
-        Button::new(effort.name())
+    let buttons = choices.into_iter().map(|(value, label)| {
+        let (pick, on) = (pick.clone(), selected == Some(value));
+        Button::new(label)
             .label(label)
-            .selected(effort == selected)
-            .when(effort == selected, |b| b.bg(accent(0.35)))
-            .on_click(move |_, window, cx| pick(&effort, window, cx))
+            .selected(on)
+            .when(on, |b| b.bg(accent(0.35)))
+            .on_click(move |_, window, cx| pick(&value, window, cx))
     });
-    ButtonGroup::new("effort")
-        .outline()
-        .small()
-        .children(buttons)
+    ButtonGroup::new(id).outline().small().children(buttons)
 }
 
 /// A labelled control.
@@ -236,7 +249,8 @@ fn item(id: &'static str, icon: IconName, label: &'static str) -> Button {
 impl Render for Menu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (left, bottom) = (self.left, self.bottom);
-        let paused = self.core.control.status().mode == Mode::UserPaused;
+        let mode = self.core.control.status().mode;
+        let paused = matches!(mode, Mode::UserPaused | Mode::ScheduledOff);
         let (pause_icon, pause_label) = if paused {
             (IconName::Play, "Resume indexing")
         } else {
@@ -288,6 +302,9 @@ impl Render for Menu {
                     },
                 )))
                 .child(self.effort(cx))
+                .when_some(self.core.schedule_note(), |panel, note| {
+                    panel.child(div().px_3().text_xs().text_color(muted()).child(note))
+                })
                 .child(self.plugged_in_only(cx))
                 .child(
                     item("settings", IconName::Settings, "Settings…").on_click(cx.listener(

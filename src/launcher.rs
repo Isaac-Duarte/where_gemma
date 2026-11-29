@@ -65,11 +65,11 @@ pub fn accent(alpha: f32) -> Hsla {
 /// Repaints the view when the indexing status changes, until the task is dropped.
 pub fn watch_status<V: 'static>(core: Arc<Core>, cx: &mut Context<V>) -> Task<()> {
     cx.spawn(async move |this, cx| {
-        let mut last = String::new();
+        let mut last = Default::default();
         loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let changed = this.update(cx, |_, cx| {
-                let line = core.status_line();
+                let line = (core.status_line(), core.schedule_note());
                 if line != last {
                     last = line;
                     cx.notify();

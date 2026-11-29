@@ -38,6 +38,8 @@ pub enum Mode {
     LowPaused,
     /// On battery with `plugged_in_only` set: no indexing.
     Unplugged,
+    /// The schedule says off.
+    ScheduledOff,
     /// The user paused indexing.
     UserPaused,
 }
