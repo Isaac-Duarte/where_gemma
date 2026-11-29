@@ -3,9 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -14,6 +14,7 @@ use rusqlite::Connection;
 
 use crate::config;
 use crate::config::power::Mode;
+use crate::index::catching;
 use crate::index::control::{Control, Msg};
 use crate::index::embed::{self, Embedder, Part, Unavailable};
 use crate::index::extract::{self, Piece};
@@ -44,7 +45,8 @@ pub fn run(
         return Ok(());
     }
 
-    let rx = ctl.rx.lock().unwrap();
+    // A panic in an earlier run poisons the lock; the receiver itself is fine.
+    let rx = ctl.rx.lock().unwrap_or_else(PoisonError::into_inner);
     let tx = ctl.tx.clone();
     // CORE leaves out access events: a file merely opened under a root doesn't wake us.
     let mut watcher = notify::RecommendedWatcher::new(
@@ -65,23 +67,25 @@ pub fn run(
     // Deferred work needs no queue: the walk compares stamps, so it finds whatever was skipped.
     let mut rescan = true;
     let mut dirty = HashSet::new();
-    // While the model can't be used: when to try again, and the wait that led there.
+    // After a failed pass: when to try again, and the wait that led there.
     let (mut retry, mut delay) = (None::<Instant>, Duration::ZERO);
     while !ctl.reloading() {
         if retry.is_none_or(|at| Instant::now() >= at) {
             ctl.waiting.store(false, Ordering::Relaxed);
+            ctl.failed.store(false, Ordering::Relaxed);
             match ix.pass(roots, &mut rescan, &mut dirty) {
                 Ok(()) => (retry, delay) = (None, Duration::ZERO),
-                Err(e) if e.is::<Unavailable>() => {
+                Err(e) => {
                     delay = backoff(delay);
                     eprintln!(
                         "where-gemma: {e:#}; retrying in {} min",
                         delay.as_secs() / 60
                     );
                     retry = Some(Instant::now() + delay);
-                    ctl.waiting.store(true, Ordering::Relaxed);
+                    let gpu = e.is::<Unavailable>();
+                    let shown = if gpu { &ctl.waiting } else { &ctl.failed };
+                    shown.store(true, Ordering::Relaxed);
                 }
-                Err(e) => return Err(e),
             }
             ix.embedder.release();
         }
@@ -152,29 +156,31 @@ struct Indexer<'a> {
 }
 
 impl Indexer<'_> {
-    /// One round of work, as far as the mode allows. On error nothing is lost: `rescan` stays
-    /// set and `dirty` keeps its paths.
+    /// One round of work, as far as the mode allows. An error or panic loses nothing: `rescan`
+    /// stays set and `dirty` keeps its paths.
     fn pass(
         &mut self,
         roots: &[PathBuf],
         rescan: &mut bool,
         dirty: &mut HashSet<PathBuf>,
     ) -> Result<()> {
-        let mode = self.ctl.mode();
-        if mode == Mode::Full && *rescan {
-            *rescan = !self.reconcile(roots)?;
-        }
-        if mode.runs() {
-            let todo = dirty.clone();
-            match self.apply(dirty) {
-                Ok(deferred) => *rescan |= deferred,
-                Err(e) => {
-                    dirty.extend(todo);
-                    return Err(e);
-                }
+        let todo = dirty.clone();
+        let res = catching(|| {
+            let mode = self.ctl.mode();
+            if mode == Mode::Full && *rescan {
+                *rescan = !self.reconcile(roots)?;
             }
+            if mode.runs() {
+                *rescan |= self.apply(dirty)?;
+            }
+            Ok(())
+        });
+        if res.is_err() {
+            self.pending.clear();
+            self.ctl.end();
+            dirty.extend(todo);
         }
-        Ok(())
+        res
     }
 
     /// Walks the roots and indexes what changed since it was stored. False if the mode left
@@ -294,10 +300,10 @@ impl Indexer<'_> {
         stored != stat(path)
     }
 
-    /// Text-only files join the pending batch; media is embedded now. Errors are per file;
-    /// only `Unavailable` is returned.
+    /// Text-only files join the pending batch; media is embedded now. Errors and panics are per
+    /// file; only `Unavailable` is returned.
     fn index(&mut self, path: &Path) -> Result<()> {
-        let res = (|| -> Result<Option<Doc>> {
+        let res = catching(|| {
             let Some(stamp) = stat(path) else {
                 return Ok(None);
             };
@@ -327,7 +333,7 @@ impl Indexer<'_> {
             self.store
                 .put(&mut self.conn, path, stamp, code, &pieces, &vecs)?;
             Ok(None)
-        })();
+        });
         match res {
             Ok(Some(doc)) => {
                 self.pending.push(doc);
@@ -357,8 +363,10 @@ impl Indexer<'_> {
         for (doc, vecs) in docs.iter().zip(vecs) {
             let code = extract::in_code_index(&doc.path);
             let res = vecs.and_then(|v| {
-                self.store
-                    .put(&mut self.conn, &doc.path, doc.stamp, code, &doc.pieces, &v)
+                catching(|| {
+                    self.store
+                        .put(&mut self.conn, &doc.path, doc.stamp, code, &doc.pieces, &v)
+                })
             });
             self.finish(&doc.path, res)?;
         }
@@ -370,8 +378,6 @@ impl Indexer<'_> {
     fn finish(&mut self, path: &Path, res: Result<()>) -> Result<()> {
         if let Err(e) = res {
             if e.is::<Unavailable>() {
-                self.pending.clear();
-                self.ctl.end();
                 return Err(e);
             }
             eprintln!("where-gemma: skip {}: {e:#}", path.display());
@@ -471,18 +477,35 @@ pub fn start(store: Arc<Store>, embedder: Embedder, ctl: Arc<Control>) {
                 let idle = libc::sched_param { sched_priority: 0 };
                 libc::sched_setscheduler(0, libc::SCHED_IDLE, &idle);
             }
-            let res = (|| -> Result<()> {
-                loop {
-                    run(&store, &embedder, &config::get().roots(), &ctl, true)?;
-                    if !ctl.reload.swap(false, Ordering::Relaxed) {
-                        return Ok(());
+            // `stale`: the settings changed and the index isn't pruned to them yet.
+            let (mut delay, mut stale) = (Duration::ZERO, false);
+            loop {
+                let res = catching(|| {
+                    if stale {
+                        let config = config::get();
+                        prune(&store, &config.listed(), |p| config.excluded(p, false))?;
+                        stale = false;
                     }
-                    let config = config::get();
-                    prune(&store, &config.listed(), |p| config.excluded(p, false))?;
+                    run(&store, &embedder, &config::get().roots(), &ctl, true)
+                });
+                match res {
+                    Ok(()) if ctl.reload.swap(false, Ordering::Relaxed) => {
+                        (delay, stale) = (Duration::ZERO, true);
+                    }
+                    Ok(()) => break,
+                    // `run` retries failed passes itself; this is its setup or the pruning.
+                    Err(e) => {
+                        delay = backoff(delay);
+                        eprintln!(
+                            "where-gemma: indexer: {e:#}; restarting in {} min",
+                            delay.as_secs() / 60
+                        );
+                        ctl.failed.store(true, Ordering::Relaxed);
+                        // shortcut: a settings change waits out the delay too; wait on `ctl.rx`
+                        // if anyone notices.
+                        std::thread::sleep(delay);
+                    }
                 }
-            })();
-            if let Err(e) = res {
-                eprintln!("where-gemma: indexer stopped: {e:#}");
             }
         })
         .expect("spawn indexer");
@@ -612,6 +635,62 @@ mod tests {
             assert_eq!((ctl.status().done, ctl.status().total), (n, n));
             store.remove(&ix.conn, &roots[0]).unwrap();
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_panic_costs_only_its_file() {
+        let dir = std::env::temp_dir().join(format!("wg-panic-{}", std::process::id()));
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        // `panics.txt` panics in extraction; `short.txt` gets a vector that panics in `put`.
+        for name in ["a.txt", "panics.txt", "short.txt", "z.txt"] {
+            std::fs::write(files.join(name), "some words").unwrap();
+        }
+        let embedder = Embedder::fake(|inputs| {
+            let vec = |i: &_| match format!("{i:?}").contains("short.txt") {
+                true => vec![0.; 1],
+                false => vec![0.; embed::DIMS],
+            };
+            Ok(inputs.iter().map(vec).collect())
+        });
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let ctl = Control::default();
+        let mut ix = Indexer {
+            store: &store,
+            conn: store.conn().unwrap(),
+            embedder: &embedder,
+            ctl: &ctl,
+            pending: Vec::new(),
+        };
+        ix.reconcile(std::slice::from_ref(&files)).unwrap();
+        let mut left: Vec<_> = store.known(&ix.conn).unwrap().into_keys().collect();
+        left.sort();
+        assert_eq!(left, [files.join("a.txt"), files.join("z.txt")]);
+        assert_eq!((ctl.status().done, ctl.status().total), (4, 4));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_pass_shows_and_does_not_end_the_indexer() {
+        let dir = std::env::temp_dir().join(format!("wg-failed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let broken = "ALTER TABLE files RENAME TO gone";
+        store.conn().unwrap().execute(broken, []).unwrap();
+        let embedder = Embedder::fake(|_| Ok(Vec::new()));
+        let ctl = Arc::new(Control::default());
+        std::thread::scope(|s| {
+            let indexer = s.spawn(|| run(&store, &embedder, &[], &ctl, true));
+            let until = Instant::now() + Duration::from_secs(10);
+            while !ctl.status().failed && !indexer.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let seen = (ctl.status().failed, indexer.is_finished());
+            ctl.reload(); // before asserting: the scope waits for the thread
+            indexer.join().unwrap().unwrap();
+            assert_eq!(seen, (true, false));
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

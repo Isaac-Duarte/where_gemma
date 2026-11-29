@@ -33,6 +33,8 @@ pub struct Control {
     rate: Mutex<Rate>,
     /// Backing off because the model can't be used.
     pub(super) waiting: AtomicBool,
+    /// Backing off because indexing failed for another reason.
+    pub(super) failed: AtomicBool,
     /// The folders or exclusions changed: the indexer starts over.
     pub(super) reload: AtomicBool,
     /// Nothing was indexed when the app started, and the first walk hasn't finished.
@@ -130,6 +132,8 @@ pub struct Status {
     pub eta: Option<Duration>,
     /// Waiting to try the GPU again.
     pub waiting: bool,
+    /// Indexing failed and waits to try again.
+    pub failed: bool,
     pub scheduled: Option<Scheduled>,
     /// When the snooze ends.
     pub snoozed: Option<SystemTime>,
@@ -197,6 +201,7 @@ impl Default for Control {
             total: AtomicUsize::new(0),
             rate: Mutex::new(Rate::new(Instant::now())),
             waiting: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             reload: AtomicBool::new(false),
             first_run: AtomicBool::new(false),
             state: Mutex::new(State {
@@ -229,6 +234,7 @@ impl Control {
             total,
             eta: self.rate.lock().unwrap().left(done, total),
             waiting: self.waiting.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
             scheduled: s.block,
             snoozed: s.snooze,
         }

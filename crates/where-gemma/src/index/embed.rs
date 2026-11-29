@@ -22,6 +22,8 @@ use lily::embeddinggemma2::multimodal::{
 use lily::gguf::Gguf;
 use lily::metal::MetalContext;
 
+use crate::index::catching;
+
 pub const DIMS: usize = 768;
 const IDLE: Duration = Duration::from_secs(180);
 /// What's left after the indexer's last batch, so a burst just after doesn't reload.
@@ -178,7 +180,8 @@ fn serve<M>(
                 let res = match recent {
                     Some(why) => Err(Unavailable(why).into()),
                     None => {
-                        let res = run(&mut loaded, &inputs);
+                        // After a panic the model may be half-updated: it goes, as after an error.
+                        let res = catching(|| run(&mut loaded, &inputs));
                         if let Err(e) = &res {
                             unload(&mut loaded); // a failed GPU pass may leave scratch state bad
                             if let Some(u) = e.downcast_ref::<Unavailable>() {
@@ -235,8 +238,10 @@ impl Embedder {
                 serve(rx, move |loaded, inputs| {
                     let unavailable =
                         |e: anyhow::Error| anyhow::Error::new(Unavailable(format!("{e:#}")));
+                    // Caught here too, so a panic is sorted like an error: a load isn't the
+                    // input's fault, and nor is a pass on a faulted device.
                     if loaded.is_none() {
-                        *loaded = Some(load(&model_path).map_err(unavailable)?);
+                        *loaded = Some(catching(|| load(&model_path)).map_err(unavailable)?);
                         eprintln!("where-gemma: model loaded");
                     }
                     let (ctx, model, sc) = loaded.as_mut().unwrap();
@@ -244,11 +249,11 @@ impl Embedder {
                         && model.mmproj.is_none()
                         && has_media(inputs)
                     {
-                        let mm = load_projector(ctx, path, model.cfg.hidden);
+                        let mm = catching(|| load_projector(ctx, path, model.cfg.hidden));
                         model.mmproj = Some(mm.map_err(unavailable)?);
                         eprintln!("where-gemma: media projector loaded");
                     }
-                    match model.embed_multimodal(ctx, sc, inputs, Some(DIMS), true) {
+                    match catching(|| model.embed_multimodal(ctx, sc, inputs, Some(DIMS), true)) {
                         Ok((vecs, _)) => Ok(vecs),
                         Err(e) if ctx.fault().is_some() || device_error(&format!("{e:#}")) => {
                             Err(unavailable(e))
@@ -541,6 +546,31 @@ mod tests {
         assert_eq!(seen.try_iter().count(), 1);
         assert!(embedder.embed(vec!["q".into()]).is_ok());
         assert_eq!(seen.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn the_thread_survives_a_panicking_call_and_drops_the_model() {
+        let (tx, rx) = mpsc::channel();
+        let (calls, seen) = mpsc::channel();
+        std::thread::spawn(move || {
+            serve::<()>(rx, move |loaded, inputs| {
+                calls.send(loaded.is_some()).unwrap();
+                *loaded = Some(());
+                assert!(!has_media(inputs), "broken model");
+                Ok(vec![Vec::new(); inputs.len()])
+            })
+        });
+        let embedder = Embedder { tx, rest: None };
+        embedder.embed(vec!["q".into()]).unwrap();
+        let media = vec![MultimodalInput {
+            parts: vec![MultimodalPart::Audio(Vec::new())],
+        }];
+        let err = embedder.run(media).unwrap_err();
+        // The input's fault, so the indexer skips the file instead of retrying it for ever.
+        assert!(!err.is::<Unavailable>());
+        assert_eq!(err.to_string(), "panicked: broken model");
+        embedder.embed(vec!["q".into()]).unwrap();
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [false, true, false]);
     }
 
     #[test]

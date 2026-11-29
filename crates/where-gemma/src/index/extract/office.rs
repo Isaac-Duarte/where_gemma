@@ -14,7 +14,7 @@ use quick_xml::{Reader, XmlVersion};
 use zip::ZipArchive;
 
 use super::markup::{entity, html_text};
-use super::{MAX_PIECES, Piece, chunk};
+use super::{DECODE_LIMIT, MAX_PIECES, Piece, chunk, run_tool};
 
 /// Zip-bomb guard: no single XML entry is inflated past this.
 const MAX_ENTRY_BYTES: u64 = 32 << 20;
@@ -156,7 +156,7 @@ pub fn sheets(path: &Path) -> anyhow::Result<Vec<Piece>> {
 /// shortcut: antiword refuses very short documents and catppt finds no text in LibreOffice-written
 /// .ppt (it reads PowerPoint's slide text records only); add a fallback if such files turn up.
 pub fn legacy(tool: &str, path: &Path) -> anyhow::Result<Vec<Piece>> {
-    let out = Command::new(tool).arg(path).output()?;
+    let out = run_tool(Command::new(tool).arg(path), DECODE_LIMIT)?;
     anyhow::ensure!(out.status.success(), "{tool} failed");
     Ok(chunk(&String::from_utf8_lossy(&out.stdout), "L"))
 }

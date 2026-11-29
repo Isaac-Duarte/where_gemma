@@ -1,14 +1,17 @@
 //! Photos, audio and video: metadata as text (EXIF, tags), plus the image itself,
 //! keyframes and audio windows when the model's projector embeds images and audio.
 
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use exif::{In, Tag, Value};
 use lily::embeddinggemma2::media::ImageLimits;
 
-use super::{Piece, file_name, media_piece, mmss, thumbs_dir};
+use super::{
+    DECODE_LIMIT, PROBE_LIMIT, Piece, RENDER_LIMIT, file_name, media_piece, mmss, run_tool,
+    thumbs_dir,
+};
 use crate::index::embed::{self, Modality, Part};
 
 const FRAME_EVERY_S: usize = 10;
@@ -33,20 +36,33 @@ pub fn audio_file(path: &Path) -> anyhow::Result<Vec<Piece>> {
     if embed::supports(Modality::Audio) {
         out.extend(audio(path)?);
     }
-    out.push(info(path, tags(path)));
+    out.push(info(path, tags(path)?));
     Ok(out)
 }
 
 pub fn video(path: &Path) -> anyhow::Result<Vec<Piece>> {
     let mut out = Vec::new();
     if embed::supports(Modality::Image) {
-        out.extend(frames(path).unwrap_or_default()); // HEVC has no decoder on stock Aurora
+        out.extend(unless_hung(frames(path))?); // HEVC has no decoder on stock Aurora
     }
     if embed::supports(Modality::Audio) {
-        out.extend(audio(path).unwrap_or_default()); // silent videos have no audio stream
+        out.extend(unless_hung(audio(path))?); // silent videos have no audio stream
     }
-    out.push(info(path, tags(path)));
+    out.push(info(path, tags(path)?));
     Ok(out)
+}
+
+/// A video keeps what can be read of it, but a tool killed at its deadline fails the file.
+fn unless_hung(res: anyhow::Result<Vec<Piece>>) -> anyhow::Result<Vec<Piece>> {
+    match res {
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut) =>
+        {
+            Err(e)
+        }
+        res => Ok(res.unwrap_or_default()),
+    }
 }
 
 /// HEIC is HEVC inside, which stock Aurora's ffmpeg can't decode; it keeps its metadata piece.
@@ -126,20 +142,22 @@ fn exif_text(path: &Path) -> String {
 }
 
 /// Title, artist, album and similar tags, read by ffprobe from the container (no decoding).
-fn tags(path: &Path) -> String {
-    Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration:format_tags:stream_tags",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-        .map(|o| tags_text(&o.stdout))
-        .unwrap_or_default()
+/// Only a hung ffprobe is an error.
+fn tags(path: &Path) -> io::Result<String> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:format_tags:stream_tags",
+        "-of",
+        "json",
+    ])
+    .arg(path);
+    match run_tool(&mut cmd, PROBE_LIMIT) {
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
+        out => Ok(out.map(|o| tags_text(&o.stdout)).unwrap_or_default()),
+    }
 }
 
 fn tags_text(json: &[u8]) -> String {
@@ -183,18 +201,17 @@ fn tags_text(json: &[u8]) -> String {
 
 /// The length of a recording, from its container header.
 pub(super) fn duration(path: &Path) -> Option<usize> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(path);
+    let out = run_tool(&mut cmd, PROBE_LIMIT).ok()?;
     let secs: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
     Some(secs as usize)
 }
@@ -204,14 +221,19 @@ pub fn render_frame(path: &Path, secs: usize) -> anyhow::Result<PathBuf> {
     let jpg = thumbs_dir(path).join(format!("t{secs}.jpg"));
     if !jpg.exists() {
         std::fs::create_dir_all(jpg.parent().unwrap())?;
-        let ok = Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-ss", &secs.to_string(), "-i"])
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-y", "-ss", &secs.to_string(), "-i"])
             .arg(path)
             .args(["-frames:v", "1", "-vf", "scale=768:-2"])
-            .arg(&jpg)
-            .status()?
-            .success();
-        anyhow::ensure!(ok && jpg.exists(), "ffmpeg found no frame at {secs}s");
+            .arg(&jpg);
+        let res = run_tool(&mut cmd, PROBE_LIMIT);
+        let ok = res.as_ref().is_ok_and(|o| o.status.success()) && jpg.exists();
+        if !ok {
+            // A killed run can leave half a picture, which would then count as cached.
+            let _ = std::fs::remove_file(&jpg);
+        }
+        res?;
+        anyhow::ensure!(ok, "ffmpeg found no frame at {secs}s");
     }
     Ok(jpg)
 }
@@ -224,27 +246,26 @@ pub fn render_frame(path: &Path, secs: usize) -> anyhow::Result<PathBuf> {
 fn frames(path: &Path) -> anyhow::Result<Vec<Piece>> {
     let dir = thumbs_dir(path);
     std::fs::create_dir_all(&dir)?;
-    let ok = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-y",
-            "-discard",
-            "nokey",
-            "-skip_frame",
-            "nokey",
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-vf",
-            &format!("fps=1/{FRAME_EVERY_S}:round=up,scale=768:-2"),
-            "-frames:v",
-            &MAX_FRAMES.to_string(),
-        ])
-        .arg(dir.join("f%05d.jpg"))
-        .status()?
-        .success();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-y",
+        "-discard",
+        "nokey",
+        "-skip_frame",
+        "nokey",
+        "-i",
+    ])
+    .arg(path)
+    .args([
+        "-vf",
+        &format!("fps=1/{FRAME_EVERY_S}:round=up,scale=768:-2"),
+        "-frames:v",
+        &MAX_FRAMES.to_string(),
+    ])
+    .arg(dir.join("f%05d.jpg"));
+    let ok = run_tool(&mut cmd, RENDER_LIMIT)?.status.success();
     anyhow::ensure!(ok, "ffmpeg couldn't read frames");
     let mut out = Vec::new();
     for k in 1..=MAX_FRAMES {
@@ -263,22 +284,20 @@ fn frames(path: &Path) -> anyhow::Result<Vec<Piece>> {
 
 /// 30 s windows every 25 s, decoded to 16 kHz mono by ffmpeg.
 fn audio(path: &Path) -> anyhow::Result<Vec<Piece>> {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args([
-            "-t",
-            &MAX_AUDIO_S.to_string(),
-            "-vn",
-            "-f",
-            "f32le",
-            "-ac",
-            "1",
-            "-ar",
-            &AUDIO_RATE.to_string(),
-            "-",
-        ])
-        .output()?;
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-i"]).arg(path).args([
+        "-t",
+        &MAX_AUDIO_S.to_string(),
+        "-vn",
+        "-f",
+        "f32le",
+        "-ac",
+        "1",
+        "-ar",
+        &AUDIO_RATE.to_string(),
+        "-",
+    ]);
+    let out = run_tool(&mut cmd, DECODE_LIMIT)?;
     anyhow::ensure!(
         out.status.success() && !out.stdout.is_empty(),
         "ffmpeg couldn't decode audio"
@@ -340,6 +359,14 @@ mod tests {
             w.iter().map(|x| x.1.len()).sum::<usize>(),
             (30 + 30 + 20) * r
         );
+    }
+
+    #[test]
+    fn a_video_shrugs_off_failures_but_not_a_hung_tool() {
+        let hung = io::Error::from(io::ErrorKind::TimedOut);
+        assert!(unless_hung(Err(hung.into())).is_err());
+        let no_decoder = unless_hung(Err(anyhow::anyhow!("no decoder")));
+        assert!(no_decoder.unwrap().is_empty());
     }
 
     #[test]

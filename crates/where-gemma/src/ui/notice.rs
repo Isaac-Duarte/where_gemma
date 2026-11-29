@@ -107,6 +107,15 @@ pub fn notice(s: &Status, effort: Effort, model_missing: bool) -> Option<Notice>
         }
         Mode::Full | Mode::Light => {}
     }
+    if s.failed {
+        return held(
+            "Indexing failed".into(),
+            "Indexing failed · retries by itself".into(),
+            Tone::Warn,
+            IconName::TriangleAlert,
+            Click::Nothing,
+        );
+    }
     if s.waiting {
         return held(
             "Waiting for GPU".into(),
@@ -211,6 +220,10 @@ pub fn header(
             return say(&title, &searchable, Tone::Plain, IconName::CircleMinus);
         }
         Mode::Full | Mode::Light => {}
+    }
+    if s.failed {
+        let icon = IconName::TriangleAlert;
+        return say("Indexing failed", "Retries by itself", Tone::Warn, icon);
     }
     if s.waiting {
         let title = "Waiting for the GPU";
@@ -331,6 +344,7 @@ mod tests {
             total,
             eta: Some(Duration::from_secs(600)),
             waiting: false,
+            failed: false,
             scheduled: None,
             snoozed: None,
         }
@@ -378,6 +392,15 @@ mod tests {
         };
         assert_eq!(said(waiting(Mode::UserPaused)).0, "Paused");
         assert_eq!(said(waiting(Mode::Full)).0, "Waiting for GPU");
+        let failed = Status {
+            failed: true,
+            ..status(Mode::Full, 40, 40)
+        };
+        assert_eq!(said(failed).0, "Indexing failed");
+        assert_eq!(
+            header(&failed, Effort::Low, false, None, 25.).title,
+            "Indexing failed"
+        );
         // A missing model outranks everything.
         let missing = notice(&status(Mode::UserPaused, 0, 0), Effort::Low, true).unwrap();
         assert_eq!(

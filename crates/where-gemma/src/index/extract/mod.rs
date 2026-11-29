@@ -2,8 +2,12 @@
 //! Dispatch and shared helpers live here; each format family has its own module.
 
 use std::hash::{Hash as _, Hasher as _};
+use std::io;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::process::{Command, Output, Stdio};
+use std::sync::{LazyLock, mpsc};
+use std::time::Duration;
 
 use crate::index::embed::{self, Modality, Part};
 
@@ -24,6 +28,47 @@ pub struct Piece {
 const CHUNK_CHARS: usize = 1500; // ~400 tokens, far under lily's 4096-token pack
 const MAX_PIECES: usize = 2000;
 const MAX_TEXT_BYTES: u64 = 8 << 20;
+
+// Deadlines for external tools, to catch hung ones: generous, as the indexer runs them at idle
+// priority.
+/// Header reads, and one page or frame for the preview.
+const PROBE_LIMIT: Duration = Duration::from_secs(2 * 60);
+/// A document's text, or a recording's audio.
+const DECODE_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// Video frames (some containers decode every one) and page images.
+const RENDER_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// `Command::output` with no stdin and a deadline: past `limit` the tool and whatever it started
+/// are killed and reaped, and the error's kind is `TimedOut`.
+fn run_tool(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Its own group: a wrapper script's children (antiword is one) must die with it, or
+        // they hold the pipes open.
+        .process_group(0)
+        .spawn()?;
+    let group = child.id() as libc::pid_t;
+    let (done, finished) = mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        let late = finished.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout);
+        if late {
+            // SAFETY: only sends a signal; the group id stays taken while any member lives.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        late
+    });
+    // Drains both pipes while it waits, then reaps.
+    let out = child.wait_with_output();
+    drop(done);
+    if watchdog.join().unwrap_or(false) {
+        let tool = cmd.get_program().to_string_lossy();
+        let why = format!("{tool} killed after {} s", limit.as_secs());
+        return Err(io::Error::new(io::ErrorKind::TimedOut, why));
+    }
+    out
+}
 
 const CODE: &[&str] = &[
     "rs", "py", "js", "mjs", "ts", "tsx", "jsx", "go", "c", "h", "cc", "cpp", "hpp", "java", "kt",
@@ -170,6 +215,9 @@ pub fn wanted_mask(path: &Path) -> i64 {
 }
 
 pub fn pieces(path: &Path) -> anyhow::Result<Vec<Piece>> {
+    // Stands in for a parser that panics on a bad file.
+    #[cfg(test)]
+    assert!(!path.ends_with("panics.txt"), "test panic");
     let e = ext(path);
     let e = e.as_str();
     let mut out = match e {
@@ -385,6 +433,20 @@ mod tests {
         assert_eq!(mmss(754), "12:34");
         assert_eq!(parse_mmss("12:34"), Some(754));
         assert_eq!(parse_mmss("p3"), None);
+    }
+
+    #[test]
+    fn a_hung_tool_is_killed_at_the_deadline_and_a_chatty_one_drained() {
+        let sh = |script: &str, limit| run_tool(Command::new("sh").args(["-c", script]), limit);
+        let start = std::time::Instant::now();
+        // The shell's own child holds the pipes, as under a wrapper script.
+        let hung = sh("sleep 30 & wait", Duration::from_millis(200)).unwrap_err();
+        assert_eq!(hung.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        // `cat` ends at once on an empty stdin; then more than a pipe holds, on both.
+        let chatty = "cat; head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2";
+        let out = sh(chatty, Duration::from_secs(60)).unwrap();
+        assert_eq!((out.stdout.len(), out.stderr.len()), (1_000_000, 1_000_000));
     }
 
     #[test]

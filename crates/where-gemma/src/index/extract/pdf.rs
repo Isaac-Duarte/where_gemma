@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{Piece, chunk, media_piece, thumbs_dir};
+use super::{
+    DECODE_LIMIT, PROBE_LIMIT, Piece, RENDER_LIMIT, chunk, media_piece, run_tool, thumbs_dir,
+};
 use crate::index::embed::{self, Modality, Part};
 
 const MAX_PAGE_IMAGES: usize = 200;
@@ -11,11 +13,13 @@ const MAX_PAGE_IMAGES: usize = 200;
 /// One `pdftotext` call; pages come back separated by form feeds. With image
 /// support, every page is also rendered so charts, scans and diagrams are searchable.
 pub fn pieces(path: &Path) -> anyhow::Result<Vec<Piece>> {
-    let out = Command::new("pdftotext")
-        .args(["-q", "-layout"])
-        .arg(path)
-        .arg("-")
-        .output()?;
+    let out = run_tool(
+        Command::new("pdftotext")
+            .args(["-q", "-layout"])
+            .arg(path)
+            .arg("-"),
+        DECODE_LIMIT,
+    )?;
     anyhow::ensure!(out.status.success(), "pdftotext failed");
     let text = String::from_utf8_lossy(&out.stdout);
     let mut pieces: Vec<Piece> = text
@@ -31,7 +35,7 @@ pub fn pieces(path: &Path) -> anyhow::Result<Vec<Piece>> {
 }
 
 pub fn page_count(path: &Path) -> Option<u32> {
-    let out = Command::new("pdfinfo").arg(path).output().ok()?;
+    let out = run_tool(Command::new("pdfinfo").arg(path), PROBE_LIMIT).ok()?;
     pages_line(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -52,21 +56,20 @@ fn pages(path: &Path, n: usize) -> anyhow::Result<Vec<Piece>> {
     }
     let dir = thumbs_dir(path);
     std::fs::create_dir_all(&dir)?;
-    let ok = Command::new("pdftoppm")
-        .args([
-            "-q",
-            "-png",
-            "-scale-to",
-            "1024",
-            "-f",
-            "1",
-            "-l",
-            &n.to_string(),
-        ])
-        .arg(path)
-        .arg(dir.join("r"))
-        .status()?
-        .success();
+    let mut cmd = Command::new("pdftoppm");
+    cmd.args([
+        "-q",
+        "-png",
+        "-scale-to",
+        "1024",
+        "-f",
+        "1",
+        "-l",
+        &n.to_string(),
+    ])
+    .arg(path)
+    .arg(dir.join("r"));
+    let ok = run_tool(&mut cmd, RENDER_LIMIT)?.status.success();
     anyhow::ensure!(ok, "pdftoppm failed");
     // pdftoppm zero-pads to the page count's width (r-01.png); rename to what `render_page` expects.
     for entry in std::fs::read_dir(&dir)?.flatten() {
@@ -97,22 +100,27 @@ pub fn render_page(path: &Path, page: usize) -> anyhow::Result<PathBuf> {
     if !png.exists() {
         std::fs::create_dir_all(out.parent().unwrap())?;
         let n = page.to_string();
-        let ok = Command::new("pdftoppm")
-            .args([
-                "-q",
-                "-png",
-                "-singlefile",
-                "-scale-to",
-                "1024",
-                "-f",
-                &n,
-                "-l",
-                &n,
-            ])
-            .arg(path)
-            .arg(&out)
-            .status()?
-            .success();
+        let mut cmd = Command::new("pdftoppm");
+        cmd.args([
+            "-q",
+            "-png",
+            "-singlefile",
+            "-scale-to",
+            "1024",
+            "-f",
+            &n,
+            "-l",
+            &n,
+        ])
+        .arg(path)
+        .arg(&out);
+        let res = run_tool(&mut cmd, PROBE_LIMIT);
+        let ok = res.as_ref().is_ok_and(|o| o.status.success());
+        if !ok {
+            // A killed run can leave half a picture, which would then count as cached.
+            let _ = std::fs::remove_file(&png);
+        }
+        res?;
         anyhow::ensure!(ok, "pdftoppm failed on page {page}");
     }
     Ok(png)

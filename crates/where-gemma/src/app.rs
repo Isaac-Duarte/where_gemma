@@ -124,6 +124,9 @@ impl Core {
             return "Model file missing".into();
         }
         let s = self.control.status();
+        if s.failed && s.mode.runs() {
+            return "Indexing failed, will retry".into();
+        }
         if s.waiting && s.mode.runs() {
             return "Waiting for GPU memory".into();
         }
