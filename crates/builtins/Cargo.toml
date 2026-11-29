@@ -6,4 +6,5 @@ publish = false
 description = "Built-in launcher providers for where-gemma"
 
 [dependencies]
+fend-core = "1.5.9"
 where-gemma-plugin = { path = "../plugin-api" }

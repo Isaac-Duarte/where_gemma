@@ -72,9 +72,9 @@ Settings pages, power actions and window switching are KRunner things where-gemm
 
 ## Plugins
 
-- **Built-in calculator (`=` / `calc:`):** math, percentages (`18% of 240`, `200 + 15%`),
+- **Built-in calculator (`=` / `calc:`):** math, percentages (`18% of 240`),
   hex/binary/octal literals (`0x1a00`, `255 to hex`), and unit conversions (`42 lb to kg`,
-  `72 f to c`, `1 gib to mib`, `1.5 h to min`) work directly as you type or behind `=` / `calc:`.
+  `72 F to C`, `1 GiB to MiB`, `1.5 h to min`) work directly as you type or behind `=` / `calc:`.
   `Enter` copies the answer; `Ctrl+Enter` copies the full equation. Built-ins live in
   `crates/builtins/` (`where-gemma-builtins`) and implement the shared `where-gemma-plugin`
   (`crates/plugin-api/`) protocol.
