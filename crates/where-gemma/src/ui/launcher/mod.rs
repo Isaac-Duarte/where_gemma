@@ -165,6 +165,20 @@ pub fn init(cx: &mut App) {
         if open.is_some_and(|(handle, _)| handle.window_id() == id) {
             cx.set_global(OpenLauncher(None));
         }
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            if cx.update(|cx| cx.windows().is_empty()) {
+                cx.background_executor()
+                    .spawn(async {
+                        // SAFETY: takes no pointer; returns freed heap pages after window drop.
+                        unsafe { libc::malloc_trim(0) };
+                    })
+                    .detach();
+            }
+        })
+        .detach();
     })
     .detach();
 }
@@ -1516,7 +1530,7 @@ impl Launcher {
             Some(Chip::Only(Scope::Recent)) => "Filter recent files".to_string(),
             Some(Chip::Plugin { name, .. }) => format!("Search {name}"),
             _ if !self.core.model_missing => {
-                "Search files, apps, settings, or type : for commands".to_string()
+                "Search files, apps, settings, or type / for commands".to_string()
             }
             _ if self.core.store.chunk_count() > 0 => "Search file names".to_string(),
             _ => "Add the model to start searching".to_string(),

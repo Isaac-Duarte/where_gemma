@@ -1,4 +1,4 @@
-//! Discoverable command and filter palette triggered by a leading `:` or mid-query `:`.
+//! Discoverable command and filter palette triggered by a leading `/` or mid-query `/`.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
@@ -86,8 +86,8 @@ const LAST_PRESETS: [(&str, &str); 8] = [
 ];
 
 /// Returns `Some(PaletteState)` when the launcher input is in command/autofill mode:
-/// - Leading `:` shows scopes, filters, and plugins (even with 0 matches, so `:zzz` won't search).
-/// - Trailing `:` after whitespace suggests filters (`:la` -> `last:`), falling through when none match.
+/// - Leading `/` shows scopes, filters, and plugins (even with 0 matches, so `/zzz` won't search).
+/// - Trailing `/` after whitespace suggests filters (`/la` -> `last:`), falling through when none match.
 /// - Trailing active filter (`ext:`, `in:`, `-ext:`, `-in:`, `last:`) suggests matching values.
 pub(super) fn match_palette(
     input: &str,
@@ -97,7 +97,7 @@ pub(super) fn match_palette(
     was_value_palette: bool,
 ) -> Option<PaletteState> {
     let trimmed = input.trim_start();
-    if let Some(rest) = trimmed.strip_prefix(':') {
+    if let Some(rest) = trimmed.strip_prefix('/') {
         let q = rest.trim().to_lowercase();
         let filters_first = matches!(scope, Some(Chip::Only(s)) if *s != Scope::Programs);
         let all = catalog(plugins, filters_first);
@@ -119,7 +119,7 @@ pub(super) fn match_palette(
     }
 
     let (token_start, tail) = trailing_token(input);
-    if let Some(after) = tail.strip_prefix(':') {
+    if let Some(after) = tail.strip_prefix('/') {
         let q = after.to_lowercase();
         let all = catalog(plugins, true);
         let commands = filter_commands(all, &q, true, true);
@@ -389,7 +389,7 @@ fn match_filter_value(
 }
 
 /// Adds the pinned queries to the leading palette: first while nothing narrows it, so they are
-/// a keystroke away; after the commands once it does, so `:ext` still means the filter.
+/// a keystroke away; after the commands once it does, so `/ext` still means the filter.
 pub(super) fn add_saved(pal: &mut PaletteState, saved: &[String]) {
     if pal.mode != PaletteMode::Leading {
         return;
@@ -710,18 +710,18 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
                         prefix,
                     },
                 }
-            } else if p.id == "bm" {
+            } else if p.id == "web" {
                 Command {
                     id: format!("plugin:{}", p.id),
                     group: CommandGroup::Plugin,
-                    title: "Bookmarks & history".into(),
+                    title: p.name.clone(),
                     prefix: prefix.clone(),
                     aliases,
                     summary: "Search browser bookmarks & history".into(),
                     detail: "Reads local Firefox, Zen and Chromium-family profiles without changing them, bookmarks first. Enter opens the page; Ctrl+Enter copies its URL.".into(),
                     examples: vec![
-                        ("bm:".into(), "List bookmarks".into()),
-                        ("bm: docs".into(), "Search titles and URLs".into()),
+                        ("web:".into(), "List bookmarks".into()),
+                        ("web: docs".into(), "Search titles and URLs".into()),
                     ],
                     icon: IconName::Bookmark,
                     action: CommandAction::Plugin {
@@ -981,7 +981,7 @@ impl Launcher {
                             div()
                                 .text_size(px(13.))
                                 .text_color(p.ink3)
-                                .child("Try :ext, :in, :last, :code, or :="),
+                                .child("Try /ext, /in, /last, /code, or /="),
                         ),
                 )
                 .child(shortcuts);
@@ -1132,9 +1132,9 @@ mod tests {
     }
 
     #[test]
-    fn leading_colon_lists_scopes_filters_and_plugins_and_handles_misses() {
+    fn leading_slash_lists_scopes_filters_and_plugins_and_handles_misses() {
         let f = FilterFacets::default();
-        let pal = match_palette(":", None, &plugins(), &f, false).unwrap();
+        let pal = match_palette("/", None, &plugins(), &f, false).unwrap();
         assert_eq!(pal.mode, PaletteMode::Leading);
         assert!(pal.commands.iter().any(|c| c.id == "scope:code"));
         assert!(pal.commands.iter().any(|c| c.id == "scope:clipboard"));
@@ -1145,35 +1145,48 @@ mod tests {
         assert!(pal.commands.iter().any(|c| c.id == "plugin:repo"));
         assert!(pal.commands.iter().any(|c| c.id == "plugin:quick-uuid"));
 
-        // Non-matching `:zzz` stays in Leading mode with 0 commands instead of searching files.
-        let miss = match_palette(":zzz", None, &plugins(), &f, false).unwrap();
+        // `/repo` looks up the Repositories command whose inserted prefix stays `repo:`.
+        let repo = match_palette("/repo", None, &plugins(), &f, false).unwrap();
+        assert_eq!(repo.commands[0].id, "plugin:repo");
+        assert_eq!(repo.commands[0].prefix, "repo:");
+        assert_eq!(
+            repo.commands[0].action,
+            CommandAction::Plugin {
+                id: "repo".into(),
+                name: "Repositories".into(),
+                prefix: "repo:".into(),
+            }
+        );
+
+        // Non-matching `/zzz` stays in Leading mode with 0 commands instead of searching files.
+        let miss = match_palette("/zzz", None, &plugins(), &f, false).unwrap();
         assert_eq!(miss.mode, PaletteMode::Leading);
         assert!(miss.commands.is_empty());
     }
 
     #[test]
-    fn leading_colon_ranks_prefixes_and_puts_filters_first_when_scoped() {
+    fn leading_slash_ranks_prefixes_and_puts_filters_first_when_scoped() {
         let f = FilterFacets::default();
-        let unscoped = match_palette(":", None, &plugins(), &f, false).unwrap();
+        let unscoped = match_palette("/", None, &plugins(), &f, false).unwrap();
         assert_eq!(unscoped.commands[0].group, CommandGroup::Scope);
 
         let scoped =
-            match_palette(":", Some(&Chip::Only(Scope::Code)), &plugins(), &f, false).unwrap();
+            match_palette("/", Some(&Chip::Only(Scope::Code)), &plugins(), &f, false).unwrap();
         assert_eq!(scoped.commands[0].group, CommandGroup::Filter);
 
-        let ext = match_palette(":ex", None, &plugins(), &f, false).unwrap();
+        let ext = match_palette("/ex", None, &plugins(), &f, false).unwrap();
         assert_eq!(ext.commands[0].prefix, "ext:");
         assert_eq!(ext.commands[0].action, CommandAction::Filter("ext:".into()));
 
-        let neg = match_palette(":-in", None, &plugins(), &f, false).unwrap();
+        let neg = match_palette("/-in", None, &plugins(), &f, false).unwrap();
         assert_eq!(neg.commands[0].prefix, "-in:");
         assert_eq!(neg.commands[0].action, CommandAction::Filter("-in:".into()));
     }
 
     #[test]
-    fn trailing_colon_autofills_filters_only_and_falls_through_on_non_filters() {
+    fn trailing_slash_autofills_filters_only_and_falls_through_on_non_filters() {
         let f = FilterFacets::default();
-        let pal = match_palette("invoice :la", None, &plugins(), &f, false).unwrap();
+        let pal = match_palette("invoice /la", None, &plugins(), &f, false).unwrap();
         assert_eq!(
             pal.mode,
             PaletteMode::Trailing {
@@ -1184,7 +1197,7 @@ mod tests {
         assert_eq!(pal.commands[0].prefix, "last:");
 
         let bare = match_palette(
-            "invoice :",
+            "invoice /",
             Some(&Chip::Only(Scope::Code)),
             &plugins(),
             &f,
@@ -1198,10 +1211,32 @@ mod tests {
         );
         assert_eq!(bare.commands.len(), 7);
 
-        // Literal `:` tokens that don't match a filter fall through to normal search.
+        // Leading or mid-query `:hover` is no longer captured by the command palette.
         assert_eq!(
             match_palette(
                 ":hover",
+                Some(&Chip::Only(Scope::Code)),
+                &plugins(),
+                &f,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            match_palette(
+                "css :hover",
+                Some(&Chip::Only(Scope::Code)),
+                &plugins(),
+                &f,
+                false
+            ),
+            None
+        );
+
+        // Leading `/hover` stays in command mode (0 commands); mid-query `/hover` falls through.
+        assert_eq!(
+            match_palette(
+                "/hover",
                 Some(&Chip::Only(Scope::Code)),
                 &plugins(),
                 &f,
@@ -1215,7 +1250,7 @@ mod tests {
         );
         assert_eq!(
             match_palette(
-                "css :hover",
+                "css /hover",
                 Some(&Chip::Only(Scope::Code)),
                 &plugins(),
                 &f,
@@ -1223,10 +1258,10 @@ mod tests {
             ),
             None
         );
-        // Programs/plugin scopes don't offer file filters on trailing `:`.
+        // Programs/plugin scopes don't offer file filters on trailing `/`.
         assert_eq!(
             match_palette(
-                "term :ex",
+                "term /ex",
                 Some(&Chip::Only(Scope::Programs)),
                 &plugins(),
                 &f,

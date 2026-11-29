@@ -125,11 +125,11 @@ impl Launcher {
                         .rounded(px(4.))
                         .hover(|el| el.bg(p.chip))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_query(":".into(), window, cx);
+                            this.set_query("/".into(), window, cx);
                             this.input.update(cx, |input, cx| input.focus(window, cx));
                             this.typed(window, cx);
                         }))
-                        .child(theme::keycap(":", p)),
+                        .child(theme::keycap("/", p)),
                 )
             })
             .when(body == Body::Results, |bar| {

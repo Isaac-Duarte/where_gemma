@@ -7,7 +7,7 @@
 //! `where-gemma index`      bring the index up to date once, then exit
 //! `where-gemma search Q`   print results for Q (`code:`, `images:`, `audio:`, `video:` or `c:`, `i:`, `a:`, `v:` narrow it;
 //!                            `programs:` or `p:` lists installed apps; `cb:`/`clip:` searches clipboard history;
-//!                            `recent:` lists files lately opened or changed; `=`, `calc:`, `repo:`, `bm:` or plugin
+//!                            `recent:` lists files lately opened or changed; `=`, `calc:`, `repo:`, `web:` or plugin
 //!                            prefixes query plugins)
 //! `where-gemma clipboard clear` clear saved clipboard history
 //! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
@@ -44,11 +44,15 @@ fn socket_path() -> PathBuf {
 }
 
 /// glibc raises its mmap and trim thresholds to the largest block freed (up to 32 and 64 MB)
-/// and then keeps that much free at the top of each arena, one per busy thread: close to 1 GB
-/// of an idle daemon. Setting a threshold stops that.
+/// and spins up to 8 arenas per CPU core (close to 1 GB on an idle multi-thread daemon). Pin both
+/// thresholds and cap arenas so freed UI/indexing memory returns to the OS.
 fn pin_malloc_thresholds() {
-    // SAFETY: sets an allocator parameter. 128 KiB is the value glibc starts from.
-    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
+    // SAFETY: sets allocator parameters before threads spawn.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
 }
 
 fn main() -> Result<()> {

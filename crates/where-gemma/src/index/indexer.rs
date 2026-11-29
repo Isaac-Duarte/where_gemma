@@ -24,6 +24,10 @@ use crate::index::store::{Stamp, Store};
 /// Changed paths remembered while paused; past this, the walk on resume is cheaper.
 const MAX_DIRTY: usize = 10_000;
 
+/// How long an AC -> battery transition keeps inotify watches before tearing them down, so
+/// brief USB-C PD renegotiation blinks don't rebuild thousands of watches.
+const UNPLUG_GRACE: Duration = Duration::from_secs(5);
+
 /// Initial scan, then watch forever (unless `watch` is false).
 pub fn run(
     store: &Store,
@@ -31,6 +35,18 @@ pub fn run(
     roots: &[PathBuf],
     ctl: &Arc<Control>,
     watch: bool,
+) -> Result<()> {
+    run_with(store, embedder, roots, ctl, watch, UNPLUG_GRACE, &mut || {})
+}
+
+fn run_with(
+    store: &Store,
+    embedder: &Embedder,
+    roots: &[PathBuf],
+    ctl: &Arc<Control>,
+    watch: bool,
+    unplug_grace: Duration,
+    on_watch: &mut impl FnMut(),
 ) -> Result<()> {
     let pace = ctl.clone();
     let embedder = embedder.background(move |busy| pace.rest(busy));
@@ -55,12 +71,14 @@ pub fn run(
     let mut dirty = HashSet::new();
     // After a failed pass: when to try again, and the wait that led there.
     let (mut retry, mut delay) = (None::<Instant>, Duration::ZERO);
-    // Created while indexing can run; dropped on Unplugged or pending rescan so inotify uses 0 watches.
+    // Created while indexing can run; dropped after `unplug_grace` when Unplugged or pending rescan.
     let mut watcher: Option<(notify::RecommendedWatcher, HashSet<PathBuf>)> = None;
+    let mut drop_watch_at: Option<Instant> = None;
 
     while !ctl.reloading() {
         let mode = ctl.mode();
         if mode.runs() {
+            drop_watch_at = None;
             if watcher.is_none() {
                 let tx = ctl.tx.clone();
                 // CORE leaves out access events: a file merely opened under a root doesn't wake us.
@@ -76,13 +94,22 @@ pub fn run(
                 // Watch before scanning so changes made during the scan aren't missed.
                 rescan |= watch_dirs(&mut w, roots, &mut watched);
                 watcher = Some((w, watched));
+                on_watch();
             }
             if retry.is_none_or(|at| Instant::now() >= at) {
                 ctl.set_waiting(false);
                 ctl.set_failed(false);
                 let before = store.chunk_count();
+                let was_rescan = rescan;
                 match ix.pass(roots, &mut rescan, &mut dirty) {
-                    Ok(()) => (retry, delay) = (None, Duration::ZERO),
+                    Ok(()) => {
+                        (retry, delay) = (None, Duration::ZERO);
+                        if was_rescan && !rescan {
+                            // A full walk/pass leaves temporary heap fragmentation; return free pages.
+                            // SAFETY: takes no pointer.
+                            unsafe { libc::malloc_trim(0) };
+                        }
+                    }
                     Err(e) => {
                         delay = backoff(delay);
                         eprintln!(
@@ -106,10 +133,16 @@ pub fn run(
             }
         } else {
             ctl.set_waiting(false);
-            if mode == Mode::Unplugged || rescan {
-                watcher = None;
-                dirty.clear();
-                rescan = true;
+            if watcher.is_some() && (mode == Mode::Unplugged || rescan) {
+                let at = *drop_watch_at.get_or_insert_with(|| Instant::now() + unplug_grace);
+                if Instant::now() >= at {
+                    watcher = None;
+                    dirty.clear();
+                    rescan = true;
+                    drop_watch_at = None;
+                }
+            } else {
+                drop_watch_at = None;
             }
         }
         // Paused or waiting for long: the walk is cheaper than the list.
@@ -118,11 +151,14 @@ pub fn run(
             rescan = true;
             if !ctl.mode().runs() {
                 watcher = None;
+                drop_watch_at = None;
             }
         }
 
-        let first = match (ctl.mode().runs(), retry) {
-            (true, Some(at)) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+        let first = match (ctl.mode().runs(), retry, drop_watch_at) {
+            (true, Some(at), _) | (false, _, Some(at)) => {
+                rx.recv_timeout(at.saturating_duration_since(Instant::now()))
+            }
             _ => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let first = match first {
@@ -247,9 +283,12 @@ impl Indexer<'_> {
                 }
             });
         }
-        for gone in known.keys().filter(|p| !seen.contains(*p)) {
-            self.store.remove(&self.conn, gone)?;
-        }
+        let gone: Vec<PathBuf> = known
+            .keys()
+            .filter(|p| !seen.contains(*p))
+            .cloned()
+            .collect();
+        self.store.remove_many(&mut self.conn, &gone)?;
         newest_first(&mut todo);
         self.ctl.begin(todo.len());
         for path in &todo {
@@ -481,13 +520,13 @@ fn embed_batch(
 /// excluded should stop showing up. `folders` is every one listed, so a folder that is only
 /// missing (an unplugged drive) keeps its files.
 fn prune(store: &Store, folders: &[PathBuf], excluded: impl Fn(&Path) -> bool) -> Result<()> {
-    let conn = store.conn()?;
-    for path in store.known(&conn)?.into_keys() {
-        if !folders.iter().any(|f| path.starts_with(f)) || excluded(&path) {
-            store.remove(&conn, &path)?;
-        }
-    }
-    Ok(())
+    let mut conn = store.conn()?;
+    let gone: Vec<PathBuf> = store
+        .known(&conn)?
+        .into_keys()
+        .filter(|path| !folders.iter().any(|f| path.starts_with(f)) || excluded(path))
+        .collect();
+    store.remove_many(&mut conn, &gone)
 }
 
 /// The order to index in, so that what was just worked on is searchable first.
@@ -1106,6 +1145,85 @@ mod tests {
             assert!(!finished);
             assert_eq!(count, 1);
             assert!(calls.load(Ordering::Relaxed) >= 1);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn brief_unplug_blink_keeps_watcher_and_sustained_unplug_drops_it() {
+        let dir = std::env::temp_dir().join(format!("wg-unplug-grace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("a.txt"), "alpha").unwrap();
+
+        let embedder = Embedder::fake(|inputs| Ok(vec![vec![0.; embed::DIMS]; inputs.len()]));
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let ctl = Arc::new(Control::default());
+        ctl.set_limits(Limits {
+            plugged_in_only: true,
+            ..Limits::default()
+        });
+        let builds = AtomicUsize::new(0);
+        let roots = [files.clone()];
+
+        let wait_chunks =
+            |target: usize, indexer: &std::thread::ScopedJoinHandle<'_, Result<()>>| {
+                let until = Instant::now() + Duration::from_secs(10);
+                while store.chunk_count() < target
+                    && !indexer.is_finished()
+                    && Instant::now() < until
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!indexer.is_finished());
+                assert_eq!(store.chunk_count(), target);
+            };
+
+        std::thread::scope(|s| {
+            let indexer = s.spawn(|| {
+                run_with(
+                    &store,
+                    &embedder,
+                    &roots,
+                    &ctl,
+                    true,
+                    Duration::from_millis(200),
+                    &mut || {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+            });
+
+            wait_chunks(1, &indexer);
+            assert_eq!(builds.load(Ordering::Relaxed), 1);
+
+            // Brief unplug shorter than grace keeps the live watcher and catches changes made meanwhile.
+            ctl.set_power(Power {
+                on_battery: true,
+                ..Power::default()
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            std::fs::write(files.join("b.txt"), "beta").unwrap();
+            ctl.set_power(Power::default());
+
+            wait_chunks(2, &indexer);
+            assert_eq!(builds.load(Ordering::Relaxed), 1);
+
+            // Sustained unplug past grace tears down the watcher; plugging back in rebuilds and rescans.
+            ctl.set_power(Power {
+                on_battery: true,
+                ..Power::default()
+            });
+            std::thread::sleep(Duration::from_millis(350));
+            std::fs::write(files.join("c.txt"), "gamma").unwrap();
+            ctl.set_power(Power::default());
+
+            wait_chunks(3, &indexer);
+            assert_eq!(builds.load(Ordering::Relaxed), 2);
+
+            ctl.reload();
+            indexer.join().unwrap().unwrap();
         });
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -98,7 +98,7 @@ one (from here on) refuses to start with a database from a newer one, and leaves
 - **Search history and saved searches:** `↑` on an empty bar brings back the last query a result
   was used from; `↑` again, while the selection is still at the top and the text unchanged, the one
   before (the newest 50 are kept). `Ctrl+K` → **Pin search** saves the query in the field; pinned
-  ones head the `:` palette, `Enter` puts one back in the field, and `Ctrl+K` → **Unpin search**
+  ones head the `/` palette, `Enter` puts one back in the field, and `Ctrl+K` → **Unpin search**
   removes it. These, and when files were opened, are in
   `~/.local/share/where-gemma/searches.toml` (`0600`).
 - **Listening before opening:** on an audio or video result, `Space` plays the sound from the
@@ -167,11 +167,11 @@ Window switching is a KRunner thing where-gemma does not do.
 
 ## Plugins
 
-- **Browser bookmarks and history (`bm:` / `bookmarks:`):** searches the titles and addresses in
+- **Browser bookmarks and history (`web:` / `bookmarks:`):** searches the titles and addresses in
   your local Firefox, Zen, LibreWolf, Waterfox, Chrome, Chromium, Brave, Edge, Vivaldi and Helium
   profiles, Flatpaks included. Every word must appear; bookmarks come before history, newest first.
   `Enter` opens the page in your default browser; `Ctrl+Enter` or `Ctrl+K` copies the URL. Nothing
-  is read until you use `bm:`, and a browser's own files are never opened by SQLite or changed:
+  is read until you use `web:`, and a browser's own files are never opened by SQLite or changed:
   each database (with its log) is copied into a private directory under `$XDG_RUNTIME_DIR`, read
   and deleted, and what was read stays in memory until the source changes. History is the newest
   20,000 pages of each profile.
@@ -310,7 +310,7 @@ where-gemma search "images: dog on a beach"   # up to 200 for images: and video:
 where-gemma search "p: fire"  # installed apps, without the model or index; "p:" lists them all
 where-gemma search "r: gemma" # git repositories under indexed folders ("r:" lists all)
 where-gemma search "recent: ext:pdf" # files lately opened or changed, newest first
-where-gemma search "bm: rust" # browser bookmarks and history
+where-gemma search "web: rust" # browser bookmarks and history
 where-gemma search "cb: screenshot of receipt" # search saved clipboard text & images ("cb:" lists recent)
 where-gemma clipboard clear  # wipe saved clipboard history
 where-gemma search "= 1280 * 1.75"  # built-in calculator & unit conversions (or any plugin prefix)
@@ -347,10 +347,10 @@ nothing wrong the bar is just the field; while indexing, paused or waiting it sa
 | `Alt+←/→`, `Ctrl+[/]` | Step through top matching pages, lines, or timestamps in the selected file (or click `<` / `>`) |
 | `Ctrl+C` / `Ctrl+Shift+C` | Copy image (for image files) or copy file (`text/uri-list`); `Ctrl+Shift+C` always copies the path |
 | `Ctrl+V` | Paste a clipboard image (or file) to search for visually similar files |
-| `Tab` | Files similar to the selected one (or autofill in the `:` palette) |
-| `:` (or click `:`) | Command & prefix palette with clickable examples; `:` mid-query autofills filters |
+| `Tab` | Files similar to the selected one (or autofill in the `/` palette) |
+| `/` (or click `/`) | Command & prefix palette with clickable examples; `/` mid-query autofills filters |
 | `ext:`/`type:`, `-ext:`/`-type:`, `in:`, `-in:`, `last:`, `after:`, `before:` | Inline filters and exclusions with live value autofill (e.g. `ext:pdf,md -in:archive last:7d`); filter-only queries list newest first without the GPU |
-| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:`, `cb:` `clip:`, `recent:`, `repo:` `r:`, `bm:` | At the start: search only that (becomes a chip) |
+| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:`, `cb:` `clip:`, `recent:`, `repo:` `r:`, `web:` | At the start: search only that (becomes a chip) |
 | `Backspace` on an empty field | Remove the chip, back to the search before |
 | `Esc` | Dismiss palette, remove the chip, else close |
 

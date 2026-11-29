@@ -407,8 +407,8 @@ impl Store {
             .collect();
         let mut mem = self.mem.write().unwrap();
         schema::same_model(conn, self.model.as_ref())?;
-        let removed = self.remove_rows(conn, path)?;
         let tx = conn.transaction()?;
+        let removed = remove_file_rows(&tx, path)?;
         tx.execute(
             "INSERT INTO files(path, mtime, size, code, mods) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -456,18 +456,45 @@ impl Store {
 
     /// How many files are indexed, in all or under `dir`.
     pub fn file_count(&self, conn: &Connection, dir: Option<&Path>) -> Result<usize> {
-        let under = dir.map_or_else(String::new, |d| {
-            format!("{}/", d.to_string_lossy().trim_end_matches('/'))
-        });
-        let n = under.chars().count() as i64;
-        let sql = "SELECT COUNT(*) FROM files WHERE substr(path, 1, ?2) = ?1";
-        Ok(conn.query_row(sql, params![under, n], |r| r.get(0))?)
+        let Some(dir) = dir else {
+            return Ok(conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?);
+        };
+        let (lo, hi) = dir_bounds(dir);
+        let sql = "SELECT COUNT(*) FROM files WHERE path >= ?1 AND path < ?2";
+        Ok(conn.query_row(sql, params![lo, hi], |r| r.get(0))?)
     }
 
     /// Removes a file, or everything under a directory.
     pub fn remove(&self, conn: &Connection, path: &Path) -> Result<()> {
-        let mut mem = self.mem.write().unwrap();
         let removed = self.remove_rows(conn, path)?;
+        let mut mem = self.mem.write().unwrap();
+        if let Some(mem) = mem.as_mut() {
+            mem.forget(&removed);
+            self.count.store(mem.ids.len(), Ordering::Relaxed);
+        } else {
+            let prev = self.count.load(Ordering::Relaxed);
+            self.count
+                .store(prev.saturating_sub(removed.len()), Ordering::Relaxed);
+        }
+        drop(mem);
+        if !removed.is_empty() {
+            *self.facets.write().unwrap() = None;
+        }
+        Ok(())
+    }
+
+    /// Removes many exact file paths in one SQLite transaction and one `Mem` pass.
+    pub fn remove_many(&self, conn: &mut Connection, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let tx = conn.transaction()?;
+        let mut removed = HashSet::new();
+        for path in paths {
+            removed.extend(remove_file_rows(&tx, path)?);
+        }
+        tx.commit()?;
+        let mut mem = self.mem.write().unwrap();
         if let Some(mem) = mem.as_mut() {
             mem.forget(&removed);
             self.count.store(mem.ids.len(), Ordering::Relaxed);
@@ -484,20 +511,16 @@ impl Store {
     }
 
     fn remove_rows(&self, conn: &Connection, path: &Path) -> Result<HashSet<i64>> {
-        let p = path.to_string_lossy();
-        // Prefix compare, not LIKE: `_` and `%` are common in file names.
-        let under = format!("{}/", p.trim_end_matches('/'));
-        let n = under.chars().count() as i64;
-        let mut stmt = conn.prepare(
-            "SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.path = ?1 OR substr(f.path, 1, ?3) = ?2",
+        let mut ids = remove_file_rows(conn, path)?;
+        let (lo, hi) = dir_bounds(path);
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.path >= ?1 AND f.path < ?2",
         )?;
-        let ids = stmt
-            .query_map(params![p, under, n], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        conn.execute(
-            "DELETE FROM files WHERE path = ?1 OR substr(path, 1, ?3) = ?2",
-            params![p, under, n],
-        )?;
+        for row in stmt.query_map(params![lo, hi], |r| r.get(0))? {
+            ids.insert(row?);
+        }
+        let mut del = conn.prepare_cached("DELETE FROM files WHERE path >= ?1 AND path < ?2")?;
+        del.execute(params![lo, hi])?;
         Ok(ids)
     }
 
@@ -1094,12 +1117,14 @@ impl Mem {
         let mut keep = 0;
         for i in 0..self.ids.len() {
             if !ids.contains(&self.ids[i]) {
-                self.ids[keep] = self.ids[i];
-                self.scopes[keep] = self.scopes[i];
-                self.dates[keep] = self.dates[i];
-                self.scales[keep] = self.scales[i];
-                self.vecs
-                    .copy_within(i * SHORT..(i + 1) * SHORT, keep * SHORT);
+                if keep != i {
+                    self.ids[keep] = self.ids[i];
+                    self.scopes[keep] = self.scopes[i];
+                    self.dates[keep] = self.dates[i];
+                    self.scales[keep] = self.scales[i];
+                    self.vecs
+                        .copy_within(i * SHORT..(i + 1) * SHORT, keep * SHORT);
+                }
                 keep += 1;
             }
         }
@@ -1109,6 +1134,27 @@ impl Mem {
         self.scales.truncate(keep);
         self.vecs.truncate(keep * SHORT);
     }
+}
+
+/// Inclusive lower / exclusive upper UTF-8 bounds for paths directly inside `dir/`,
+/// allowing SQLite to use the `files(path)` B-tree index instead of a full-table scan.
+fn dir_bounds(dir: &Path) -> (String, String) {
+    let base = dir.to_string_lossy();
+    let trimmed = base.trim_end_matches('/');
+    (format!("{trimmed}/"), format!("{trimmed}0"))
+}
+
+fn remove_file_rows(conn: &Connection, path: &Path) -> Result<HashSet<i64>> {
+    let p = path.to_string_lossy();
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.path = ?1",
+    )?;
+    let ids = stmt
+        .query_map([p.as_ref()], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut del = conn.prepare_cached("DELETE FROM files WHERE path = ?1")?;
+    del.execute([p.as_ref()])?;
+    Ok(ids)
 }
 
 struct Chunk {
@@ -2285,6 +2331,88 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_many_and_prefix_remove_keep_mem_and_counts_in_sync() {
+        let dir = std::env::temp_dir().join(format!("wg-remove-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+        let stamp = Stamp {
+            mtime: 10,
+            size: 1,
+            mods: 0,
+        };
+        let mut store = Store::open(&db).unwrap();
+        store.model = Some(Identity {
+            model: "m1".into(),
+            projector: None,
+        });
+        store.adopt_model().unwrap();
+
+        let paths = [
+            "/d/foo/a_100%.txt",
+            "/d/foo/sub/b.txt",
+            "/d/foo2/c.txt",
+            "/d/foo-bar/d.txt",
+            "/d/foo.txt",
+        ];
+        let mut conn = store.conn().unwrap();
+        for (i, raw) in paths.iter().enumerate() {
+            let (p, pieces) = one(raw, "content");
+            store
+                .put(&mut conn, &p, stamp, false, &pieces, &[unit(i)])
+                .unwrap();
+        }
+        // Populate lazy `Mem` so removals exercise both SQLite and `Mem::forget`.
+        let initial = store
+            .search(
+                &conn,
+                &unit(0),
+                "",
+                Scope::Files,
+                &Filter::default(),
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(initial.len(), 5);
+        assert_eq!(store.file_count(&conn, None).unwrap(), 5);
+        assert_eq!(
+            store.file_count(&conn, Some(Path::new("/d/foo"))).unwrap(),
+            2
+        );
+
+        // Removing `/d/foo` drops only `/d/foo/*`, leaving siblings `/d/foo2`, `/d/foo-bar`, `/d/foo.txt`.
+        store.remove(&conn, Path::new("/d/foo")).unwrap();
+        assert_eq!(store.chunk_count(), 3);
+        assert_eq!(store.file_count(&conn, None).unwrap(), 3);
+        assert_eq!(
+            store.file_count(&conn, Some(Path::new("/d/foo"))).unwrap(),
+            0
+        );
+
+        // `remove_many` clears multiple exact files in one transaction + `Mem` shift.
+        let batch = vec![PathBuf::from("/d/foo2/c.txt"), PathBuf::from("/d/foo.txt")];
+        store.remove_many(&mut conn, &batch).unwrap();
+        assert_eq!(store.chunk_count(), 1);
+        assert_eq!(store.file_count(&conn, None).unwrap(), 1);
+        let left = store
+            .search(
+                &conn,
+                &unit(3),
+                "",
+                Scope::Files,
+                &Filter::default(),
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].path, Path::new("/d/foo-bar/d.txt"));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

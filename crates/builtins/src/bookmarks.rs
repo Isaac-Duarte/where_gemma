@@ -1,4 +1,4 @@
-//! Built-in search of local browser bookmarks and history (`bm:`), Firefox and Chromium
+//! Built-in search of local browser bookmarks and history (`web:`), Firefox and Chromium
 //! families, Flatpaks included. Read-only: a live database is copied to a private directory and
 //! the copy is read, so nothing here ever opens or locks a browser's own file.
 
@@ -369,15 +369,15 @@ impl Bookmarks {
 
 impl Provider for Bookmarks {
     fn id(&self) -> &str {
-        "bm"
+        "web"
     }
 
     fn name(&self) -> &str {
-        "Bookmarks"
+        "Web"
     }
 
     fn prefixes(&self) -> &[&str] {
-        &["bm:", "bookmarks:"]
+        &["web:", "bookmarks:"]
     }
 
     fn unscoped(&self) -> bool {

@@ -3,8 +3,10 @@
 //! input. Both are dropped after `IDLE` without requests, or `LINGER` after the
 //! indexer is done, freeing GPU memory.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -202,13 +204,16 @@ enum Msg {
 }
 
 /// The embedder thread. `run` loads into the slot what `inputs` need, then embeds;
-/// emptying the slot frees the GPU.
+/// emptying the slot frees the GPU. Interactive search requests jump ahead of queued
+/// background batches.
 fn serve<M>(
     rx: mpsc::Receiver<Msg>,
+    loaded_flag: &AtomicBool,
     mut run: impl FnMut(&mut Option<M>, &[MultimodalInput]) -> Result<Vec<Vec<f32>>>,
 ) {
     let mut loaded = None;
     let unload = |loaded: &mut Option<M>| {
+        loaded_flag.store(false, Ordering::Relaxed);
         if loaded.take().is_some() {
             // Freed pages between live blocks stay resident until asked for.
             // SAFETY: takes no pointer.
@@ -221,17 +226,45 @@ fn serve<M>(
     let mut drop_at = hot + IDLE;
     // The last `Unavailable`: when, whether the inputs had media, and why.
     let mut failed: Option<(Instant, bool, String)> = None;
+    let mut queue: VecDeque<Msg> = VecDeque::new();
     loop {
-        let msg = match loaded {
-            Some(_) => rx.recv_timeout(drop_at.saturating_duration_since(Instant::now())),
-            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        if queue.is_empty() {
+            let msg = match loaded {
+                Some(_) => rx.recv_timeout(drop_at.saturating_duration_since(Instant::now())),
+                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            match msg {
+                Ok(m) => queue.push_back(m),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    unload(&mut loaded);
+                    drop_at = Instant::now() + IDLE;
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        while let Ok(m) = rx.try_recv() {
+            queue.push_back(m);
+        }
+        let next = if let Some(pos) = queue.iter().position(|m| {
+            matches!(
+                m,
+                Msg::Embed {
+                    interactive: true,
+                    ..
+                }
+            )
+        }) {
+            queue.remove(pos).expect("queued interactive request")
+        } else {
+            queue.pop_front().expect("non-empty queue")
         };
-        match msg {
-            Ok(Msg::Embed {
+        match next {
+            Msg::Embed {
                 inputs,
                 interactive,
                 reply,
-            }) => {
+            } => {
                 let media = has_media(&inputs);
                 // A failure with media (the projector) doesn't hold back text.
                 let recent = failed
@@ -249,6 +282,7 @@ fn serve<M>(
                                 failed = Some((Instant::now(), media, u.0.clone()));
                             }
                         }
+                        loaded_flag.store(loaded.is_some(), Ordering::Relaxed);
                         res
                     }
                 };
@@ -259,16 +293,11 @@ fn serve<M>(
                 let _ = reply.send(res);
             }
             // Only brings the drop forward, so a run of releases can't postpone it.
-            Ok(Msg::Release) => {
+            Msg::Release => {
                 if loaded.is_some() {
                     drop_at = drop_at.min(hot.max(Instant::now() + LINGER));
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                unload(&mut loaded);
-                drop_at = Instant::now() + IDLE;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -282,6 +311,22 @@ pub struct Embedder {
     /// `None` is a search's handle, which never waits.
     rest: Option<Rest>,
     identity: Option<Identity>,
+    loaded: Arc<AtomicBool>,
+    /// Count of active interactive searches; background callers yield before queueing.
+    interactive_gate: Arc<(Mutex<usize>, Condvar)>,
+}
+
+struct InteractiveGuard<'a>(&'a (Mutex<usize>, Condvar));
+
+impl Drop for InteractiveGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = self.0;
+        let mut count = lock.lock().unwrap();
+        *count -= 1;
+        if *count == 0 {
+            cv.notify_all();
+        }
+    }
 }
 
 impl Embedder {
@@ -300,10 +345,12 @@ impl Embedder {
         let identity = Identity::of(&model_path, mmproj.as_deref());
         let expected = identity.clone();
         let (tx, rx) = mpsc::channel();
+        let loaded = Arc::new(AtomicBool::new(false));
+        let loaded_flag = loaded.clone();
         std::thread::Builder::new()
             .name("embedder".into())
             .spawn(move || {
-                serve(rx, move |loaded, inputs| {
+                serve(rx, &loaded_flag, move |loaded, inputs| {
                     let unavailable =
                         |e: anyhow::Error| anyhow::Error::new(Unavailable(format!("{e:#}")));
                     // Caught here too, so a panic is sorted like an error: a load isn't the
@@ -341,7 +388,14 @@ impl Embedder {
             tx,
             rest: None,
             identity,
+            loaded,
+            interactive_gate: Arc::default(),
         }
+    }
+
+    /// Whether the embedding model is currently resident in memory.
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::Relaxed)
     }
 
     /// The model it was started with; `None` if that couldn't be read.
@@ -383,10 +437,14 @@ impl Embedder {
         mut run: impl FnMut(&[MultimodalInput]) -> Result<Vec<Vec<f32>>> + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
+        let loaded = Arc::new(AtomicBool::new(false));
+        let flag = loaded.clone();
         std::thread::spawn(move || {
             for msg in rx {
                 if let Msg::Embed { inputs, reply, .. } = msg {
-                    let _ = reply.send(run(&inputs));
+                    let res = run(&inputs);
+                    flag.store(res.is_ok(), Ordering::Relaxed);
+                    let _ = reply.send(res);
                 }
             }
         });
@@ -394,6 +452,8 @@ impl Embedder {
             tx,
             rest: None,
             identity: None,
+            loaded,
+            interactive_gate: Arc::default(),
         }
     }
 
@@ -435,13 +495,26 @@ impl Embedder {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
+        let interactive = self.rest.is_none();
+        let _guard = if interactive {
+            let mut count = self.interactive_gate.0.lock().unwrap();
+            *count += 1;
+            Some(InteractiveGuard(&self.interactive_gate))
+        } else {
+            let (lock, cv) = &*self.interactive_gate;
+            let mut count = lock.lock().unwrap();
+            while *count > 0 {
+                count = cv.wait(count).unwrap();
+            }
+            None
+        };
         let (reply, rx) = mpsc::channel();
         let gone = || anyhow::Error::new(Unavailable("the embedder thread is gone".into()));
         let start = Instant::now();
         self.tx
             .send(Msg::Embed {
                 inputs,
-                interactive: self.rest.is_none(),
+                interactive,
                 reply,
             })
             .map_err(|_| gone())?;
@@ -674,26 +747,35 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_failed_load_is_not_repeated_by_the_next_search() {
+    fn test_embedder<F>(run: F) -> Embedder
+    where
+        F: FnMut(&mut Option<()>, &[MultimodalInput]) -> Result<Vec<Vec<f32>>> + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel();
-        let (calls, seen) = mpsc::channel();
-        // No room for the projector; text works.
-        std::thread::spawn(move || {
-            serve::<()>(rx, move |_, inputs| {
-                calls.send(()).unwrap();
-                if has_media(inputs) {
-                    Err(Unavailable("no memory".into()).into())
-                } else {
-                    Ok(vec![Vec::new(); inputs.len()])
-                }
-            })
-        });
-        let embedder = Embedder {
+        let loaded = Arc::new(AtomicBool::new(false));
+        let flag = loaded.clone();
+        std::thread::spawn(move || serve::<()>(rx, &flag, run));
+        Embedder {
             tx,
             rest: None,
             identity: None,
-        };
+            loaded,
+            interactive_gate: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn a_failed_load_is_not_repeated_by_the_next_search() {
+        let (calls, seen) = mpsc::channel();
+        // No room for the projector; text works.
+        let embedder = test_embedder(move |_, inputs| {
+            calls.send(()).unwrap();
+            if has_media(inputs) {
+                Err(Unavailable("no memory".into()).into())
+            } else {
+                Ok(vec![Vec::new(); inputs.len()])
+            }
+        });
         let media = || {
             vec![MultimodalInput {
                 parts: vec![MultimodalPart::Audio(Vec::new())],
@@ -709,26 +791,20 @@ mod tests {
 
     #[test]
     fn the_thread_survives_a_panicking_call_and_drops_the_model() {
-        let (tx, rx) = mpsc::channel();
         let (calls, seen) = mpsc::channel();
-        std::thread::spawn(move || {
-            serve::<()>(rx, move |loaded, inputs| {
-                calls.send(loaded.is_some()).unwrap();
-                *loaded = Some(());
-                assert!(!has_media(inputs), "broken model");
-                Ok(vec![Vec::new(); inputs.len()])
-            })
+        let embedder = test_embedder(move |loaded, inputs| {
+            calls.send(loaded.is_some()).unwrap();
+            *loaded = Some(());
+            assert!(!has_media(inputs), "broken model");
+            Ok(vec![Vec::new(); inputs.len()])
         });
-        let embedder = Embedder {
-            tx,
-            rest: None,
-            identity: None,
-        };
         embedder.embed(vec!["q".into()]).unwrap();
+        assert!(embedder.is_loaded());
         let media = vec![MultimodalInput {
             parts: vec![MultimodalPart::Audio(Vec::new())],
         }];
         let err = embedder.run(media).unwrap_err();
+        assert!(!embedder.is_loaded());
         // Skipped rather than retried at once, but not remembered against the file.
         assert!(!err.is::<Unavailable>());
         assert!(!crate::index::extract::lasting(&err));
@@ -737,27 +813,71 @@ mod tests {
             "the model call failed: panicked: broken model"
         );
         embedder.embed(vec!["q".into()]).unwrap();
+        assert!(embedder.is_loaded());
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), [false, true, false]);
     }
 
     #[test]
     fn prewarm_loads_without_media_and_backs_off_like_a_search() {
-        let (tx, rx) = mpsc::channel();
         let (calls, seen) = mpsc::channel();
-        std::thread::spawn(move || {
-            serve::<()>(rx, move |_, inputs| {
-                calls.send(has_media(inputs)).unwrap();
-                Err(Unavailable("no memory".into()).into())
-            })
+        let embedder = test_embedder(move |_, inputs| {
+            calls.send(has_media(inputs)).unwrap();
+            Err(Unavailable("no memory".into()).into())
         });
-        let embedder = Embedder {
-            tx,
-            rest: None,
-            identity: None,
-        };
         embedder.prewarm();
         embedder.prewarm(); // reopening at once doesn't try again
         assert!(embedder.embed(vec!["q".into()]).is_err());
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), [false]);
+    }
+
+    #[test]
+    fn interactive_requests_jump_ahead_of_queued_background_batches() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let seen = order.clone();
+        let embedder = test_embedder(move |loaded, inputs| {
+            let label = match inputs[0].parts.first() {
+                Some(MultimodalPart::Text(t)) => t.clone(),
+                _ => String::new(),
+            };
+            seen.lock().unwrap().push(label.clone());
+            *loaded = Some(());
+            if label == "block" {
+                let _ = entered_tx.send(());
+                let _ = gate_rx.recv();
+            }
+            Ok(vec![Vec::new(); inputs.len()])
+        });
+        assert!(!embedder.is_loaded());
+
+        let bg = embedder.background(|_| {});
+        std::thread::scope(|s| {
+            let first = s.spawn(|| bg.embed(vec!["block".into()]).unwrap());
+            entered_rx.recv().unwrap();
+
+            // Queue a background batch, then an interactive search, before releasing `block`.
+            let (bg_reply, bg_done) = mpsc::channel();
+            embedder
+                .tx
+                .send(Msg::Embed {
+                    inputs: vec![MultimodalInput {
+                        parts: vec![MultimodalPart::Text("bg2".into())],
+                    }],
+                    interactive: false,
+                    reply: bg_reply,
+                })
+                .unwrap();
+            let search = s.spawn(|| embedder.embed(vec!["search".into()]).unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+
+            gate_tx.send(()).unwrap();
+            first.join().unwrap();
+            search.join().unwrap();
+            bg_done.recv().unwrap().unwrap();
+        });
+
+        assert!(embedder.is_loaded());
+        assert_eq!(*order.lock().unwrap(), ["block", "search", "bg2"]);
     }
 }

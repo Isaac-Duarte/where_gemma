@@ -552,6 +552,7 @@ impl Launcher {
         debounce: bool,
         search: Search,
     ) {
+        let debounce = debounce && !self.core.embedder.is_loaded();
         self.generation += 1;
         let generation = self.generation;
         self.next = Some(Job {
