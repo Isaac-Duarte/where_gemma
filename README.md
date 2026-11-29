@@ -33,7 +33,10 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   with every query word. Best chunk per file wins. Name matches need no model, so they are listed
   first; keyword matches stand in for meaning matches when the model can't be used.
 - **Code** lives in its own index: source files and everything inside a git repository (READMEs,
-  configs and images too). Start the query with `code:`.
+  configs and images too). Start the query with `code:` (or `c:`).
+- **One kind of media**: start the query with `images:` (`image:`, `i:`), `audio:` (`a:`) or
+  `video:` (`videos:`, `v:`) to search only image, audio or video files outside the code index. A
+  file is what its type says: a PDF's pages and a video's frames are not images.
 - **Model**: the model loads when the launcher opens (or the indexer needs it), the projector on the first image or audio; both are
   dropped to free GPU memory 3 minutes after a search, or 30 s after the indexer is done. The
   journal logs each load and unload. If the GPU can't hold the model, indexing waits (1 min,
@@ -147,6 +150,7 @@ where-gemma similar FILE     # open the launcher with files similar to FILE
 where-gemma index            # bring the index up to date once and exit
 where-gemma search "dentist invoice from last spring"
 where-gemma search "code: retry with exponential backoff"
+where-gemma search "images: dog on a beach"   # up to 200 for images: and video:, else 40
 where-gemma eval [DIR]       # recall@1/@5, MRR over DIR/corpus + DIR/queries.tsv (default evals/)
 ```
 
@@ -159,16 +163,22 @@ prompt all tie), so for tuning, write a `queries.tsv` over your own files and po
 
 **Launcher:** file-name matches appear first under **Names** (at most three) and stay where they
 are; meaning matches fill in under them. The right pane shows why the selected file matched, and the
-footer says what `Enter` will do with it. Like KRunner, it closes when you click elsewhere. With
+footer says what `Enter` will do with it. `images:` and `video:` show a **grid** of thumbnails
+instead (up to 200, video tiles with the matched moment and its time), and the footer names the
+selected file. Thumbnails are made off the UI thread for what is on or near the screen; a file that
+can't be drawn (HEIC on stock Aurora) shows its name. Like KRunner, the launcher closes when you
+click elsewhere. With
 nothing wrong the bar is just the field; while indexing, paused or waiting it says so at the right.
 
 | Key | Does |
 |---|---|
-| `↑/↓`, `Ctrl+P/N` | Select |
+| `↑/↓`, `Ctrl+P/N` | Select; in the grid, by row |
+| `←/→` | In the grid with the caret at the end of the text: next or previous tile (`←` only once you have moved the selection since typing). Otherwise they move the caret |
+| Click | Open; in the grid, select (double-click opens) |
 | `Enter` | Open, at the match when the app can |
 | `Ctrl+Enter` | Show in Dolphin |
 | `Tab` | Files similar to the selected one |
-| `code:` | Search code (becomes a **Code** chip) |
+| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:` | At the start: search only that (becomes a chip) |
 | `Backspace` on an empty field | Remove the chip, back to the search before |
 | `Esc` | Remove the chip, else close |
 
@@ -188,6 +198,9 @@ Default Applications), at the matched place when that app has a way to be told:
 Any other app (Dragon, Elisa and Haruna included), and slides, sheets and chapters, open the file
 from the start. With no default app at all, an installed one from the table is used. Apps start as
 their own systemd user units, so restarting where-gemma doesn't close them.
+
+Code files are never run by `Enter`: they open in an editor (your text editor when the type's
+default app can't jump to a line), or are only shown in the file manager.
 
 ## Build
 
@@ -211,7 +224,4 @@ Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `un
 
 ## Not yet
 
-The settings window (W4), the full window (grid, filters).
-
-Code files are never run by `Enter`: they open in an editor (your text editor when the type's
-default app can't jump to a line), or are only shown in the file manager.
+A full window with filters beyond the prefixes.

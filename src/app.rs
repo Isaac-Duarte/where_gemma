@@ -12,9 +12,11 @@ use crate::config::{self, data_dir, schedule};
 use crate::index::control::Control;
 use crate::index::embed::{self, Embedder};
 use crate::index::extract;
-use crate::index::store::{Hit, Quick, Store};
+use crate::index::store::{Hit, Quick, Scope, Store};
 
 const RESULTS: usize = 40;
+/// A grid of thumbnails holds many more than a list does.
+const GRID_RESULTS: usize = 200;
 
 /// Window app id, `.desktop` file and icon name, and the portal's app id.
 pub const APP_ID: &str = "io.github.Isaac_Duarte.WhereGemma";
@@ -160,23 +162,24 @@ impl Core {
 
     /// Name and keyword matches, without the model.
     pub fn quick(&self, query: &str) -> Result<Quick> {
-        let (code, q) = parse_query(query);
+        let (scope, q) = parse_query(query);
         let q: String = q.chars().take(2000).collect();
-        self.store.quick(&self.store.conn()?, &q, code, RESULTS)
+        self.store
+            .quick(&self.store.conn()?, &q, scope, results(scope))
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<Hit>> {
-        let (code, q) = parse_query(query);
+        let (scope, q) = parse_query(query);
         if q.is_empty() {
             return Ok(Vec::new());
         }
         let q: String = q.chars().take(2000).collect();
         let v = self
             .embedder
-            .embed(vec![embed::query_prompt(&q, code)])?
+            .embed(vec![embed::query_prompt(&q, scope == Scope::Code)])?
             .remove(0);
         self.store
-            .search(&self.store.conn()?, &v, &q, code, None, RESULTS)
+            .search(&self.store.conn()?, &v, &q, scope, None, results(scope))
     }
 
     /// Search by example: the file's first piece, embedded as a document.
@@ -200,14 +203,12 @@ impl Core {
         };
         let v = self.embedder.embed_parts(vec![input])?.remove(0);
         // Search the index the example itself would be in.
-        self.store.search(
-            &self.store.conn()?,
-            &v,
-            "",
-            extract::in_code_index(path),
-            Some(path),
-            RESULTS,
-        )
+        let scope = match extract::in_code_index(path) {
+            true => Scope::Code,
+            false => Scope::Files,
+        };
+        self.store
+            .search(&self.store.conn()?, &v, "", scope, Some(path), RESULTS)
     }
 }
 
@@ -234,11 +235,16 @@ pub fn time_left(left: Duration) -> String {
     }
 }
 
-/// `code:` searches the code index; everything else searches documents.
-pub fn parse_query(query: &str) -> (bool, &str) {
-    match query.strip_prefix("code:") {
-        Some(rest) => (true, rest.trim()),
-        None => (false, query.trim()),
+/// The scope a query's prefix asks for, and its words.
+fn parse_query(query: &str) -> (Scope, &str) {
+    let (scope, words) = Scope::split(query).unwrap_or((Scope::Files, query));
+    (scope, words.trim())
+}
+
+fn results(scope: Scope) -> usize {
+    match scope.is_grid() {
+        true => GRID_RESULTS,
+        false => RESULTS,
     }
 }
 

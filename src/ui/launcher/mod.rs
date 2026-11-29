@@ -1,6 +1,6 @@
 //! The launcher: a layer-shell panel anchored in the top part of the screen. It opens as a
 //! search bar and grows into two bands of results (names first, then meaning) and the evidence
-//! for the selected one.
+//! for the selected one, or into a grid of thumbnails for images and videos.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,20 +13,30 @@ use gpui_kit::*;
 
 use crate::app::Core;
 use crate::config::{self, Settings};
-use crate::index::store::Hit;
+use crate::index::store::{Hit, Scope};
 use crate::ui::notice::{Notice, notice};
 use crate::ui::preview::{self, Details, Source, file_name};
 use crate::ui::settings_window;
 use crate::ui::theme;
 
 mod draw;
+mod grid;
 mod search;
 
+use grid::Grid;
 use search::{Job, Trouble};
 
 actions!(
     launcher,
-    [SelectNext, SelectPrev, Close, FindSimilar, StepBack]
+    [
+        SelectNext,
+        SelectPrev,
+        TileLeft,
+        TileRight,
+        Close,
+        FindSimilar,
+        StepBack
+    ]
 );
 const CONTEXT: &str = "Launcher";
 /// The query field, which has its own uses for Tab and Backspace.
@@ -86,6 +96,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", Close, Some(CONTEXT)),
         KeyBinding::new("tab", FindSimilar, Some(FIELD)),
         KeyBinding::new("backspace", StepBack, Some(FIELD)),
+        KeyBinding::new("left", TileLeft, Some(FIELD)),
+        KeyBinding::new("right", TileRight, Some(FIELD)),
     ]);
 }
 
@@ -231,14 +243,14 @@ fn panel_height(body: Body) -> f32 {
 
 /// What the chip in the field narrows the search to.
 #[derive(Clone, Debug, PartialEq)]
-enum Scope {
-    Code,
+enum Chip {
+    Only(Scope),
     Similar(PathBuf),
 }
 
 /// Where Backspace on an empty field returns to.
 struct Step {
-    scope: Option<Scope>,
+    scope: Option<Chip>,
     query: String,
     selected: Option<PathBuf>,
 }
@@ -258,7 +270,7 @@ pub struct Launcher {
     core: Arc<Core>,
     input: Entity<InputState>,
     placeholder: &'static str,
-    scope: Option<Scope>,
+    scope: Option<Chip>,
     back: Vec<Step>,
     /// The name matches, then the rest.
     hits: Vec<Hit>,
@@ -270,6 +282,8 @@ pub struct Launcher {
     selected: usize,
     /// The user moved the selection, so it follows that file through new results.
     picked: bool,
+    /// They moved it since last typing, so in the grid ← moves it back, not the caret.
+    stepped: bool,
     /// The file to select once it is listed, after a step back.
     wanted: Option<PathBuf>,
     /// Counts searches asked for; `answered` and `listed` are the newest one the model has
@@ -293,6 +307,7 @@ pub struct Launcher {
     /// The panel height last requested, so the window is only resized on change.
     height: f32,
     scroll: ScrollHandle,
+    grid: Grid,
     /// Preview image per (path, loc): absent = not asked yet, `None` = rendering.
     thumbs: HashMap<Key, Option<Option<Arc<RenderImage>>>>,
     /// Enter's verb and the file's facts, likewise.
@@ -349,6 +364,7 @@ impl Launcher {
             query: String::new(),
             selected: 0,
             picked: false,
+            stepped: false,
             wanted: None,
             generation: 0,
             answered: 0,
@@ -363,6 +379,7 @@ impl Launcher {
             expanded: false,
             height,
             scroll: ScrollHandle::new(),
+            grid: Grid::default(),
             thumbs: HashMap::new(),
             details: HashMap::new(),
             shown: None,
@@ -402,19 +419,60 @@ impl Launcher {
         }
     }
 
-    fn reveal_selected(&self) {
-        self.scroll.scroll_to_item(self.child_of(self.selected));
+    fn grid_shown(&self) -> bool {
+        matches!(self.scope, Some(Chip::Only(only)) if only.is_grid())
     }
 
-    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn reveal_selected(&self) {
+        match self.grid_shown() {
+            true => self.grid.reveal(self.names, self.hits.len(), self.selected),
+            false => self.scroll.scroll_to_item(self.child_of(self.selected)),
+        }
+    }
+
+    /// Selects without scrolling: under a pointer, a second click must find the same tile.
+    fn pick(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.open_error = None;
         if ix < self.hits.len() {
             self.selected = ix;
             self.picked = true;
+            self.stepped = true;
             self.wanted = None;
-            self.reveal_selected();
         }
         cx.notify();
+    }
+
+    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.pick(ix, cx);
+        if ix < self.hits.len() {
+            self.reveal_selected();
+        }
+    }
+
+    /// ↑ and ↓: the next row of the list, or of the grid.
+    fn vertical(&mut self, down: bool, cx: &mut Context<Self>) {
+        let ix = match self.grid_shown() {
+            true => grid::step(self.names, self.hits.len(), self.selected, down),
+            false if down => self.selected + 1,
+            false => self.selected.saturating_sub(1),
+        };
+        self.select(ix, cx);
+    }
+
+    /// ← and → are the grid's only where they wouldn't edit the text: the caret at its end,
+    /// and for ←, a selection moved since the last keystroke.
+    fn sideways(&mut self, right: bool, cx: &mut Context<Self>) {
+        let input = self.input.read(cx);
+        let caret = input.selected_range();
+        let at_end = caret.is_empty() && caret.end == input.value().len();
+        let to = match right {
+            true => Some(self.selected + 1).filter(|ix| *ix < self.hits.len()),
+            false => self.selected.checked_sub(1).filter(|_| self.stepped),
+        };
+        match to {
+            Some(ix) if at_end && self.grid_shown() => self.select(ix, cx),
+            _ => cx.propagate(),
+        }
     }
 
     /// Opens off the UI thread: finding the default app and D-Bus calls can stall.
@@ -494,7 +552,7 @@ impl Launcher {
 
     fn body(&self, cx: &App) -> Body {
         let empty = self.input_empty(cx);
-        let like = matches!(self.scope, Some(Scope::Similar(_)));
+        let like = matches!(self.scope, Some(Chip::Similar(_)));
         let first_run = self.core.control.first_run();
         let results = !self.hits.is_empty()
             || self.trouble.is_some()
@@ -529,11 +587,14 @@ impl Launcher {
 
     fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let says = match self.scope {
-            Some(Scope::Similar(_)) => "Backspace to go back",
-            Some(Scope::Code) => "Describe the code",
-            None if !self.core.model_missing => "Describe what you are looking for",
-            None if self.core.store.chunk_count() > 0 => "Search file names",
-            None => "Add the model to start searching",
+            Some(Chip::Similar(_)) => "Backspace to go back",
+            Some(Chip::Only(Scope::Code)) => "Describe the code",
+            Some(Chip::Only(Scope::Images)) => "Describe the image",
+            Some(Chip::Only(Scope::Audio)) => "Describe the recording",
+            Some(Chip::Only(Scope::Video)) => "Describe the video",
+            _ if !self.core.model_missing => "Describe what you are looking for",
+            _ if self.core.store.chunk_count() > 0 => "Search file names",
+            _ => "Add the model to start searching",
         };
         if self.placeholder != says {
             self.placeholder = says;
@@ -554,7 +615,8 @@ impl Launcher {
             return;
         };
         let key = (hit.path.clone(), hit.loc.clone());
-        if !self.thumbs.contains_key(&key) {
+        // The grid has no preview pane to fill.
+        if !self.grid_shown() && !self.thumbs.contains_key(&key) {
             self.thumbs.insert(key.clone(), None);
             let (path, loc) = key.clone();
             let edge = (PICTURE * window.scale_factor()).ceil() as u32;
@@ -591,7 +653,7 @@ impl Launcher {
 
     fn source(&self, ix: usize) -> Source {
         match &self.scope {
-            Some(Scope::Similar(example)) => Source::Like(file_name(example)),
+            Some(Chip::Similar(example)) => Source::Like(file_name(example)),
             _ if ix < self.names => Source::Name,
             _ if self.by_words => Source::Words,
             _ => Source::Meaning,
@@ -600,7 +662,7 @@ impl Launcher {
 
     /// Moves the preview to the selected hit once its image is rendered and decoded.
     fn update_preview(&mut self) {
-        let Some(hit) = self.hits.get(self.selected) else {
+        let Some(hit) = self.hits.get(self.selected).filter(|_| !self.grid_shown()) else {
             self.shown = None;
             return;
         };

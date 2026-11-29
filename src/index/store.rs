@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 use rusqlite::{Connection, Statement, params};
 
-use crate::index::embed::DIMS;
+use crate::index::embed::{DIMS, Modality};
 use crate::index::extract::{self, Piece};
 
 /// Matryoshka prefix kept in RAM for the shortlist.
@@ -22,6 +22,8 @@ const NAME_BOOST: f32 = 0.15;
 /// Most name matches a semantic search brings in, and chunks of each it scores.
 const NAMED: usize = 20;
 const NAMED_CHUNKS: usize = 50;
+/// Most keyword matches a search reads.
+const FTS_HITS: usize = 200;
 const CHUNK_SQL: &str = "SELECT f.path, c.loc, c.text, c.vec, f.code, f.mtime FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id = ?1";
 /// Best chunks this close are copies of one document (measured: copies ~0.99,
 /// related-but-different files ~0.81-0.85, unrelated files <0.77).
@@ -53,6 +55,76 @@ pub struct Stamp {
     pub mods: i64,
 }
 
+/// What a search looks through. A file's own scope is the narrowest one holding it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything outside the code index.
+    #[default]
+    Files,
+    Code,
+    Images,
+    Audio,
+    Video,
+}
+
+/// What a query may start with to narrow it; each scope's own name comes first.
+const PREFIXES: [(&str, Scope); 10] = [
+    ("code:", Scope::Code),
+    ("images:", Scope::Images),
+    ("image:", Scope::Images),
+    ("audio:", Scope::Audio),
+    ("video:", Scope::Video),
+    ("videos:", Scope::Video),
+    ("c:", Scope::Code),
+    ("i:", Scope::Images),
+    ("a:", Scope::Audio),
+    ("v:", Scope::Video),
+];
+
+impl Scope {
+    /// The scope a query starts with, and the words after it.
+    pub fn split(typed: &str) -> Option<(Self, &str)> {
+        let typed = typed.trim_start();
+        PREFIXES
+            .iter()
+            .find_map(|(prefix, scope)| Some((*scope, typed.strip_prefix(prefix)?.trim_start())))
+    }
+
+    /// What a query of this scope starts with: nothing, for every file.
+    pub fn prefix(self) -> &'static str {
+        PREFIXES
+            .iter()
+            .find(|(_, scope)| *scope == self)
+            .map_or("", |(prefix, _)| prefix)
+    }
+
+    /// A file's own scope. Media is told by the file, not its pieces: a PDF's page images
+    /// and a video's frames are not images.
+    fn of(path: &Path, code: bool) -> Self {
+        match extract::modality(path) {
+            _ if code => Self::Code,
+            Some(Modality::Image) => Self::Images,
+            Some(Modality::Audio) => Self::Audio,
+            Some(Modality::Video) => Self::Video,
+            _ => Self::Files,
+        }
+    }
+
+    fn holds(self, own: Self) -> bool {
+        self == own || (self == Self::Files && own != Self::Code)
+    }
+
+    /// Shown as thumbnails rather than a list.
+    pub fn is_grid(self) -> bool {
+        matches!(self, Self::Images | Self::Video)
+    }
+
+    /// One kind of media, a small part of the index.
+    fn is_media(self) -> bool {
+        matches!(self, Self::Images | Self::Audio | Self::Video)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub path: PathBuf,
@@ -78,7 +150,8 @@ pub struct Quick {
 #[derive(Default)]
 struct Mem {
     ids: Vec<i64>,
-    code: Vec<bool>,
+    /// Each row's file's own scope.
+    scopes: Vec<Scope>,
     vecs: Vec<f32>, // SHORT floats per row, renormalized
 }
 
@@ -105,12 +178,14 @@ impl Store {
         );
         reclassify(&conn)?;
         let mut mem = Mem::default();
-        let mut stmt = conn
-            .prepare("SELECT c.id, f.code, c.vec FROM chunks c JOIN files f ON f.id = c.file_id")?;
+        let mut stmt = conn.prepare(
+            "SELECT c.id, f.code, c.vec, f.path FROM chunks c JOIN files f ON f.id = c.file_id",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             mem.ids.push(r.get(0)?);
-            mem.code.push(r.get(1)?);
+            let file = PathBuf::from(r.get::<_, String>(3)?);
+            mem.scopes.push(Scope::of(&file, r.get(1)?));
             mem.vecs.extend(short(&from_blob(&r.get::<_, Vec<u8>>(2)?)));
         }
         drop(rows);
@@ -183,9 +258,10 @@ impl Store {
         tx.commit()?;
         let mut mem = self.mem.write().unwrap();
         mem.forget(&removed);
+        let own = Scope::of(path, code);
         for (id, v) in added {
             mem.ids.push(id);
-            mem.code.push(code);
+            mem.scopes.push(own);
             mem.vecs.extend(v);
         }
         self.count.store(mem.ids.len(), Ordering::Relaxed);
@@ -231,13 +307,14 @@ impl Store {
 
     /// Matches that need no model, for while the user types: files by name, and files by the
     /// words in their text.
-    pub fn quick(&self, conn: &Connection, query: &str, code: bool, k: usize) -> Result<Quick> {
+    pub fn quick(&self, conn: &Connection, query: &str, scope: Scope, k: usize) -> Result<Quick> {
         let mut stmt = conn.prepare_cached(CHUNK_SQL)?;
         let mut seen = HashSet::new();
-        let mut words: Vec<Hit> = fts(conn, query, true)?
+        let within = self.ids_in(scope);
+        let mut words: Vec<Hit> = fts(conn, query, true, within.as_ref())?
             .into_iter()
             .filter_map(|id| chunk(&mut stmt, id))
-            .filter(|c| c.code == code)
+            .filter(|c| scope.holds(Scope::of(&c.hit.path, c.code)))
             .map(|c| c.hit)
             // A picture's or recording's text is only its name, which `named` matches itself.
             .filter(|h| h.path.file_name() != Some(h.text.as_ref()))
@@ -245,7 +322,7 @@ impl Store {
             .collect();
         let mut first =
             conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
-        let names = named(conn, query, code)?
+        let names = named(conn, query, scope)?
             .into_iter()
             .take(k)
             .filter_map(|(file, path)| {
@@ -262,6 +339,18 @@ impl Store {
         Ok(Quick { names, words })
     }
 
+    /// The chunks of a media scope, for cuts that must be made among them: they are too few
+    /// to survive a cut across the whole index. The other scopes are filtered after it.
+    fn ids_in(&self, scope: Scope) -> Option<HashSet<i64>> {
+        scope.is_media().then(|| {
+            let mem = self.mem.read().unwrap();
+            let rows = mem.ids.iter().zip(&mem.scopes);
+            rows.filter(|(_, own)| **own == scope)
+                .map(|(id, _)| *id)
+                .collect()
+        })
+    }
+
     /// Best chunk per file, best files first. `query_vec` is a full `DIMS` vector;
     /// `words` feed the keyword and name boosts; `exclude` drops one file (search by example).
     pub fn search(
@@ -269,11 +358,13 @@ impl Store {
         conn: &Connection,
         query_vec: &[f32],
         words: &str,
-        code: bool,
+        scope: Scope,
         exclude: Option<&Path>,
         k: usize,
     ) -> Result<Vec<Hit>> {
         let q = short(query_vec);
+        // A long video is many chunks, so a long list needs a longer shortlist.
+        let shortlist = SHORTLIST.max(4 * k);
         let mut ids: Vec<i64> = {
             let mem = self.mem.read().unwrap();
             let mut scored: Vec<(f32, i64)> = mem
@@ -282,21 +373,24 @@ impl Store {
                 .0
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| mem.code[*i] == code)
+                .filter(|(i, _)| scope.holds(mem.scopes[*i]))
                 .map(|(i, v)| (dot(&q, v), mem.ids[i]))
                 .collect();
-            let n = scored.len().min(SHORTLIST);
+            let n = scored.len().min(shortlist);
             if n > 0 {
                 scored.select_nth_unstable_by(n - 1, |a, b| b.0.total_cmp(&a.0));
             }
             scored[..n].iter().map(|s| s.1).collect()
         };
-        let keyword_hits: HashSet<i64> = fts(conn, words, false)?.into_iter().collect();
+        let within = self.ids_in(scope);
+        let keyword_hits: HashSet<i64> = fts(conn, words, false, within.as_ref())?
+            .into_iter()
+            .collect();
         ids.extend(&keyword_hits);
         let mut name_hits = HashSet::new();
         let mut of_file =
             conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?1 LIMIT ?2")?;
-        for (file, path) in named(conn, words, code)?.into_iter().take(NAMED) {
+        for (file, path) in named(conn, words, scope)?.into_iter().take(NAMED) {
             for id in of_file.query_map(params![file, NAMED_CHUNKS], |r| r.get(0))? {
                 ids.push(id?);
             }
@@ -314,7 +408,8 @@ impl Store {
             else {
                 continue; // removed since the shortlist was taken
             };
-            if is_code != code || exclude.is_some_and(|e| hit.path == e) {
+            if !scope.holds(Scope::of(&hit.path, is_code)) || exclude.is_some_and(|e| hit.path == e)
+            {
                 continue;
             }
             let mut boost = 0.0;
@@ -356,14 +451,14 @@ impl Mem {
         for i in 0..self.ids.len() {
             if !ids.contains(&self.ids[i]) {
                 self.ids[keep] = self.ids[i];
-                self.code[keep] = self.code[i];
+                self.scopes[keep] = self.scopes[i];
                 self.vecs
                     .copy_within(i * SHORT..(i + 1) * SHORT, keep * SHORT);
                 keep += 1;
             }
         }
         self.ids.truncate(keep);
-        self.code.truncate(keep);
+        self.scopes.truncate(keep);
         self.vecs.truncate(keep * SHORT);
     }
 }
@@ -418,9 +513,14 @@ fn reclassify(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Chunk ids containing every word of the query (FTS5, implicit AND). With `prefix`, a word
-/// only has to start one, and the ids come best first.
-fn fts(conn: &Connection, words: &str, prefix: bool) -> Result<Vec<i64>> {
+/// Chunk ids containing every word of the query (FTS5, implicit AND), `within` these if
+/// given. With `prefix`, a word only has to start one, and the ids come best first.
+fn fts(
+    conn: &Connection,
+    words: &str,
+    prefix: bool,
+    within: Option<&HashSet<i64>>,
+) -> Result<Vec<i64>> {
     let (star, order) = if prefix {
         ("*", "ORDER BY rank")
     } else {
@@ -435,10 +535,16 @@ fn fts(conn: &Connection, words: &str, prefix: bool) -> Result<Vec<i64>> {
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 {order} LIMIT 200"
+        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 {order}"
     ))?;
+    // Rows are read until 200 are wanted ones: a SQL LIMIT would cut before `within`.
     let ids = stmt
         .query_map([terms.join(" ")], |r| r.get(0))?
+        .filter(|id| match (id, within) {
+            (Ok(id), Some(within)) => within.contains(id),
+            _ => true,
+        })
+        .take(FTS_HITS)
         .collect::<rusqlite::Result<_>>()?;
     Ok(ids)
 }
@@ -446,7 +552,7 @@ fn fts(conn: &Connection, words: &str, prefix: bool) -> Result<Vec<i64>> {
 /// (id, path) of the files whose name has, for every query word, a word starting with it.
 /// Shortest name (the closest match) first, then newest.
 // shortcut: reads every file row on each keystroke; index the names (FTS5) if a big library lags.
-fn named(conn: &Connection, query: &str, code: bool) -> Result<Vec<(i64, PathBuf)>> {
+fn named(conn: &Connection, query: &str, scope: Scope) -> Result<Vec<(i64, PathBuf)>> {
     let terms: Vec<String> = query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -456,7 +562,7 @@ fn named(conn: &Connection, query: &str, code: bool) -> Result<Vec<(i64, PathBuf
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare_cached("SELECT id, path, mtime FROM files WHERE code = ?1")?;
-    let mut rows = stmt.query([code])?;
+    let mut rows = stmt.query([scope == Scope::Code])?;
     let mut found = Vec::new();
     while let Some(r) = rows.next()? {
         let path = PathBuf::from(r.get::<_, String>(1)?);
@@ -469,7 +575,7 @@ fn named(conn: &Connection, query: &str, code: bool) -> Result<Vec<(i64, PathBuf
             name.split(|c: char| !c.is_alphanumeric())
                 .any(|w| w.starts_with(t.as_str()))
         };
-        if terms.iter().all(has) {
+        if terms.iter().all(has) && scope.holds(Scope::of(&path, scope == Scope::Code)) {
             let rank = (name.len(), -r.get::<_, i64>(2)?);
             found.push((rank, r.get::<_, i64>(0)?, path));
         }
@@ -578,7 +684,9 @@ mod tests {
             (4, 3, 3)
         );
 
-        let hits = store.search(&conn, &unit(1), "", false, None, 10).unwrap();
+        let hits = store
+            .search(&conn, &unit(1), "", Scope::Files, None, 10)
+            .unwrap();
         assert_eq!(hits[0].path, Path::new("/d/b.md"));
         assert_eq!(hits.len(), 3, "code stays out of the document index");
 
@@ -593,7 +701,9 @@ mod tests {
                 &[unit(1)],
             )
             .unwrap();
-        let hits = store.search(&conn, &unit(1), "", false, None, 10).unwrap();
+        let hits = store
+            .search(&conn, &unit(1), "", Scope::Files, None, 10)
+            .unwrap();
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].similar.len(), 1);
         store.remove(&conn, Path::new("/d/b copy.md")).unwrap();
@@ -603,7 +713,7 @@ mod tests {
         mid[0] = 0.5f32.sqrt();
         mid[1] = 0.5f32.sqrt();
         let hits = store
-            .search(&conn, &mid, "apples", false, None, 10)
+            .search(&conn, &mid, "apples", Scope::Files, None, 10)
             .unwrap();
         assert_eq!(hits[0].path, Path::new("/d/a.md"));
 
@@ -666,7 +776,8 @@ mod tests {
                 .collect()
         };
         let quick = |q: &str, code| {
-            let found = store.quick(&conn, q, code, 10).unwrap();
+            let scope = if code { Scope::Code } else { Scope::Files };
+            let found = store.quick(&conn, q, scope, 10).unwrap();
             (names(&found.names), names(&found.words))
         };
         let only = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -689,7 +800,7 @@ mod tests {
         assert_eq!(quick("  ", false), (only(&[]), only(&[])));
         // A name hit points at a passage only if one has the words.
         let loc = |q: &str| {
-            store.quick(&conn, q, false, 10).unwrap().names[0]
+            store.quick(&conn, q, Scope::Files, 10).unwrap().names[0]
                 .loc
                 .clone()
         };
@@ -713,13 +824,124 @@ mod tests {
         // In the semantic search the name boost beats a weak vector match, not a strong one.
         let top = |vec: &[f32]| {
             let hits = store
-                .search(&conn, vec, "checklist", false, None, 10)
+                .search(&conn, vec, "checklist", Scope::Files, None, 10)
                 .unwrap();
             hits[0].path.clone()
         };
         assert_eq!(top(&unit(1)), Path::new("/d/scan_0042.txt"));
         let weak: Vec<f32> = unit(1).iter().map(|x| x * 0.1).collect();
         assert_eq!(top(&weak), Path::new("/d/tax_2024_checklist.md"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prefixes_name_their_scope_only_at_the_start() {
+        assert_eq!(Scope::split("code:"), Some((Scope::Code, "")));
+        assert_eq!(
+            Scope::split(" code: retry loop"),
+            Some((Scope::Code, "retry loop"))
+        );
+        for (scope, words) in [
+            (Scope::Code, "code c"),
+            (Scope::Images, "images image i"),
+            (Scope::Audio, "audio a"),
+            (Scope::Video, "video videos v"),
+        ] {
+            for word in words.split(' ') {
+                let typed = format!("{word}:dog");
+                assert_eq!(Scope::split(&typed), Some((scope, "dog")), "{word}");
+            }
+            assert_eq!(Scope::split(scope.prefix()), Some((scope, "")));
+        }
+        assert_eq!(Scope::Files.prefix(), "");
+        // What `prefix` writes back is the full name, whichever was typed.
+        assert_eq!(Scope::Images.prefix(), "images:");
+        for plain in [
+            "code",
+            "the photo: of",
+            "photography: tips",
+            "Video: x",
+            ":",
+            "p",
+            "a : b",
+            "plan a: walk",
+            "pv: x",
+            // Not images: `p:` is kept for programs, and the other words are only words.
+            "p: firefox",
+            "photo: dog",
+            "photos: dog",
+            "picture: dog",
+            "pictures: dog",
+        ] {
+            assert_eq!(Scope::split(plain), None, "{plain}");
+        }
+    }
+
+    #[test]
+    fn media_scopes_filter_before_any_cut() {
+        let dir = std::env::temp_dir().join(format!("wg-media-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let _ = std::fs::remove_file(&db);
+        let store = Store::open(&db).unwrap();
+        let mut conn = store.conn().unwrap();
+        let stamp = Stamp {
+            mtime: 1,
+            size: 1,
+            mods: 0,
+        };
+        let mut put = |path: String, code: bool, text: &str, vec: Vec<f32>| {
+            let piece = Piece {
+                loc: "info".into(),
+                text: text.into(),
+                media: None,
+            };
+            store
+                .put(&mut conn, Path::new(&path), stamp, code, &[piece], &[vec])
+                .unwrap();
+        };
+        // Text that beats the media on every count, more of it than any cut keeps.
+        for i in 0..SHORTLIST + 50 {
+            let mut vec = unit(0);
+            vec[1 + i % 200] = 0.4;
+            put(format!("/d/beach-{i}.md"), false, "beach beach beach", vec);
+        }
+        let weak: Vec<f32> = (0..DIMS).map(|i| f32::from(i == 700)).collect();
+        put("/d/beach.jpg".into(), false, "Camera beach", weak.clone());
+        put("/d/beach.mp3".into(), false, "Title: beach", weak.clone());
+        put("/d/beach.mp4".into(), false, "Title: beach", weak.clone());
+        // Not images: a PDF (whatever was embedded for it), and an image inside a repository.
+        put("/d/beach.pdf".into(), false, "beach", weak.clone());
+        // A real repository: opening the store sorts files into the code index by that.
+        std::fs::create_dir_all(dir.join("repo/.git")).unwrap();
+        let in_repo = dir.join("repo/beach.png").to_string_lossy().into_owned();
+        put(in_repo, true, "beach", weak.clone());
+        drop(put);
+        // Reopened, so the scopes are read back as well as added.
+        for store in [&Store::open(&db).unwrap(), &store] {
+            for (scope, file) in [
+                (Scope::Images, "/d/beach.jpg"),
+                (Scope::Audio, "/d/beach.mp3"),
+                (Scope::Video, "/d/beach.mp4"),
+            ] {
+                let only = vec![PathBuf::from(file)];
+                let paths = |hits: Vec<Hit>| hits.into_iter().map(|h| h.path).collect::<Vec<_>>();
+                let found = store.search(&conn, &unit(0), "beach", scope, None, 40);
+                assert_eq!(paths(found.unwrap()), only, "{scope:?} by meaning");
+                let quick = store.quick(&conn, "beach", scope, 40).unwrap();
+                assert_eq!(paths(quick.names), only, "{scope:?} by name");
+                // By words in its text alone.
+                let word = if scope == Scope::Images {
+                    "camera"
+                } else {
+                    "title"
+                };
+                let quick = store.quick(&conn, word, scope, 40).unwrap();
+                assert_eq!(paths(quick.words), only, "{scope:?} by words");
+            }
+            let all = store.search(&conn, &weak, "", Scope::Files, None, 1000);
+            assert!(all.unwrap().iter().all(|h| !h.path.starts_with(&dir)));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use gpui_kit::*;
 
-use super::{Launcher, Scope, Step};
+use super::{Chip, Launcher, Step};
 use crate::app::Core;
 use crate::index::embed::{self, Unavailable};
-use crate::index::store::{Hit, Quick};
+use crate::index::store::{Hit, Quick, Scope};
 
 /// How long a search may run before the name matches replace what's listed and
 /// "Searching by meaning…" shows. A warm model answers well inside it, so neither flickers.
@@ -102,21 +102,22 @@ fn reselect(picked: Option<&Path>, hits: &[Hit]) -> Option<usize> {
     picked.and_then(|p| hits.iter().position(|h| h.path == p))
 }
 
-/// The rest of a query typed with the `code:` prefix.
-fn code_prefix(typed: &str) -> Option<&str> {
-    Some(typed.trim_start().strip_prefix("code:")?.trim_start())
-}
-
 impl Launcher {
     /// The field changed.
     pub(super) fn typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_error = None;
-        if let Some(rest) = code_prefix(&self.value(cx)).map(str::to_string) {
-            (self.scope, self.back) = (Some(Scope::Code), Vec::new());
-            self.set_query(rest, window, cx);
+        self.stepped = false;
+        let value = self.value(cx);
+        if let Some((only, rest)) = Scope::split(&value) {
+            // What another scope found must not show as this one's.
+            if self.scope != Some(Chip::Only(only)) {
+                self.clear(cx);
+            }
+            (self.scope, self.back) = (Some(Chip::Only(only)), Vec::new());
+            self.set_query(rest.to_string(), window, cx);
         }
         // Typing replaces a search by example with a search by words.
-        if matches!(self.scope, Some(Scope::Similar(_))) {
+        if matches!(self.scope, Some(Chip::Similar(_))) {
             if self.value(cx).trim().is_empty() {
                 return;
             }
@@ -128,7 +129,7 @@ impl Launcher {
 
     /// Searches for what the field and chip say now.
     pub(super) fn search(&mut self, cx: &mut Context<Self>) {
-        if let Some(Scope::Similar(path)) = self.scope.clone() {
+        if let Some(Chip::Similar(path)) = self.scope.clone() {
             return self.search_like(path, cx);
         }
         let query = self.value(cx).trim().to_string();
@@ -136,7 +137,7 @@ impl Launcher {
             return self.clear(cx);
         }
         let full = match self.scope {
-            Some(Scope::Code) => format!("code:{query}"),
+            Some(Chip::Only(only)) => format!("{}{query}", only.prefix()),
             _ => query.clone(),
         };
         let q = full.clone();
@@ -174,7 +175,7 @@ impl Launcher {
         }
         self.set_query(String::new(), window, cx);
         self.open_error = None;
-        self.scope = Some(Scope::Similar(path.clone()));
+        self.scope = Some(Chip::Similar(path.clone()));
         self.clear(cx);
         self.search_like(path, cx);
     }
@@ -215,7 +216,7 @@ impl Launcher {
             }
             // Nothing to return to: the chip goes, the words stay.
             None => {
-                if matches!(self.scope.take(), Some(Scope::Similar(_))) {
+                if matches!(self.scope.take(), Some(Chip::Similar(_))) {
                     self.clear(cx);
                 }
             }
@@ -401,7 +402,7 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the gpui glob would shadow `#[test]`.
-    use super::{Found, Quick, bands, code_prefix, reselect, without_model};
+    use super::{Found, Quick, bands, reselect, without_model};
     use crate::index::store::Hit;
     use std::path::Path;
 
@@ -458,13 +459,5 @@ mod tests {
             (vec!["/1", "/2", "/3", "/4", "/w"], 3)
         );
         assert_eq!(bands(Found::default()).1, 0);
-    }
-
-    #[test]
-    fn the_code_prefix_becomes_a_chip() {
-        assert_eq!(code_prefix("code:"), Some(""));
-        assert_eq!(code_prefix(" code: retry loop"), Some("retry loop"));
-        assert_eq!(code_prefix("code"), None);
-        assert_eq!(code_prefix("the code: of law"), None);
     }
 }

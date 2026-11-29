@@ -12,13 +12,13 @@ use gpui_kit::*;
 
 use super::search::Trouble;
 use super::{
-    BAR_H, Body, CONTEXT, Close, FIRST_RUN_FOLDERS, FOOT_H, FindSimilar, LIST_W, Launcher, ROW_H,
-    Scope, SelectNext, SelectPrev, StepBack, close,
+    BAR_H, Body, CONTEXT, Chip, Close, FIRST_RUN_FOLDERS, FOOT_H, FindSimilar, LIST_W, Launcher,
+    ROW_H, SelectNext, SelectPrev, StepBack, TileLeft, TileRight, close,
 };
 use crate::config;
 use crate::config::power::Mode;
 use crate::desktop::tray;
-use crate::index::store::Hit;
+use crate::index::store::{Hit, Scope};
 use crate::ui::notice::{Click, Notice, Tone};
 use crate::ui::preview::{self, file_name, tilde};
 use crate::ui::settings_window;
@@ -29,8 +29,12 @@ impl Launcher {
         let p = palette(cx);
         let chip = self.scope.as_ref().map(|scope| {
             let label = match scope {
-                Scope::Code => "Code".to_string(),
-                Scope::Similar(path) => format!("Similar to {}", file_name(path)),
+                Chip::Only(Scope::Code) => "Code".to_string(),
+                Chip::Only(Scope::Images) => "Images".to_string(),
+                Chip::Only(Scope::Audio) => "Audio".to_string(),
+                Chip::Only(Scope::Video) => "Video".to_string(),
+                Chip::Only(Scope::Files) => "Files".to_string(),
+                Chip::Similar(path) => format!("Similar to {}", file_name(path)),
             };
             h_flex()
                 .id("scope")
@@ -206,27 +210,28 @@ impl Launcher {
             })
     }
 
+    /// What the band under the name matches is headed.
+    pub(super) fn rest_title(&self) -> &'static str {
+        match self.scope {
+            Some(Chip::Similar(_)) => "Similar files",
+            _ if self.by_words => "Words",
+            Some(Chip::Only(Scope::Code)) => "Meaning · code",
+            Some(Chip::Only(Scope::Images)) => "Meaning · images",
+            Some(Chip::Only(Scope::Audio)) => "Meaning · audio",
+            Some(Chip::Only(Scope::Video)) => "Meaning · video",
+            Some(Chip::Only(Scope::Files)) | None => "Meaning",
+        }
+    }
+
+    /// Only names are listed while the model is still at it.
+    pub(super) fn meaning_pending(&self) -> bool {
+        self.hits.len() == self.names && self.slow && self.searching()
+    }
+
     fn list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette(cx);
-        let header = |title: &'static str, note: &'static str| {
-            h_flex()
-                .flex_none()
-                .justify_between()
-                .px_2()
-                .pt_2()
-                .pb_1()
-                .text_size(px(12.))
-                .text_color(p.ink3)
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(note)
-                .into_any_element()
-        };
-        let rest = match self.scope {
-            Some(Scope::Similar(_)) => "Similar files",
-            _ if self.by_words => "Words",
-            Some(Scope::Code) => "Meaning · code",
-            None => "Meaning",
-        };
+        let header = |title, note| band(title, note, p).into_any_element();
+        let rest = self.rest_title();
         let mut rows = Vec::new();
         if self.names > 0 {
             rows.push(header("Names", "instant"));
@@ -237,18 +242,9 @@ impl Launcher {
             }
             rows.push(self.row(ix, hit, cx).into_any_element());
         }
-        if self.hits.len() == self.names && self.slow && self.searching() {
+        if self.meaning_pending() {
             rows.push(header(rest, ""));
-            rows.push(
-                div()
-                    .flex_none()
-                    .px_2p5()
-                    .py_1p5()
-                    .text_size(px(13.))
-                    .text_color(p.ink3)
-                    .child("Searching by meaning…")
-                    .into_any_element(),
-            );
+            rows.push(searching_by_meaning(p).into_any_element());
         }
         v_flex()
             .id("results")
@@ -367,7 +363,7 @@ impl Launcher {
         };
         let step = |label: &'static str| Button::new("next-step").outline().label(label);
         let step = match &self.scope {
-            Some(Scope::Similar(_)) => None,
+            Some(Chip::Similar(_)) => None,
             _ if unread == 0 && !held => Some(step("Check folders").on_click(cx.listener(
                 |this, _, window, cx| {
                     close(window, cx);
@@ -376,8 +372,9 @@ impl Launcher {
             ))),
             scope => {
                 let (label, to) = match scope {
-                    Some(Scope::Code) => ("Search documents instead", None),
-                    _ => ("Search code instead", Some(Scope::Code)),
+                    Some(Chip::Only(Scope::Code)) => ("Search documents instead", None),
+                    Some(Chip::Only(_)) => ("Search all files instead", None),
+                    _ => ("Search code instead", Some(Chip::Only(Scope::Code))),
                 };
                 Some(step(label).on_click(cx.listener(move |this, _, _, cx| {
                     this.scope = to.clone();
@@ -448,12 +445,40 @@ impl Launcher {
                 .child(div().min_w_0().truncate().child(n.foot))
         });
         let selected = self.hits.get(self.selected);
+        // The list's preview pane names the selected file; the grid has only this.
+        let named = selected.filter(|_| self.grid_shown()).map(|hit| {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .child(
+                    div()
+                        .max_w(px(260.))
+                        .flex_none()
+                        .truncate()
+                        .text_color(p.ink)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(file_name(&hit.path)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
+                        .child(hit.path.parent().map(tilde).unwrap_or_default()),
+                )
+        });
+        let left = match named {
+            Some(named) => named.children(status.map(|s| s.flex_none().max_w(px(200.)))),
+            None => div().flex_1().min_w_0().children(status),
+        };
         let verb = selected.map(|hit| {
             let key = (hit.path.clone(), hit.loc.clone());
             let details = self.details.get(&key).and_then(Option::as_ref);
             details.map_or_else(|| "Open".to_string(), |d| d.verb.clone())
         });
-        bar.child(div().flex_1().min_w_0().children(status))
+        bar.child(left)
             .children(verb.map(|verb| {
                 key("↵", verb)
                     .text_color(p.ink)
@@ -472,6 +497,7 @@ impl Launcher {
         let nothing = self.hits.is_empty() && !self.searching() && self.trouble.is_none();
         let panes = match &self.shown {
             _ if nothing => self.nothing(cx),
+            _ if self.grid_shown() => self.tiles(cx),
             shown => {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -651,6 +677,30 @@ impl Launcher {
     }
 }
 
+/// A band's heading.
+pub(super) fn band(title: &'static str, note: &'static str, p: Palette) -> Div {
+    h_flex()
+        .flex_none()
+        .justify_between()
+        .px_2()
+        .pt_2()
+        .pb_1()
+        .text_size(px(12.))
+        .text_color(p.ink3)
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(note)
+}
+
+pub(super) fn searching_by_meaning(p: Palette) -> Div {
+    div()
+        .flex_none()
+        .px_2p5()
+        .py_1p5()
+        .text_size(px(13.))
+        .text_color(p.ink3)
+        .child("Searching by meaning…")
+}
+
 /// The state's glyph: a ring while indexing, else its icon.
 fn glyph(notice: &Notice, color: Hsla, p: Palette) -> Option<AnyElement> {
     match (notice.progress, &notice.icon) {
@@ -673,16 +723,15 @@ impl Render for Launcher {
         self.fit_height(body, window, cx);
         self.sync_placeholder(window, cx);
         self.request(window, cx);
+        self.request_tiles(window, cx);
         self.update_preview();
 
         v_flex()
             .key_context(CONTEXT)
-            .on_action(
-                cx.listener(|this, _: &SelectNext, _, cx| this.select(this.selected + 1, cx)),
-            )
-            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
-                this.select(this.selected.saturating_sub(1), cx)
-            }))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.vertical(true, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.vertical(false, cx)))
+            .on_action(cx.listener(|this, _: &TileLeft, _, cx| this.sideways(false, cx)))
+            .on_action(cx.listener(|this, _: &TileRight, _, cx| this.sideways(true, cx)))
             .on_action(cx.listener(|this, _: &Close, window, cx| match this.scope {
                 Some(_) => this.step_back(window, cx),
                 None => close(window, cx),

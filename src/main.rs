@@ -5,7 +5,7 @@
 //! `where-gemma find Q`       open the launcher with Q typed in
 //! `where-gemma similar FILE` open the launcher with files similar to FILE
 //! `where-gemma index`      bring the index up to date once, then exit
-//! `where-gemma search Q`   print results for Q (prefix `code:` for the code index)
+//! `where-gemma search Q`   print results for Q (`code:`, `images:`, `audio:`, `video:` or `c:`, `i:`, `a:`, `v:` narrow it)
 //! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
 
 mod app;
