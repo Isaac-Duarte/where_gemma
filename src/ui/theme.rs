@@ -272,6 +272,7 @@ pub fn icon(name: IconName) -> Icon {
 icon_assets!(
     Extra,
     [
+        AppWindow,
         AudioLines,
         CircleMinus,
         Clock,

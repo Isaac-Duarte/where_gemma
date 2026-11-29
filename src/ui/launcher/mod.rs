@@ -1,9 +1,9 @@
 //! The launcher: a layer-shell panel anchored in the top part of the screen. It opens as a
-//! search bar and grows into two bands of results (names first, then meaning) and the evidence
+//! search bar and grows into bands of results (apps, file names, then meaning) and the evidence
 //! for the selected one, or into a grid of thumbnails for images and videos.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,16 +13,19 @@ use gpui_kit::*;
 
 use crate::app::Core;
 use crate::config::{self, Settings};
+use crate::desktop::apps::{self, App as Program};
 use crate::index::store::{Hit, Scope};
 use crate::ui::notice::{Notice, notice};
 use crate::ui::preview::{self, Details, Source, file_name};
 use crate::ui::settings_window;
 use crate::ui::theme;
 
+mod catalog;
 mod draw;
 mod grid;
 mod search;
 
+use catalog::Catalog;
 use grid::Grid;
 use search::{Job, Trouble};
 
@@ -88,6 +91,8 @@ pub fn watch<V: 'static, T: PartialEq + 'static>(
 }
 
 pub fn init(cx: &mut App) {
+    // So the first launcher already has them.
+    catalog::rescan(cx);
     cx.bind_keys([
         KeyBinding::new("down", SelectNext, Some(CONTEXT)),
         KeyBinding::new("up", SelectPrev, Some(CONTEXT)),
@@ -272,6 +277,10 @@ pub struct Launcher {
     placeholder: &'static str,
     scope: Option<Chip>,
     back: Vec<Step>,
+    /// The apps that match, listed above the files. Rows count these first, then `hits`.
+    apps: Vec<Arc<Program>>,
+    /// The first app is a good enough match to be what Enter means.
+    good_app: bool,
     /// The name matches, then the rest.
     hits: Vec<Hit>,
     names: usize,
@@ -315,7 +324,7 @@ pub struct Launcher {
     /// What the preview pane shows: the selected hit, or the one before it while the
     /// selected hit's image is still on the way.
     shown: Option<(Hit, Source, Option<Arc<RenderImage>>)>,
-    _subs: [Subscription; 2],
+    _subs: [Subscription; 3],
     _ticker: Task<()>,
 }
 
@@ -337,6 +346,9 @@ impl Launcher {
                 close(window, cx);
             }
         });
+        // What was installed or removed since the last look.
+        catalog::rescan(cx);
+        let scanned = cx.observe_global::<Catalog>(|this, cx| this.list_apps(cx));
         let _ticker = watch(cx, Self::indexing_drawn);
         let height = panel_height(idle_body(&core));
         // A resize asked for before the surface's first configure is lost (`find` with the
@@ -358,6 +370,8 @@ impl Launcher {
             placeholder: "",
             scope: None,
             back: Vec::new(),
+            apps: Vec::new(),
+            good_app: false,
             hits: Vec::new(),
             names: 0,
             by_words: false,
@@ -383,7 +397,7 @@ impl Launcher {
             thumbs: HashMap::new(),
             details: HashMap::new(),
             shown: None,
-            _subs: [typed, blur],
+            _subs: [typed, blur, scanned],
             _ticker,
         }
     }
@@ -393,7 +407,7 @@ impl Launcher {
     fn indexing_drawn(&self) -> Drawn {
         let control = &self.core.control;
         let first_run = control.first_run();
-        let counts = (first_run || self.hits.is_empty()).then(|| {
+        let counts = (first_run || self.rows() == 0).then(|| {
             let s = control.status();
             (s.done, s.total, s.eta.map(crate::app::time_left))
         });
@@ -410,12 +424,76 @@ impl Launcher {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
+    /// The rows that can be selected: the apps, then the files.
+    fn rows(&self) -> usize {
+        self.apps.len() + self.hits.len()
+    }
+
+    /// The file on row `ix`; `None` for an app's.
+    fn hit(&self, ix: usize) -> Option<&Hit> {
+        self.hits.get(ix.checked_sub(self.apps.len())?)
+    }
+
+    /// What tells a row apart: the file, or the app's desktop entry.
+    fn path_at(&self, ix: usize) -> Option<&Path> {
+        match self.apps.get(ix) {
+            Some(app) => Some(&app.file),
+            None => self.hit(ix).map(|h| h.path.as_path()),
+        }
+    }
+
     /// The list's child that is row `ix`: the band headers sit between rows.
     fn child_of(&self, ix: usize) -> usize {
-        match ix {
+        if ix == 0 {
             // Keeps the first header in view.
-            0 => 0,
-            _ => ix + usize::from(self.names > 0) + usize::from(ix >= self.names),
+            return 0;
+        }
+        let (apps, names) = (self.apps.len(), self.names);
+        let headers = [
+            apps > 0,
+            names > 0 && ix >= apps,
+            !self.hits.is_empty() && ix >= apps + names,
+        ];
+        ix + headers.into_iter().filter(|h| *h).count()
+    }
+
+    /// The programs scope lists every app and no files.
+    fn programs(&self) -> bool {
+        self.scope == Some(Chip::Only(Scope::Programs))
+    }
+
+    /// Lists the apps for what the field and chip say now; a file scope has none.
+    fn list_apps(&mut self, cx: &mut Context<Self>) {
+        let all = self.programs();
+        let (apps, good) = match cx.try_global::<Catalog>() {
+            Some(catalog) if all || self.scope.is_none() => {
+                apps::find(&catalog.apps, &self.value(cx), all)
+            }
+            _ => (Vec::new(), false),
+        };
+        self.relist(|this| (this.apps, this.good_app) = (apps, good));
+        cx.notify();
+    }
+
+    /// Changes the rows and puts the selection back: on the picked one if it is still listed,
+    /// else on the default.
+    fn relist(&mut self, change: impl FnOnce(&mut Self)) {
+        let was = self.path_at(self.selected).map(Path::to_path_buf);
+        let keep = self
+            .wanted
+            .clone()
+            .or_else(|| was.clone().filter(|_| self.picked));
+        change(self);
+        let rows = (0..self.rows()).filter_map(|ix| self.path_at(ix));
+        let found = search::reselect(keep.as_deref(), rows);
+        let ix =
+            found.unwrap_or_else(|| default_row(self.good_app, self.apps.len(), self.hits.len()));
+        let moved = ix != self.selected || was.as_deref() != self.path_at(ix);
+        self.picked = found.is_some();
+        self.selected = ix;
+        // Scroll only when the selection moves, so a wheel-scrolled list stays put.
+        if moved {
+            self.reveal_selected();
         }
     }
 
@@ -433,7 +511,7 @@ impl Launcher {
     /// Selects without scrolling: under a pointer, a second click must find the same tile.
     fn pick(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.open_error = None;
-        if ix < self.hits.len() {
+        if ix < self.rows() {
             self.selected = ix;
             self.picked = true;
             self.stepped = true;
@@ -444,7 +522,7 @@ impl Launcher {
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.pick(ix, cx);
-        if ix < self.hits.len() {
+        if ix < self.rows() {
             self.reveal_selected();
         }
     }
@@ -466,7 +544,7 @@ impl Launcher {
         let caret = input.selected_range();
         let at_end = caret.is_empty() && caret.end == input.value().len();
         let to = match right {
-            true => Some(self.selected + 1).filter(|ix| *ix < self.hits.len()),
+            true => Some(self.selected + 1).filter(|ix| *ix < self.rows()),
             false => self.selected.checked_sub(1).filter(|_| self.stepped),
         };
         match to {
@@ -477,18 +555,23 @@ impl Launcher {
 
     /// Opens off the UI thread: finding the default app and D-Bus calls can stall.
     fn open_selected(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.hits.get(self.selected) else {
+        let app = self.apps.get(self.selected).cloned();
+        let file = self
+            .hit(self.selected)
+            .map(|hit| (hit.path.clone(), hit.loc.clone()));
+        // An app has no folder to show.
+        if (app.is_some() && reveal) || (app.is_none() && file.is_none()) {
             return;
-        };
+        }
         if std::mem::replace(&mut self.opening, true) {
             return;
         }
-        let (path, loc) = (hit.path.clone(), hit.loc.clone());
         let task = cx.background_executor().spawn(async move {
-            if reveal {
-                crate::desktop::open::reveal(&path)
-            } else {
-                crate::desktop::open::open(&path, &loc)
+            match (app, file) {
+                (Some(app), _) => apps::launch(&app),
+                (None, Some((path, _))) if reveal => crate::desktop::open::reveal(&path),
+                (None, Some((path, loc))) => crate::desktop::open::open(&path, &loc),
+                (None, None) => Ok(()),
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -554,7 +637,7 @@ impl Launcher {
         let empty = self.input_empty(cx);
         let like = matches!(self.scope, Some(Chip::Similar(_)));
         let first_run = self.core.control.first_run();
-        let results = !self.hits.is_empty()
+        let results = self.rows() > 0
             || self.trouble.is_some()
             || self.open_error.is_some()
             || (self.slow && self.searching())
@@ -592,6 +675,7 @@ impl Launcher {
             Some(Chip::Only(Scope::Images)) => "Describe the image",
             Some(Chip::Only(Scope::Audio)) => "Describe the recording",
             Some(Chip::Only(Scope::Video)) => "Describe the video",
+            Some(Chip::Only(Scope::Programs)) => "Type a program's name",
             _ if !self.core.model_missing => "Describe what you are looking for",
             _ if self.core.store.chunk_count() > 0 => "Search file names",
             _ => "Add the model to start searching",
@@ -611,7 +695,7 @@ impl Launcher {
     /// Finds or renders the selected hit's preview image, and reads its details, off the UI
     /// thread.
     fn request(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.hits.get(self.selected) else {
+        let Some(hit) = self.hit(self.selected) else {
             return;
         };
         let key = (hit.path.clone(), hit.loc.clone());
@@ -651,7 +735,9 @@ impl Launcher {
         }
     }
 
+    /// Why the file on row `ix` is listed.
     fn source(&self, ix: usize) -> Source {
+        let ix = ix.saturating_sub(self.apps.len());
         match &self.scope {
             Some(Chip::Similar(example)) => Source::Like(file_name(example)),
             _ if ix < self.names => Source::Name,
@@ -662,7 +748,7 @@ impl Launcher {
 
     /// Moves the preview to the selected hit once its image is rendered and decoded.
     fn update_preview(&mut self) {
-        let Some(hit) = self.hits.get(self.selected).filter(|_| !self.grid_shown()) else {
+        let Some(hit) = self.hit(self.selected).filter(|_| !self.grid_shown()) else {
             self.shown = None;
             return;
         };
@@ -674,6 +760,14 @@ impl Launcher {
         } else if self.shown.is_none() {
             self.shown = Some((hit.clone(), source, None));
         }
+    }
+}
+
+/// Where the selection starts: on an app only if it is a good match, or there is nothing else.
+fn default_row(good_app: bool, apps: usize, hits: usize) -> usize {
+    match good_app || hits == 0 {
+        true => 0,
+        false => apps,
     }
 }
 

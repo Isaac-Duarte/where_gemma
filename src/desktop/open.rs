@@ -3,11 +3,12 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
 
+use crate::desktop::data_dirs;
 use crate::index::embed::Modality;
 use crate::index::extract;
 
@@ -228,7 +229,7 @@ fn command(id: &str, exec: &str, spot: Spot, path: &Path) -> Option<Vec<OsString
 }
 
 /// Splits a desktop entry `Exec=` value, honouring its double quotes and backslashes.
-fn split_exec(exec: &str) -> Vec<String> {
+pub(super) fn split_exec(exec: &str) -> Vec<String> {
     let (mut out, mut cur) = (Vec::new(), String::new());
     let (mut quoted, mut started) = (false, false);
     let mut chars = exec.chars();
@@ -253,14 +254,8 @@ fn split_exec(exec: &str) -> Vec<String> {
 }
 
 fn exec_line(id: &str) -> Option<String> {
-    let home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
-        });
-    let dirs = std::env::var_os("XDG_DATA_DIRS").unwrap_or("/usr/local/share:/usr/share".into());
-    let entry = std::iter::once(home)
-        .chain(std::env::split_paths(&dirs))
+    let entry = data_dirs()
+        .into_iter()
         .find_map(|d| std::fs::read_to_string(d.join("applications").join(id)).ok())?;
     entry
         .lines()
@@ -293,18 +288,31 @@ fn run(cmd: &mut Command) -> Result<()> {
 /// waiting: never wait on the user manager, which has taken 30 s to act on a busy session.
 // shortcut: an app started just before our service restarts, and not yet moved, dies with it.
 pub fn launch(argv: &[impl AsRef<OsStr>]) -> Result<()> {
+    launch_as(argv, None, None)
+}
+
+/// `launch`, naming the scope after the app's id (which the desktop reads back from it) and
+/// starting in `dir`.
+pub(super) fn launch_as(
+    argv: &[impl AsRef<OsStr>],
+    app: Option<&str>,
+    dir: Option<&Path>,
+) -> Result<()> {
     let (program, args) = argv.split_first().context("nothing to run")?;
     let program = Path::new(program.as_ref());
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .with_context(|| {
-            let name = program.file_name().unwrap_or_default().to_string_lossy();
-            format!("couldn't start {name}")
-        })?;
+        .process_group(0);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let mut child = command.spawn().with_context(|| {
+        let name = program.file_name().unwrap_or_default().to_string_lossy();
+        format!("couldn't start {name}")
+    })?;
     let pid = child.id().to_string();
     let adopt = Command::new("busctl")
         .args([
@@ -316,7 +324,7 @@ pub fn launch(argv: &[impl AsRef<OsStr>]) -> Result<()> {
             "org.freedesktop.systemd1.Manager",
             "StartTransientUnit",
             "ssa(sv)a(sa(sv))",
-            &format!("app-wheregemma-{pid}.scope"),
+            &scope_name(app, &pid),
             "fail",
             "1",
             "PIDs",
@@ -335,6 +343,25 @@ pub fn launch(argv: &[impl AsRef<OsStr>]) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// `app-<launcher>-<id>-<n>.scope`, the id escaped as systemd does: a `-` in it would end it.
+fn scope_name(app: Option<&str>, pid: &str) -> String {
+    let Some(app) = app else {
+        return format!("app-wheregemma-{pid}.scope");
+    };
+    // Cut so that even all escaped it stays under the 255 a unit name may be.
+    let id: String = app
+        .bytes()
+        .take(50)
+        .enumerate()
+        .map(|(i, b)| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':' => char::from(b).to_string(),
+            b'.' if i > 0 => ".".into(),
+            _ => format!("\\x{b:02x}"),
+        })
+        .collect();
+    format!("app-wheregemma-{id}-{pid}.scope")
 }
 
 fn file_uri(path: &Path) -> String {
@@ -370,7 +397,7 @@ pub fn reveal(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Plan, Spot, command, fallback, launch, split_exec, spot, words};
+    use super::{Plan, Spot, command, fallback, launch, scope_name, split_exec, spot, words};
     use std::path::Path;
 
     fn argv(id: &str, exec: &str, spot: Spot, path: &str) -> Option<Vec<String>> {
@@ -567,6 +594,16 @@ mod tests {
             "Open in editor · never runs"
         );
         assert_eq!(words(&Plan::Reveal, true), "Show in folder");
+    }
+
+    #[test]
+    fn scopes_name_the_app_without_breaking_the_unit_name() {
+        assert_eq!(scope_name(None, "7"), "app-wheregemma-7.scope");
+        assert_eq!(
+            scope_name(Some("org.kde.foo-bar é"), "7"),
+            r"app-wheregemma-org.kde.foo\x2dbar\x20\xc3\xa9-7.scope"
+        );
+        assert!(scope_name(Some(&"-".repeat(400)), "4194304").len() < 255);
     }
 
     #[test]

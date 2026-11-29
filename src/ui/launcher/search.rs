@@ -97,9 +97,12 @@ pub(super) struct Job {
     search: Search,
 }
 
-/// Where the selection lands in new results: on the picked file if it is still listed.
-fn reselect(picked: Option<&Path>, hits: &[Hit]) -> Option<usize> {
-    picked.and_then(|p| hits.iter().position(|h| h.path == p))
+/// Where the selection lands in new results: on the picked row if it is still listed.
+pub(super) fn reselect<'a>(
+    picked: Option<&Path>,
+    mut rows: impl Iterator<Item = &'a Path>,
+) -> Option<usize> {
+    picked.and_then(|p| rows.position(|row| row == p))
 }
 
 impl Launcher {
@@ -133,8 +136,16 @@ impl Launcher {
             return self.search_like(path, cx);
         }
         let query = self.value(cx).trim().to_string();
-        if query.is_empty() {
+        // With nothing typed, only the programs scope has something to list.
+        if query.is_empty() && !self.programs() {
             return self.clear(cx);
+        }
+        // Matched here and now: they are in memory.
+        self.list_apps(cx);
+        if self.programs() {
+            // No model answer is coming to finish a step back.
+            self.wanted = None;
+            return;
         }
         let full = match self.scope {
             Some(Chip::Only(only)) => format!("{}{query}", only.prefix()),
@@ -170,7 +181,7 @@ impl Launcher {
             self.back.push(Step {
                 scope: self.scope.take(),
                 query,
-                selected: self.hits.get(self.selected).map(|h| h.path.clone()),
+                selected: self.path_at(self.selected).map(Path::to_path_buf),
             });
         }
         self.set_query(String::new(), window, cx);
@@ -229,6 +240,8 @@ impl Launcher {
         self.generation += 1;
         (self.answered, self.listed) = (self.generation, self.generation);
         self.next = None;
+        self.apps.clear();
+        self.good_app = false;
         self.hits.clear();
         self.names = 0;
         self.query.clear();
@@ -378,24 +391,9 @@ impl Launcher {
             found.names = self.hits[..self.names].to_vec();
         }
         let (hits, names) = bands(found);
-        let was = self.hits.get(self.selected).map(|h| h.path.clone());
-        let keep = self
-            .wanted
-            .as_deref()
-            .or(was.as_deref().filter(|_| self.picked));
-        let found = reselect(keep, &hits);
-        let ix = found.unwrap_or(0);
-        let moved = ix != self.selected || was.as_ref() != hits.get(ix).map(|h| &h.path);
-        self.picked = found.is_some();
-        self.selected = ix;
-        self.hits = hits;
-        self.names = names;
+        self.relist(|this| (this.hits, this.names) = (hits, names));
         self.query = query;
         self.listed = generation;
-        // Scroll only when the selection moves, so a wheel-scrolled list stays put.
-        if moved {
-            self.reveal_selected();
-        }
     }
 }
 
@@ -428,9 +426,11 @@ mod tests {
     #[test]
     fn the_picked_file_stays_selected() {
         let hits = hits(&["/a", "/b"]);
-        assert_eq!(reselect(Some(Path::new("/b")), &hits), Some(1));
-        assert_eq!(reselect(Some(Path::new("/gone")), &hits), None);
-        assert_eq!(reselect(None, &hits), None);
+        let at =
+            |p: Option<&str>| reselect(p.map(Path::new), hits.iter().map(|h| h.path.as_path()));
+        assert_eq!(at(Some("/b")), Some(1));
+        assert_eq!(at(Some("/gone")), None);
+        assert_eq!(at(None), None);
     }
 
     #[test]

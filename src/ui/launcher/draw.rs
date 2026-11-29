@@ -33,6 +33,7 @@ impl Launcher {
                 Chip::Only(Scope::Images) => "Images".to_string(),
                 Chip::Only(Scope::Audio) => "Audio".to_string(),
                 Chip::Only(Scope::Video) => "Video".to_string(),
+                Chip::Only(Scope::Programs) => "Programs".to_string(),
                 Chip::Only(Scope::Files) => "Files".to_string(),
                 Chip::Similar(path) => format!("Similar to {}", file_name(path)),
             };
@@ -88,7 +89,7 @@ impl Launcher {
                 div().flex_1().min_w_0().child(
                     Input::new(&self.input)
                         .appearance(false)
-                        .aria_label("Search your files")
+                        .aria_label("Search your apps and files")
                         .text_size(px(20.)),
                 ),
             )
@@ -219,7 +220,8 @@ impl Launcher {
             Some(Chip::Only(Scope::Images)) => "Meaning · images",
             Some(Chip::Only(Scope::Audio)) => "Meaning · audio",
             Some(Chip::Only(Scope::Video)) => "Meaning · video",
-            Some(Chip::Only(Scope::Files)) | None => "Meaning",
+            // Programs lists no files, so this is never drawn there.
+            Some(Chip::Only(Scope::Files | Scope::Programs)) | None => "Meaning",
         }
     }
 
@@ -233,13 +235,21 @@ impl Launcher {
         let header = |title, note| band(title, note, p).into_any_element();
         let rest = self.rest_title();
         let mut rows = Vec::new();
+        if !self.apps.is_empty() {
+            let title = if self.programs() { "Programs" } else { "Apps" };
+            rows.push(header(title, ""));
+        }
+        for ix in 0..self.apps.len() {
+            rows.push(self.app_row(ix, cx).into_any_element());
+        }
         if self.names > 0 {
             rows.push(header("Names", "instant"));
         }
-        for (ix, hit) in self.hits.iter().enumerate() {
-            if ix == self.names {
+        for (i, hit) in self.hits.iter().enumerate() {
+            if i == self.names {
                 rows.push(header(rest, ""));
             }
+            let ix = self.apps.len() + i;
             rows.push(self.row(ix, hit, cx).into_any_element());
         }
         if self.meaning_pending() {
@@ -347,7 +357,9 @@ impl Launcher {
         let unread = status.total.saturating_sub(status.done);
         // While indexing is held back, nothing counts what is left to read.
         let held = self.notice().is_some_and(|n| n.icon.is_some()) && !self.core.model_missing;
+        let programs = self.programs();
         let line = match () {
+            _ if programs => "No program has that name".to_string(),
             _ if unread > 0 => format!(
                 "{} files have not been read yet, so try again later.",
                 crate::app::thousands(unread)
@@ -364,12 +376,12 @@ impl Launcher {
         let step = |label: &'static str| Button::new("next-step").outline().label(label);
         let step = match &self.scope {
             Some(Chip::Similar(_)) => None,
-            _ if unread == 0 && !held => Some(step("Check folders").on_click(cx.listener(
-                |this, _, window, cx| {
+            _ if !programs && unread == 0 && !held => Some(step("Check folders").on_click(
+                cx.listener(|this, _, window, cx| {
                     close(window, cx);
                     settings_window::show(this.core.clone(), cx);
-                },
-            ))),
+                }),
+            )),
             scope => {
                 let (label, to) = match scope {
                     Some(Chip::Only(Scope::Code)) => ("Search documents instead", None),
@@ -422,6 +434,7 @@ impl Launcher {
                 .child(does)
         };
         if let Some(error) = &self.open_error {
+            let app = self.apps.get(self.selected).is_some();
             return bar
                 // The panel's corners: a rounded parent doesn't clip its children's fill.
                 .rounded_b(px(RADIUS - 1.))
@@ -434,7 +447,7 @@ impl Launcher {
                         .text_color(p.error),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(error.clone()))
-                .child(key("Ctrl ↵", "Show folder".into()));
+                .when(!app, |bar| bar.child(key("Ctrl ↵", "Show folder".into())));
         }
         let status = self.notice().map(|n| {
             h_flex()
@@ -444,7 +457,8 @@ impl Launcher {
                 .children(glyph(&n, p.ink3, p))
                 .child(div().min_w_0().truncate().child(n.foot))
         });
-        let selected = self.hits.get(self.selected);
+        let app = self.apps.get(self.selected);
+        let selected = self.hit(self.selected);
         // The list's preview pane names the selected file; the grid has only this.
         let named = selected.filter(|_| self.grid_shown()).map(|hit| {
             h_flex()
@@ -473,10 +487,15 @@ impl Launcher {
             Some(named) => named.children(status.map(|s| s.flex_none().max_w(px(200.)))),
             None => div().flex_1().min_w_0().children(status),
         };
-        let verb = selected.map(|hit| {
+        let launch = app.map(|app| match app.terminal {
+            true => "Launch in terminal".to_string(),
+            false => "Launch".to_string(),
+        });
+        let verb = launch.or_else(|| {
+            let hit = selected?;
             let key = (hit.path.clone(), hit.loc.clone());
             let details = self.details.get(&key).and_then(Option::as_ref);
-            details.map_or_else(|| "Open".to_string(), |d| d.verb.clone())
+            Some(details.map_or_else(|| "Open".to_string(), |d| d.verb.clone()))
         });
         bar.child(left)
             .children(verb.map(|verb| {
@@ -494,7 +513,7 @@ impl Launcher {
 
     fn results(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let nothing = self.hits.is_empty() && !self.searching() && self.trouble.is_none();
+        let nothing = self.rows() == 0 && !self.searching() && self.trouble.is_none();
         let panes = match &self.shown {
             _ if nothing => self.nothing(cx),
             _ if self.grid_shown() => self.tiles(cx),
@@ -502,7 +521,7 @@ impl Launcher {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs() as i64);
-                let pane = shown.as_ref().map(|(hit, source, image)| {
+                let file = shown.as_ref().map(|(hit, source, image)| {
                     let key = (hit.path.clone(), hit.loc.clone());
                     preview::pane(
                         preview::Shown {
@@ -516,6 +535,10 @@ impl Launcher {
                         p,
                     )
                 });
+                let pane = match self.apps.get(self.selected) {
+                    Some(app) => Some(self.app_pane(app, p, cx)),
+                    None => file,
+                };
                 h_flex()
                     .flex_1()
                     .min_h_0()
@@ -737,10 +760,12 @@ impl Render for Launcher {
                 None => close(window, cx),
             }))
             .on_action(cx.listener(|this, _: &FindSimilar, window, cx| {
-                match this.hits.get(this.selected) {
+                match this.hit(this.selected) {
                     Some(hit) if !this.core.model_missing => {
                         this.example(hit.path.clone(), window, cx)
                     }
+                    // Nothing is similar to an app, and the field keeps the keyboard.
+                    _ if this.apps.get(this.selected).is_some() => {}
                     // Nothing to be similar to: Tab moves on to a panel's buttons.
                     _ => cx.propagate(),
                 }

@@ -1,6 +1,6 @@
 # where-gemma
 
-Find files on Aurora Linux by describing them. A GPUI ([gpui-kit](https://crates.io/crates/gpui-kit))
+Find files on Aurora Linux by describing them, and start apps by name. A GPUI ([gpui-kit](https://crates.io/crates/gpui-kit))
 launcher over a local index embedded with **EmbeddingGemma 2**, running in-process on
 [aurora-lily](https://github.com/aurora-silicon/aurora-lily)'s Vulkan kernels. Inspired by
 [DigUp](https://github.com/ARahim3/DigUp). Linux on Apple Silicon (aarch64) only for now.
@@ -42,6 +42,29 @@ Nothing leaves the machine: one SQLite file at `~/.local/share/where-gemma/index
   journal logs each load and unload. If the GPU can't hold the model, indexing waits (1 min,
   doubling to 30) and resumes where it left off.
 
+## Apps
+
+Type part of an app's name and an **Apps** group with up to three matches appears above the files;
+`Enter` starts the selected one. An app is selected by default only when its name, or a word in it,
+starts with what you typed. Apps found only by their generic name or keywords ("web browser") are
+listed but leave the selection on the first file, and one letter, a comment or the middle of a word
+lists none. Start the query with `programs:` (`program:`, `apps:`, `app:`, `p:`) to see only apps,
+all of them alphabetically until you type more; there comments and parts of words match too. Apps
+you start from here come first among equal matches (counted in
+`~/.local/share/where-gemma/launches.toml`).
+
+- **Which apps:** the desktop entries in `applications/` under `XDG_DATA_HOME` and `XDG_DATA_DIRS`
+  (Flatpak exports included), as KDE's menu picks them: yours override the system's, and hidden,
+  `NoDisplay`, other-desktop and missing (`TryExec`) ones are left out. Names, descriptions and
+  keywords follow your language. Installs and removals show the next time the launcher opens.
+- **Icons:** from the icon theme set in KDE, what it inherits, and `hicolor`; SVG and PNG.
+- **Starting:** over D-Bus for apps that ask for it, else their `Exec` line (never through a shell),
+  in a systemd scope of their own, so restarting where-gemma doesn't close them. Terminal apps open
+  in KDE's default terminal (Konsole unless you chose another).
+
+Settings pages, calculator, unit conversion, power actions and window switching are KRunner things
+where-gemma does not do.
+
 ## Install
 
 Build (see [Build](#build)), then install into `~/.local` and start it at every login:
@@ -72,6 +95,10 @@ and the launcher offers **Choose model file…**, which saves the choice and sta
 it there, or later in System Settings → Keyboard → Shortcuts). It needs the installed `.desktop`
 file; without it the shortcut is skipped and logged, and you can bind the `where-gemma` command
 yourself as before.
+
+**In place of KRunner:** where-gemma does not take KRunner's keys. In System Settings → Keyboard →
+Shortcuts, remove the ones you want (by default `Alt+Space`, `Alt+F2` and the `Search` key) from
+**KRunner** and add them to **Open where-gemma** (or to a `where-gemma` command shortcut).
 
 **Tray:** the tooltip shows the indexing state (Full / Light on battery / Paused on battery / Paused
 until plugged in / Off until 18:00 (schedule) / Snoozed until 18:30 / Paused, and progress with the
@@ -151,6 +178,7 @@ where-gemma index            # bring the index up to date once and exit
 where-gemma search "dentist invoice from last spring"
 where-gemma search "code: retry with exponential backoff"
 where-gemma search "images: dog on a beach"   # up to 200 for images: and video:, else 40
+where-gemma search "p: fire"  # installed apps, without the model or index; "p:" lists them all
 where-gemma eval [DIR]       # recall@1/@5, MRR over DIR/corpus + DIR/queries.tsv (default evals/)
 ```
 
@@ -161,7 +189,7 @@ prompt all tie), so for tuning, write a `queries.tsv` over your own files and po
 `evals/media.sh` is the media check (KDE wallpapers plus generated audio, video and PDFs; needs
 `ffmpeg`, `magick`, `espeak-ng`): 17/17 queries at rank 1, including four search-by-example ones.
 
-**Launcher:** file-name matches appear first under **Names** (at most three) and stay where they
+**Launcher:** matching apps come first (see [Apps](#apps)), then file-name matches under **Names** (at most three) and stay where they
 are; meaning matches fill in under them. The right pane shows why the selected file matched, and the
 footer says what `Enter` will do with it. `images:` and `video:` show a **grid** of thumbnails
 instead (up to 200, video tiles with the matched moment and its time), and the footer names the
@@ -175,10 +203,10 @@ nothing wrong the bar is just the field; while indexing, paused or waiting it sa
 | `↑/↓`, `Ctrl+P/N` | Select; in the grid, by row |
 | `←/→` | In the grid with the caret at the end of the text: next or previous tile (`←` only once you have moved the selection since typing). Otherwise they move the caret |
 | Click | Open; in the grid, select (double-click opens) |
-| `Enter` | Open, at the match when the app can |
-| `Ctrl+Enter` | Show in Dolphin |
+| `Enter` | Open, at the match when the app can; on an app, launch it |
+| `Ctrl+Enter` | Show the file in Dolphin |
 | `Tab` | Files similar to the selected one |
-| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:` | At the start: search only that (becomes a chip) |
+| `code:` `c:`, `images:` `i:`, `audio:` `a:`, `video:` `v:`, `programs:` `p:` | At the start: search only that (becomes a chip) |
 | `Backspace` on an empty field | Remove the chip, back to the search before |
 | `Esc` | Remove the chip, else close |
 
@@ -220,7 +248,7 @@ toolbox run -c gpui-kit-build bash -lc 'GLSLC=/run/host/usr/bin/glslc cargo buil
 ```
 
 Runtime tools: `pdftotext`, `pdftoppm`, `pdfinfo` (poppler-utils), `ffmpeg`, `unzip`,
-`xdg-open`, `xdg-mime`, `gio`, `busctl`, `dbus-send`.
+`xdg-open`, `xdg-mime`, `gio`, `busctl`, `dbus-send`, `konsole` (terminal apps).
 
 ## Not yet
 

@@ -65,20 +65,27 @@ pub enum Scope {
     Images,
     Audio,
     Video,
+    /// Installed applications, not files: the index holds none.
+    Programs,
 }
 
 /// What a query may start with to narrow it; each scope's own name comes first.
-const PREFIXES: [(&str, Scope); 10] = [
+const PREFIXES: [(&str, Scope); 15] = [
     ("code:", Scope::Code),
     ("images:", Scope::Images),
     ("image:", Scope::Images),
     ("audio:", Scope::Audio),
     ("video:", Scope::Video),
     ("videos:", Scope::Video),
+    ("programs:", Scope::Programs),
+    ("program:", Scope::Programs),
+    ("apps:", Scope::Programs),
+    ("app:", Scope::Programs),
     ("c:", Scope::Code),
     ("i:", Scope::Images),
     ("a:", Scope::Audio),
     ("v:", Scope::Video),
+    ("p:", Scope::Programs),
 ];
 
 impl Scope {
@@ -846,6 +853,7 @@ mod tests {
             (Scope::Images, "images image i"),
             (Scope::Audio, "audio a"),
             (Scope::Video, "video videos v"),
+            (Scope::Programs, "programs program apps app p"),
         ] {
             for word in words.split(' ') {
                 let typed = format!("{word}:dog");
@@ -866,8 +874,7 @@ mod tests {
             "a : b",
             "plan a: walk",
             "pv: x",
-            // Not images: `p:` is kept for programs, and the other words are only words.
-            "p: firefox",
+            // Only words.
             "photo: dog",
             "photos: dog",
             "picture: dog",

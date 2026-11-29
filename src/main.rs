@@ -5,7 +5,8 @@
 //! `where-gemma find Q`       open the launcher with Q typed in
 //! `where-gemma similar FILE` open the launcher with files similar to FILE
 //! `where-gemma index`      bring the index up to date once, then exit
-//! `where-gemma search Q`   print results for Q (`code:`, `images:`, `audio:`, `video:` or `c:`, `i:`, `a:`, `v:` narrow it)
+//! `where-gemma search Q`   print results for Q (`code:`, `images:`, `audio:`, `video:` or `c:`, `i:`, `a:`, `v:` narrow it;
+//!                            `programs:` or `p:` lists installed apps)
 //! `where-gemma eval DIR`   index DIR/corpus in a scratch DB and score DIR/queries.tsv
 
 mod app;
@@ -23,8 +24,9 @@ use anyhow::{Context as _, Result};
 
 use app::{Cmd, Core, no_model};
 use config::data_dir;
-use desktop::{shortcut, tray, upower};
+use desktop::{apps, shortcut, tray, upower};
 use index::control;
+use index::store::Scope;
 use index::{eval, indexer};
 use ui::{launcher, menu, settings_window, theme};
 
@@ -51,12 +53,7 @@ fn main() -> Result<()> {
             println!("{} passages indexed", core.store.chunk_count());
         }
         Some("eval") => eval::run(Path::new(args.get(1).map_or("evals", String::as_str)))?,
-        Some("search") => {
-            let core = Core::open(&data_dir().join("index.db"))?;
-            for hit in core.search(&args[1..].join(" "))? {
-                println!("{:.3}  {}  {}", hit.score, hit.path.display(), hit.loc);
-            }
-        }
+        Some("search") => search(&args[1..].join(" "))?,
         None => gui(Some(Cmd::Toggle))?,
         Some("daemon") => gui(None)?,
         Some("find") => gui(Some(Cmd::Find(args[1..].join(" "))))?,
@@ -71,6 +68,21 @@ fn main() -> Result<()> {
             );
             std::process::exit(2);
         }
+    }
+    Ok(())
+}
+
+fn search(query: &str) -> Result<()> {
+    // Programs need neither the model nor the index.
+    if let Some((Scope::Programs, words)) = Scope::split(query) {
+        for app in apps::find(&apps::scan(), words, true).0 {
+            println!("{}  {}", app.name, app.file.display());
+        }
+        return Ok(());
+    }
+    let core = Core::open(&data_dir().join("index.db"))?;
+    for hit in core.search(query)? {
+        println!("{:.3}  {}  {}", hit.score, hit.path.display(), hit.loc);
     }
     Ok(())
 }
