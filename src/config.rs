@@ -29,6 +29,7 @@ const HEADER: &str = "\
 #          light below the first and stops below the second.
 # plugged_in_only: true indexes nothing while on battery (default false). Searching still works.
 #          Also in the tray menu.
+# theme:   \"dark\" (default), \"light\" or \"system\" (follows the desktop's colour scheme).
 # [[schedule]]: daily blocks, local time, that set the effort or switch indexing off; outside
 #          them `effort` applies. They may cross midnight, and the first match wins. Put them at
 #          the end of the file, below every setting:
@@ -40,13 +41,14 @@ const HEADER: &str = "\
 ";
 
 /// The keys a `[[schedule]]` block above them would take in.
-const TOP_KEYS: [&str; 6] = [
+const TOP_KEYS: [&str; 7] = [
     "folders",
     "exclude",
     "model",
     "battery_full_above",
     "battery_pause_below",
     "plugged_in_only",
+    "theme",
 ];
 
 /// The longest single rest, however long the batch took.
@@ -156,6 +158,15 @@ impl Row {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    #[default]
+    Dark,
+    Light,
+    /// The desktop's light or dark.
+    System,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -175,6 +186,8 @@ pub struct Config {
     plugged_in_only: Option<toml::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     schedule: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    theme: Option<toml::Value>,
     #[serde(skip)]
     home: PathBuf,
     #[serde(skip)]
@@ -311,6 +324,24 @@ impl Config {
             );
             Effort::default()
         })
+    }
+
+    pub fn theme(&self) -> ThemeChoice {
+        let Some(v) = &self.theme else {
+            return ThemeChoice::default();
+        };
+        let named = |name: &str| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name));
+        match () {
+            _ if named("dark") => ThemeChoice::Dark,
+            _ if named("light") => ThemeChoice::Light,
+            _ if named("system") => ThemeChoice::System,
+            _ => {
+                eprintln!(
+                    "where-gemma: theme = {v} isn't \"dark\", \"light\" or \"system\"; using dark"
+                );
+                ThemeChoice::default()
+            }
+        }
     }
 
     /// True if `path` (absolute) or one of its parents matches an `exclude` pattern.
@@ -688,6 +719,17 @@ mod tests {
         assert!(cfg.excluded(Path::new("/srv/docs/old/a.txt"), false));
         assert!(!cfg.excluded(Path::new("/srv/docs/new/a.txt"), false));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn theme_is_dark_unless_the_file_says_otherwise() {
+        let theme = |text: &str| toml::from_str::<Config>(text).unwrap().theme();
+        assert_eq!(theme(""), ThemeChoice::Dark);
+        assert_eq!(theme("theme = \"Light\""), ThemeChoice::Light);
+        assert_eq!(theme("theme = \"system\""), ThemeChoice::System);
+        // A bad value doesn't fail the file.
+        assert_eq!(theme("theme = \"drak\""), ThemeChoice::Dark);
+        assert_eq!(theme("theme = 3"), ThemeChoice::Dark);
     }
 
     #[test]
