@@ -15,14 +15,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    BLOCK, CONTEXT, FOLDERS_TAB, Folder, INDEXING_TAB, Model, MoveDown, MoveUp, NextTab, PrevTab,
-    TABS, View, unapplied, warning,
+    BLOCK, COMMANDS_TAB, CONTEXT, FOLDERS_TAB, Folder, INDEXING_TAB, Model, MoveDown, MoveUp,
+    NextTab, PrevTab, TABS, View, unapplied, warning,
 };
 use crate::config::schedule;
 use crate::config::{
     self, BUILTIN_SKIPS, Effort, Field, Kind, Kinds, Repos, Row, ThemeChoice, Verdict,
 };
 use crate::desktop::open;
+use crate::ui::launcher::LOOKS;
 use crate::ui::menu::{effort_label, effort_text};
 use crate::ui::theme::{self, Palette, RADIUS_BOX, RADIUS_ROW, palette};
 
@@ -1031,6 +1032,127 @@ impl View {
         )
     }
 
+    /// One row per launcher command: its triggers as chips, a field to add one, and Reset.
+    /// `fault` is the refused row and why.
+    fn triggers_section(
+        &self,
+        fault: Option<(usize, String)>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let rows = LOOKS
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, icon, title, about))| {
+                let triggers = self.triggers(i);
+                let changed = self.draft.triggers.contains_key(name);
+                let why = fault.as_ref().filter(|f| f.0 == i).map(|f| f.1.clone());
+                let chips = triggers.iter().enumerate().map(|(j, t)| {
+                    let left = triggers.iter().filter(|o| *o != t).cloned().collect();
+                    Button::new(("trigger", i * 100 + j))
+                        .ghost()
+                        .bg(p.chip)
+                        .label(format!("{t}  ✕"))
+                        .font_family(theme::MONO)
+                        .text_size(px(13.))
+                        .accessibility_label(format!("Remove trigger {t} of {title}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_triggers(i, Vec::clone(&left), cx);
+                        }))
+                });
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .px_3()
+                    .py_2p5()
+                    .when(i > 0, |row| row.border_t_1().border_color(p.line))
+                    .when(why.is_some(), |row| row.bg(p.error.opacity(0.06)))
+                    .child(
+                        theme::icon(icon)
+                            .size(px(18.))
+                            .mt_1()
+                            .flex_none()
+                            .text_color(p.ink2),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(190.))
+                            .flex_none()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(div().text_size(px(12.)).text_color(p.ink3).child(about)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .children(chips)
+                                    // Together, so a wrap doesn't part them.
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .child(
+                                                div().w(px(100.)).child(
+                                                    Input::new(&self.trigger_inputs[i])
+                                                        .font_family(theme::MONO)
+                                                        .aria_label(format!(
+                                                            "New trigger for {title}"
+                                                        ))
+                                                        .when(why.is_some(), |input| {
+                                                            input.border_color(p.error)
+                                                        }),
+                                                ),
+                                            )
+                                            .child(
+                                                Button::new(("add-trigger", i))
+                                                    .outline()
+                                                    .label("Add")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.add_trigger(i, window, cx)
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .children(why.map(|why| {
+                                div().text_size(px(12.)).text_color(p.error).child(why)
+                            })),
+                    )
+                    .when(changed, |row| {
+                        row.child(
+                            div()
+                                .id(("reset-trigger", i))
+                                .role(Role::Button)
+                                .aria_label(format!("Reset the triggers of {title}"))
+                                .flex_none()
+                                .mt_1()
+                                .underline()
+                                .text_size(px(12.))
+                                .text_color(p.ink2)
+                                .hover(|s| s.text_color(p.ink))
+                                .child("Reset")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.draft.triggers.remove(name);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            });
+        section(
+            "Command triggers",
+            "What each launcher command is typed as. The first is the one shown. Each starts with \
+             : and is unique, search engine and plugin prefixes included.",
+            p,
+        )
+        .child(boxed(p).children(rows))
+    }
+
     /// How many more files the draft indexes than are indexed now, by the folders counted.
     fn more_files(&self) -> usize {
         self.draft
@@ -1327,6 +1449,13 @@ impl Render for View {
                         self.when_to_index(fault, p, cx),
                         self.battery(fault == Some(Field::Levels), p, cx),
                     ],
+                    COMMANDS_TAB => {
+                        let trigger = refused.as_ref().and_then(|(field, why)| match field {
+                            Field::Trigger(i) => Some((*i, why.clone())),
+                            _ => None,
+                        });
+                        vec![self.triggers_section(trigger, p, cx)]
+                    }
                     _ => vec![
                         self.model(fault == Some(Field::Model), p, cx),
                         self.appearance(p, cx),

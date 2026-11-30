@@ -9,8 +9,9 @@ use anyhow::Context as _;
 use ignore::gitignore::GitignoreBuilder;
 use toml_edit::{DocumentMut, Item, Table};
 
+use super::triggers::{self, COMMANDS, Triggers};
 use super::{
-    BUILTIN_SKIPS, Effort, Folder, Row, ThemeChoice, from_text, model_file, path, schedule,
+    BUILTIN_SKIPS, Effort, Folder, Row, ThemeChoice, from_text, get, model_file, path, schedule,
 };
 
 /// What the settings window shows and changes, as written in the file.
@@ -28,6 +29,8 @@ pub struct Settings {
     pub plugged_in_only: bool,
     pub schedule: Vec<Row>,
     pub theme: ThemeChoice,
+    /// The commands whose triggers aren't the built-in ones.
+    pub triggers: Triggers,
 }
 
 /// The settings in the file as it is on disk now. An error if it doesn't parse, so that a broken
@@ -46,6 +49,7 @@ fn parse(text: &str) -> anyhow::Result<Settings> {
         plugged_in_only: limits.plugged_in_only,
         schedule: config.rows(),
         theme: config.theme(),
+        triggers: config.read_triggers(),
         model: config.model.unwrap_or_default(),
         folders: config.folders,
         exclude: config.exclude,
@@ -68,6 +72,8 @@ pub enum Field {
     /// A place in `Settings::unskip`.
     Unskip(usize),
     Model,
+    /// A place in `COMMANDS`.
+    Trigger(usize),
 }
 
 /// Rejects what would break the next start or silently do nothing, saying which field it is.
@@ -139,6 +145,14 @@ pub fn check(old: &Settings, new: &Settings) -> Result<(), (Field, anyhow::Error
     };
     if new.model != old.model {
         model().map_err(|e| (Field::Model, e))?;
+    }
+    if new.triggers != old.triggers {
+        // shortcut: external plugins' prefixes aren't known here; a scope trigger wins over one.
+        let taken = triggers::plugin_prefixes(get().web_search());
+        if let Some((name, why)) = triggers::faults(&new.triggers, &taken).into_iter().next() {
+            let at = COMMANDS.iter().position(|(n, _)| *n == name).unwrap_or(0);
+            return Err((Field::Trigger(at), anyhow::anyhow!(why)));
+        }
     }
     Ok(())
 }
@@ -234,6 +248,35 @@ fn change(doc: &mut DocumentMut, old: &Settings, new: &Settings) {
     }
     if new.theme != old.theme {
         set(doc, "theme", new.theme.name().into());
+    }
+    if new.triggers != old.triggers {
+        set_triggers(doc, &old.triggers, &new.triggers);
+    }
+}
+
+/// Writes the commands whose triggers went from `old` to `new` into the `triggers` table, in
+/// place; the others, and comments, stay.
+fn set_triggers(doc: &mut DocumentMut, old: &Triggers, new: &Triggers) {
+    if doc.get("triggers").and_then(Item::as_table_like).is_none() {
+        set(doc, "triggers", toml_edit::InlineTable::new().into());
+    }
+    let Some(table) = doc["triggers"].as_table_like_mut() else {
+        return;
+    };
+    for (name, _) in COMMANDS {
+        let (was, now) = (old.get(name), new.get(name));
+        if was == now {
+            continue;
+        }
+        let Some(now) = now else {
+            table.remove(name);
+            continue;
+        };
+        let mut value: toml_edit::Value = now.iter().collect::<toml_edit::Array>().into();
+        if let Some(old) = table.get(name).and_then(Item::as_value) {
+            *value.decor_mut() = old.decor().clone();
+        }
+        table.insert(name, Item::Value(value));
     }
 }
 
@@ -494,6 +537,50 @@ mod tests {
         new.folders[1].kinds = [true; 6];
         new.unskip.push(".git".into());
         assert_eq!(at(&new), Some(Field::Unskip(2)));
+    }
+
+    #[test]
+    fn triggers_round_trip_keeping_comments() {
+        let mine = "folders = [\"/srv\"]\n# mine\ntriggers = { code = [\":code\", \":src\"], quit = [\":q\"] } # keys\n";
+        let old = parse(mine).unwrap();
+        assert_eq!(old.triggers["code"], [":code", ":src"]);
+        let written = |old: &Settings, new: &Settings, text: &str| {
+            let mut doc: DocumentMut = text.parse().unwrap();
+            change(&mut doc, old, new);
+            doc.to_string()
+        };
+        assert_eq!(written(&old, &old, mine), mine, "nothing changed");
+
+        // One edited, one reset, one added: the comments stay.
+        let mut new = old.clone();
+        new.triggers
+            .insert("code".into(), vec![":code".into(), ":k".into()]);
+        new.triggers.remove("quit");
+        new.triggers.insert("pause".into(), vec![":hold".into()]);
+        let text = written(&old, &new, mine);
+        assert!(text.contains("# mine\ntriggers = {"), "{text}");
+        assert!(text.contains("} # keys\n"), "{text}");
+        assert!(!text.contains(":q\""), "{text}");
+        assert_eq!(parse(&text).unwrap(), new);
+
+        // A file without the table gets one.
+        let bare = "folders = [\"/srv\"]\n";
+        let none = parse(bare).unwrap();
+        let mut added = none.clone();
+        added.triggers.insert("clipboard".into(), vec![":k".into()]);
+        let text = written(&none, &added, bare);
+        assert_eq!(parse(&text).unwrap(), added, "{text}");
+
+        // A clash or an empty list is refused, at its command.
+        let at = |new: &Settings| check(&none, new).err().map(|(field, _)| field);
+        let mut bad = none.clone();
+        bad.triggers.insert("pause".into(), vec![":p".into()]);
+        assert_eq!(at(&bad), Some(Field::Trigger(8)));
+        bad.triggers.insert("pause".into(), Vec::new());
+        assert_eq!(at(&bad), Some(Field::Trigger(8)));
+        bad.triggers.insert("pause".into(), vec![":g".into()]);
+        assert_eq!(at(&bad), Some(Field::Trigger(8)), "google's prefix");
+        assert_eq!(at(&added), None);
     }
 
     #[test]

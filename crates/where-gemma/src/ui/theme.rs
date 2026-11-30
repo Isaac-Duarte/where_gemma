@@ -312,6 +312,7 @@ icon_assets!(
         Folder,
         FolderGit,
         FolderOpen,
+        Gauge,
         Globe,
         Layers,
         Lock,
@@ -331,6 +332,7 @@ icon_assets!(
         Settings,
         Sparkles,
         Square,
+        SunMoon,
         Tag,
         Terminal,
         Trash

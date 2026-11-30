@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer};
 pub mod power;
 mod rules;
 pub mod schedule;
+pub mod triggers;
 mod writer;
 
 use power::Limits;
@@ -43,6 +44,11 @@ const HEADER: &str = "\
 #          Also in Settings.
 # search_engine: default web search engine for `:s` / `:search` and unscoped fallback
 #          (default \"google\"; e.g. \"ddg\", \"github\", a custom engine name/prefix, or \"off\").
+# triggers: replace a launcher command's built-in triggers; the first one is the one shown.
+#          Commands: code, images, audio, video, programs, clipboard, recent, settings, pause,
+#          resume, snooze, mode, theme, quit. Each starts with `:`, has no spaces and is unique
+#          (search engine and plugin prefixes too). Also in Settings:
+#          triggers = { code = [\":code\", \":src\"], clipboard = [\":cb\", \":k\"] }
 # [[search_engines]]: custom or overridden web search shortcuts (put below top-level settings):
 #
 # [[search_engines]]
@@ -60,7 +66,7 @@ const HEADER: &str = "\
 ";
 
 /// The keys an array table (`[[schedule]]` / `[[search_engines]]`) above them would take in.
-const TOP_KEYS: [&str; 10] = [
+const TOP_KEYS: [&str; 11] = [
     "folders",
     "exclude",
     "unskip",
@@ -71,6 +77,7 @@ const TOP_KEYS: [&str; 10] = [
     "clipboard_history",
     "theme",
     "search_engine",
+    "triggers",
 ];
 
 /// The longest single rest, however long the batch took.
@@ -222,6 +229,10 @@ pub struct Config {
     theme: Option<toml::Value>,
     search_engine: Option<toml::Value>,
     search_engines: Option<toml::Value>,
+    triggers: Option<toml::Value>,
+    /// The `triggers` that keep the rules.
+    #[serde(skip)]
+    overrides: triggers::Triggers,
     #[serde(skip)]
     home: PathBuf,
     #[serde(skip)]
@@ -468,6 +479,23 @@ impl Config {
         }
     }
 
+    /// What launcher command `name` is typed as, the shown one first.
+    pub fn triggers(&self, name: &str) -> Vec<String> {
+        self.overrides
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| triggers::defaults(name))
+    }
+
+    /// The `triggers` that keep the rules, reporting the rest.
+    fn read_triggers(&self) -> triggers::Triggers {
+        if self.triggers.is_none() {
+            return triggers::Triggers::new();
+        }
+        let taken = triggers::plugin_prefixes(self.web_search());
+        triggers::read(self.triggers.as_ref(), &taken)
+    }
+
     /// True if `path` (absolute) or one of its parents matches an `exclude` pattern.
     pub fn excluded(&self, path: &Path, is_dir: bool) -> bool {
         self.matcher
@@ -528,6 +556,7 @@ fn load(dir: &Path, home: &Path) -> Config {
 /// `cfg` with `~/` meaning `home` and its patterns compiled.
 fn finish(mut cfg: Config, home: &Path) -> Config {
     cfg.home = home.to_path_buf();
+    cfg.overrides = cfg.read_triggers();
     let matcher = |root: &Path, patterns: &[String]| {
         let mut b = GitignoreBuilder::new(root);
         for pat in patterns {
@@ -546,6 +575,12 @@ fn finish(mut cfg: Config, home: &Path) -> Config {
         })
         .collect();
     cfg
+}
+
+/// `text` as the config it makes, for tests elsewhere.
+#[cfg(test)]
+pub fn parsed(text: &str) -> Config {
+    finish(from_text(text).unwrap(), &home())
 }
 
 /// `text` as a `Config`. An array table (`[[schedule]]` / `[[search_engines]]`) takes in keys

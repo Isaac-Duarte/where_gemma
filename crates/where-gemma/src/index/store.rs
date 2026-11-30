@@ -131,46 +131,52 @@ pub enum Scope {
     Recent,
 }
 
-/// What a query may start with to narrow it; each scope's own name comes first.
-const PREFIXES: [(&str, Scope); 19] = [
-    (":code", Scope::Code),
-    (":images", Scope::Images),
-    (":image", Scope::Images),
-    (":audio", Scope::Audio),
-    (":video", Scope::Video),
-    (":videos", Scope::Video),
-    (":programs", Scope::Programs),
-    (":program", Scope::Programs),
-    (":apps", Scope::Programs),
-    (":app", Scope::Programs),
-    (":clipboard", Scope::Clipboard),
-    (":clip", Scope::Clipboard),
-    (":c", Scope::Code),
-    (":i", Scope::Images),
-    (":a", Scope::Audio),
-    (":v", Scope::Video),
-    (":p", Scope::Programs),
-    (":cb", Scope::Clipboard),
-    (":recent", Scope::Recent),
-];
-
 impl Scope {
+    /// The scopes a query can name.
+    const NAMED: [Self; 7] = [
+        Self::Code,
+        Self::Images,
+        Self::Audio,
+        Self::Video,
+        Self::Programs,
+        Self::Clipboard,
+        Self::Recent,
+    ];
+
+    /// Its name in the config's `triggers`; empty for every file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Files => "",
+            Self::Code => "code",
+            Self::Images => "images",
+            Self::Audio => "audio",
+            Self::Video => "video",
+            Self::Programs => "programs",
+            Self::Clipboard => "clipboard",
+            Self::Recent => "recent",
+        }
+    }
+
     /// The scope a query starts with, and the words after it.
     pub fn split(typed: &str) -> Option<(Self, &str)> {
+        Self::split_by(typed, &crate::config::get())
+    }
+
+    fn split_by<'a>(typed: &'a str, config: &crate::config::Config) -> Option<(Self, &'a str)> {
         let typed = typed.trim_start();
-        PREFIXES.iter().find_map(|(prefix, scope)| {
-            let rest = typed.strip_prefix(prefix)?;
-            (rest.is_empty() || rest.starts_with(char::is_whitespace))
-                .then(|| (*scope, rest.trim_start()))
+        Self::NAMED.into_iter().find_map(|scope| {
+            config.triggers(scope.name()).iter().find_map(|prefix| {
+                let rest = typed.strip_prefix(prefix.as_str())?;
+                (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    .then(|| (scope, rest.trim_start()))
+            })
         })
     }
 
     /// What a query of this scope starts with: nothing, for every file.
-    pub fn prefix(self) -> &'static str {
-        PREFIXES
-            .iter()
-            .find(|(_, scope)| *scope == self)
-            .map_or("", |(prefix, _)| prefix)
+    pub fn prefix(self) -> String {
+        let triggers = crate::config::get().triggers(self.name());
+        triggers.into_iter().next().unwrap_or_default()
     }
 
     /// A file's own scope. Media is told by the file, not its pieces: a PDF's page images
@@ -2186,7 +2192,7 @@ mod tests {
                 let typed = format!(":{word} dog");
                 assert_eq!(Scope::split(&typed), Some((scope, "dog")), "{word}");
             }
-            assert_eq!(Scope::split(scope.prefix()), Some((scope, "")));
+            assert_eq!(Scope::split(&scope.prefix()), Some((scope, "")));
         }
         assert_eq!(Scope::Files.prefix(), "");
         // What `prefix` writes back is the full name, whichever was typed.
@@ -2209,6 +2215,21 @@ mod tests {
         ] {
             assert_eq!(Scope::split(plain), None, "{plain}");
         }
+    }
+
+    #[test]
+    fn a_changed_trigger_replaces_the_built_in_ones() {
+        let config = crate::config::parsed(r#"triggers = { code = [":src"] }"#);
+        assert_eq!(
+            Scope::split_by(":src foo", &config),
+            Some((Scope::Code, "foo"))
+        );
+        assert_eq!(Scope::split_by(":c foo", &config), None);
+        assert_eq!(Scope::split_by(":code foo", &config), None);
+        assert_eq!(
+            Scope::split_by(":i foo", &config),
+            Some((Scope::Images, "foo"))
+        );
     }
 
     #[test]

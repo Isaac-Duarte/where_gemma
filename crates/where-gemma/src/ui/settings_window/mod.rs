@@ -1,5 +1,6 @@
 //! The settings window, in tabs: folders and exclusions; indexing effort, when to index and the
-//! battery levels; the model, theme and shortcut. One Apply covers all three, and nothing is
+//! battery levels; the model, theme and shortcut; the launcher's command triggers. One Apply
+//! covers them all, and nothing is
 //! written until then: dropping a folder drops it from the index, and indexing it again costs GPU
 //! hours.
 
@@ -16,6 +17,7 @@ use gpui_kit::*;
 
 use crate::app::Core;
 use crate::config::schedule;
+use crate::config::triggers::{COMMANDS, defaults};
 use crate::config::{self, Config, Effort, Field, Row, Settings, Verdict};
 use crate::desktop::{open, outputs, tray};
 use crate::index::embed;
@@ -144,11 +146,12 @@ fn key(s: &Settings, folder: &config::Folder) -> Key {
 /// Everything the tester's answer depends on.
 type Rules = (Vec<config::Folder>, Vec<String>, Vec<String>);
 
-const TABS: [&str; 3] = ["Folders", "Indexing", "General"];
+pub const TABS: [&str; 4] = ["Folders", "Indexing", "General", "Commands"];
 /// Places in `TABS`.
-const FOLDERS_TAB: usize = 0;
+pub const FOLDERS_TAB: usize = 0;
 pub const INDEXING_TAB: usize = 1;
 pub const GENERAL_TAB: usize = 2;
+pub const COMMANDS_TAB: usize = 3;
 
 fn tab_of(field: Field) -> usize {
     match field {
@@ -157,6 +160,7 @@ fn tab_of(field: Field) -> usize {
         }
         Field::Levels | Field::Block(_) => INDEXING_TAB,
         Field::Model => GENERAL_TAB,
+        Field::Trigger(_) => COMMANDS_TAB,
     }
 }
 
@@ -170,6 +174,7 @@ fn unapplied(saved: &Settings, now: &Settings, typed: bool) -> Vec<&'static str>
             || now.unskip != saved.unskip,
         indexing(now) != indexing(saved) || now.schedule != saved.schedule,
         now.model != saved.model || now.theme != saved.theme,
+        now.triggers != saved.triggers,
     ];
     TABS.into_iter()
         .zip(changed)
@@ -357,6 +362,8 @@ struct View {
     full_above: Entity<InputState>,
     pause_below: Entity<InputState>,
     blocks: Vec<BlockRow>,
+    /// A new trigger for each of `COMMANDS`.
+    trigger_inputs: Vec<Entity<InputState>>,
     next_id: usize,
     /// The block just removed and where it was, for Undo.
     removed: Option<(usize, BlockRow)>,
@@ -376,6 +383,7 @@ struct View {
     /// Moves the strip's "now" along, and looks at the disk again.
     _clock: Task<()>,
     _subs: [Subscription; 11],
+    _trigger_subs: Vec<Subscription>,
 }
 
 impl Drop for View {
@@ -457,6 +465,19 @@ impl View {
             &tester,
         ]
         .map(|input| cx.observe(input, |_, _, cx| cx.notify()));
+        let trigger_inputs: Vec<_> = COMMANDS
+            .iter()
+            .map(|_| cx.new(|cx| InputState::new(window, cx).placeholder(":new")))
+            .collect();
+        let _trigger_subs = (trigger_inputs.iter().enumerate())
+            .map(|(i, input)| {
+                cx.subscribe_in(input, window, move |this, _, event, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.add_trigger(i, window, cx);
+                    }
+                })
+            })
+            .collect();
         let blocks: Vec<BlockRow> = draft
             .schedule
             .iter()
@@ -491,6 +512,8 @@ impl View {
             focus,
             next_id: blocks.len(),
             blocks,
+            trigger_inputs,
+            _trigger_subs,
             removed: None,
             undo: cx.focus_handle(),
             located: HashMap::new(),
@@ -630,6 +653,37 @@ impl View {
         self.folder_pattern
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
+    }
+
+    /// What command `i` of `COMMANDS` is typed as in the draft.
+    fn triggers(&self, i: usize) -> Vec<String> {
+        let name = COMMANDS[i].0;
+        self.draft
+            .triggers
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| defaults(name))
+    }
+
+    /// Makes `list` command `i`'s triggers; the built-in ones need no override.
+    fn set_triggers(&mut self, i: usize, list: Vec<String>, cx: &mut Context<Self>) {
+        let name = COMMANDS[i].0;
+        if list == defaults(name) {
+            self.draft.triggers.remove(name);
+        } else {
+            self.draft.triggers.insert(name.to_string(), list);
+        }
+        cx.notify();
+    }
+
+    fn add_trigger(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.trigger_inputs[i].read(cx).value().trim().to_string();
+        let mut list = self.triggers(i);
+        if !typed.is_empty() && !list.contains(&typed) {
+            list.push(typed);
+            self.set_triggers(i, list, cx);
+        }
+        self.trigger_inputs[i].update(cx, |input, cx| input.set_value("", window, cx));
     }
 
     /// Shows folder `i`, or the rules of all folders.
@@ -950,6 +1004,8 @@ mod tests {
         assert_eq!(unapplied(&saved, &now, false), ["Indexing", "General"]);
         now.folders.clear();
         assert_eq!(unapplied(&saved, &now, false).len(), 3);
+        now.triggers.insert("code".into(), vec![":src".into()]);
+        assert_eq!(unapplied(&saved, &now, false).len(), 4);
     }
 
     #[test]

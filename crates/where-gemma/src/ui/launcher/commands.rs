@@ -5,11 +5,16 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use std::time::Duration;
+
 use super::{Chip, LIST_W, Launcher, ROW_H};
+use crate::config::{self, Config, Effort, ThemeChoice};
 use crate::index::filter;
 use crate::index::store::{FilterFacets, Scope};
 use crate::plugins::PluginInfo;
 use crate::ui::launcher::draw::band;
+use crate::ui::menu::effort_label;
+use crate::ui::settings_window;
 use crate::ui::theme::{self, Palette, RADIUS_ROW, palette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +23,7 @@ pub(super) enum CommandGroup {
     Scope,
     Filter,
     Plugin,
+    Action,
     Suggestion,
 }
 
@@ -28,6 +34,7 @@ impl CommandGroup {
             Self::Scope => "Scopes",
             Self::Filter => "Filters",
             Self::Plugin => "Plugins",
+            Self::Action => "Actions",
             Self::Suggestion => "Suggestions",
         }
     }
@@ -44,6 +51,148 @@ pub(super) enum CommandAction {
     Filter(String),
     /// A pinned query, put back in the field.
     Saved(String),
+    /// Does something: the command's name in `config::triggers::COMMANDS`.
+    Act(&'static str),
+}
+
+/// What an action does, its argument read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Act {
+    /// At a place in `settings_window::TABS`, or where it was.
+    Settings(Option<usize>),
+    Pause,
+    Resume,
+    Snooze(Duration),
+    Mode(Effort),
+    Theme(ThemeChoice),
+    Quit,
+}
+
+/// How each command of `config::triggers::COMMANDS` looks: icon, title and a line on what it
+/// does.
+pub(crate) const LOOKS: [(&str, IconName, &str, &str); 14] = [
+    (
+        "code",
+        IconName::FileCode,
+        "Code",
+        "Search source files & git repos",
+    ),
+    (
+        "images",
+        IconName::FileImage,
+        "Images",
+        "Search photos & screenshots in a grid",
+    ),
+    (
+        "audio",
+        IconName::AudioLines,
+        "Audio",
+        "Search music & voice recordings",
+    ),
+    (
+        "video",
+        IconName::Film,
+        "Video",
+        "Search video clips & keyframes",
+    ),
+    (
+        "programs",
+        IconName::AppWindow,
+        "Programs",
+        "Browse & launch installed apps",
+    ),
+    (
+        "clipboard",
+        IconName::Clipboard,
+        "Clipboard",
+        "Search copied text & screenshots",
+    ),
+    (
+        "recent",
+        IconName::Clock,
+        "Recent files",
+        "Lately opened or modified files",
+    ),
+    (
+        "settings",
+        IconName::Settings,
+        "Settings",
+        "Open the settings window",
+    ),
+    (
+        "pause",
+        IconName::Pause,
+        "Pause indexing",
+        "Stop indexing until you resume",
+    ),
+    (
+        "resume",
+        IconName::Play,
+        "Resume indexing",
+        "End a pause or snooze",
+    ),
+    (
+        "snooze",
+        IconName::Moon,
+        "Snooze indexing",
+        "Pause indexing for a while",
+    ),
+    (
+        "mode",
+        IconName::Gauge,
+        "Indexing effort",
+        "How hard indexing works the machine",
+    ),
+    (
+        "theme",
+        IconName::SunMoon,
+        "Theme",
+        "Dark, light or the desktop's",
+    ),
+    ("quit", IconName::Power, "Quit", "Quit where-gemma"),
+];
+
+/// `arg` as action `name`'s argument, forgiving case and spaces; `None` for one it doesn't take.
+pub(super) fn parse_act(name: &str, arg: &str) -> Option<Act> {
+    let arg: String = arg.split_whitespace().collect::<String>().to_lowercase();
+    let named = |n: &str| !arg.is_empty() && n.to_lowercase().starts_with(&arg);
+    match name {
+        "settings" if arg.is_empty() => Some(Act::Settings(None)),
+        "settings" => settings_window::TABS
+            .iter()
+            .position(|t| named(t))
+            .map(|t| Act::Settings(Some(t))),
+        "pause" if arg.is_empty() => Some(Act::Pause),
+        "resume" if arg.is_empty() => Some(Act::Resume),
+        "snooze" => snooze(&arg).map(Act::Snooze),
+        "mode" => Effort::ALL
+            .into_iter()
+            .find(|e| named(e.name()))
+            .map(Act::Mode),
+        "theme" => ThemeChoice::ALL
+            .into_iter()
+            .find(|t| named(t.name()))
+            .map(Act::Theme),
+        "quit" if arg.is_empty() => Some(Act::Quit),
+        _ => None,
+    }
+}
+
+/// "30m", "2h", "90min": up to a day. Nothing is an hour.
+fn snooze(arg: &str) -> Option<Duration> {
+    if arg.is_empty() {
+        return Some(Duration::from_secs(60 * 60));
+    }
+    let digits = arg.find(|c: char| !c.is_ascii_digit()).unwrap_or(arg.len());
+    let n: u64 = arg[..digits].parse().ok()?;
+    let minutes = match &arg[digits..] {
+        "m" | "min" | "mins" | "minute" | "minutes" => n,
+        "h" | "hr" | "hrs" | "hour" | "hours" => n.checked_mul(60)?,
+        _ => return None,
+    };
+    (1..=24 * 60)
+        .contains(&minutes)
+        .then(|| Duration::from_secs(minutes * 60))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,14 +244,34 @@ pub(super) fn match_palette(
     plugins: &[PluginInfo],
     facets: &FilterFacets,
     was_value_palette: bool,
+    effort: Option<Effort>,
 ) -> Option<PaletteState> {
     let trimmed = input.trim_start();
+    // An action's trigger and its argument: the action alone, so Enter never searches.
+    if trimmed.starts_with(':')
+        && let Some((token, arg)) = trimmed.split_once(char::is_whitespace)
+        && let Some(mut cmd) = catalog(plugins, false, effort).into_iter().find(|c| {
+            c.group == CommandGroup::Action
+                && (c.prefix == token || c.aliases.iter().any(|a| a == token))
+        })
+        && let CommandAction::Act(name) = cmd.action
+    {
+        let arg = arg.trim();
+        if !arg.is_empty() && parse_act(name, arg).is_none() {
+            cmd.summary = format!("No “{arg}”: pick an example");
+        }
+        return Some(PaletteState {
+            mode: PaletteMode::Leading,
+            filter_text: trimmed.to_lowercase(),
+            commands: vec![cmd],
+        });
+    }
     if let Some(rest) = trimmed.strip_prefix(':')
         && !rest.contains(char::is_whitespace)
     {
         let q = rest.to_lowercase();
         let filters_first = matches!(scope, Some(Chip::Only(s)) if *s != Scope::Programs);
-        let all = catalog(plugins, filters_first);
+        let all = catalog(plugins, filters_first, effort);
         let commands = filter_commands(all, &q, false, filters_first);
         return Some(PaletteState {
             mode: PaletteMode::Leading,
@@ -123,7 +292,7 @@ pub(super) fn match_palette(
     let (token_start, tail) = trailing_token(input);
     if let Some(after) = tail.strip_prefix(':') {
         let q = after.to_lowercase();
-        let all = catalog(plugins, true);
+        let all = catalog(plugins, true, effort);
         let commands = filter_commands(all, &q, true, true);
         if commands.is_empty() {
             return None;
@@ -436,7 +605,7 @@ fn filter_commands(
             ranked.push((tier, idx, cmd));
         }
     }
-    let mut min_tier = [u8::MAX; 4];
+    let mut min_tier = [u8::MAX; 5];
     for &(tier, _, ref cmd) in &ranked {
         let b = usize::from(group_bucket(cmd.group, filters_first));
         min_tier[b] = min_tier[b].min(tier);
@@ -455,8 +624,9 @@ fn group_bucket(group: CommandGroup, filters_first: bool) -> u8 {
         (CommandGroup::Scope, false) => 0,
         (CommandGroup::Filter, false) => 1,
         (CommandGroup::Plugin, _) => 2,
+        (CommandGroup::Action, _) => 3,
         // Neither is in the catalog this ranks.
-        (CommandGroup::Suggestion | CommandGroup::Saved, _) => 3,
+        (CommandGroup::Suggestion | CommandGroup::Saved, _) => 4,
     }
 }
 
@@ -475,122 +645,203 @@ fn match_tier(cmd: &Command, q: &str) -> Option<u8> {
         let a = a.to_lowercase();
         a.starts_with(q) || a.trim_matches([':', '=']).starts_with(q)
     });
-    if pfx_bare.starts_with(q) || pfx.starts_with(q) || title.starts_with(q) || alias_starts {
+    // What it is typed as beats what it is called: `:mo` is `:mode`, not "Modified after".
+    if pfx_bare.starts_with(q) || pfx.starts_with(q) || alias_starts {
         return Some(1);
+    }
+    if title.starts_with(q) {
+        return Some(2);
     }
     let alias_contains = cmd.aliases.iter().any(|a| a.to_lowercase().contains(q));
     if pfx.contains(q) || title.contains(q) || alias_contains {
-        return Some(2);
+        return Some(3);
     }
     if cmd.summary.to_lowercase().contains(q) || cmd.group.title().to_lowercase().contains(q) {
-        return Some(3);
+        return Some(4);
     }
     None
 }
 
-fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
+/// A command of `config::triggers::COMMANDS`, typed as its triggers; each example is its
+/// first trigger and the words given.
+fn named(
+    config: &Config,
+    name: &'static str,
+    detail: &str,
+    examples: &[(&str, &str)],
+    action: CommandAction,
+) -> Command {
+    let (_, icon, title, summary) =
+        LOOKS
+            .into_iter()
+            .find(|look| look.0 == name)
+            .unwrap_or(("", IconName::Command, name, ""));
+    let mut triggers = config.triggers(name).into_iter();
+    let prefix = triggers.next().unwrap_or_default();
+    let (id, group) = match action {
+        CommandAction::Act(_) => (format!("act:{name}"), CommandGroup::Action),
+        _ => (format!("scope:{name}"), CommandGroup::Scope),
+    };
+    Command {
+        id,
+        group,
+        title: title.into(),
+        aliases: triggers.collect(),
+        summary: summary.into(),
+        detail: detail.into(),
+        examples: examples
+            .iter()
+            .map(|(words, what)| {
+                (
+                    format!("{prefix} {words}").trim_end().into(),
+                    (*what).into(),
+                )
+            })
+            .collect(),
+        icon,
+        prefix,
+        action,
+    }
+}
+
+fn catalog(plugins: &[PluginInfo], filters_first: bool, effort: Option<Effort>) -> Vec<Command> {
+    let config = config::get();
+    let scope = |scope: Scope, detail: &str, examples: &[(&str, &str)]| {
+        named(
+            &config,
+            scope.name(),
+            detail,
+            examples,
+            CommandAction::Scope(scope),
+        )
+    };
     let scopes = vec![
-        Command {
-            id: "scope:code".into(),
-            group: CommandGroup::Scope,
-            title: "Code".into(),
-            prefix: ":code".into(),
-            aliases: vec![":c".into()],
-            summary: "Search source files & git repos".into(),
-            detail: "Searches indexed code files and everything inside git repositories using code-tuned retrieval prompts.".into(),
-            examples: vec![
-                (":code retry with backoff".into(), "Semantic code search".into()),
-                (":c main ext:rs".into(), "Rust files named main".into()),
+        scope(
+            Scope::Code,
+            "Searches indexed code files and everything inside git repositories using code-tuned retrieval prompts.",
+            &[
+                ("retry with backoff", "Semantic code search"),
+                ("main ext:rs", "Rust files named main"),
             ],
-            icon: IconName::FileCode,
-            action: CommandAction::Scope(Scope::Code),
-        },
-        Command {
-            id: "scope:images".into(),
-            group: CommandGroup::Scope,
-            title: "Images".into(),
-            prefix: ":images".into(),
-            aliases: vec![":image".into(), ":i".into()],
-            summary: "Search photos & screenshots in a grid".into(),
-            detail: "Searches images by visual content and EXIF metadata, displayed as a thumbnail grid.".into(),
-            examples: vec![
-                (":images sunset over water".into(), "Visual image search".into()),
-                (":i ext:png last:7d".into(), "PNGs from the last 7 days".into()),
+        ),
+        scope(
+            Scope::Images,
+            "Searches images by visual content and EXIF metadata, displayed as a thumbnail grid.",
+            &[
+                ("sunset over water", "Visual image search"),
+                ("ext:png last:7d", "PNGs from the last 7 days"),
             ],
-            icon: IconName::FileImage,
-            action: CommandAction::Scope(Scope::Images),
-        },
-        Command {
-            id: "scope:audio".into(),
-            group: CommandGroup::Scope,
-            title: "Audio".into(),
-            prefix: ":audio".into(),
-            aliases: vec![":a".into()],
-            summary: "Search music & voice recordings".into(),
-            detail: "Searches audio files by acoustic content and embedded tags.".into(),
-            examples: vec![(":audio acoustic guitar".into(), "Find matching audio".into())],
-            icon: IconName::AudioLines,
-            action: CommandAction::Scope(Scope::Audio),
-        },
-        Command {
-            id: "scope:video".into(),
-            group: CommandGroup::Scope,
-            title: "Video".into(),
-            prefix: ":video".into(),
-            aliases: vec![":videos".into(), ":v".into()],
-            summary: "Search video clips & keyframes".into(),
-            detail: "Searches videos by keyframes, audio track, tags, and subtitles, jumping to the matched timestamp on Enter.".into(),
-            examples: vec![(":video birthday cake".into(), "Search video moments".into())],
-            icon: IconName::Film,
-            action: CommandAction::Scope(Scope::Video),
-        },
-        Command {
-            id: "scope:programs".into(),
-            group: CommandGroup::Scope,
-            title: "Programs".into(),
-            prefix: ":programs".into(),
-            aliases: vec![":program".into(), ":apps".into(), ":app".into(), ":p".into()],
-            summary: "Browse & launch installed apps".into(),
-            detail: "Lists desktop applications matching by name, generic name, keywords, or comment. Without a prefix, System Settings pages and lock, sleep, restart, shut down and log out are found too.".into(),
-            examples: vec![
-                (":p".into(), "List all installed programs".into()),
-                (":p browser".into(), "Filter apps by keyword".into()),
+        ),
+        scope(
+            Scope::Audio,
+            "Searches audio files by acoustic content and embedded tags.",
+            &[("acoustic guitar", "Find matching audio")],
+        ),
+        scope(
+            Scope::Video,
+            "Searches videos by keyframes, audio track, tags, and subtitles, jumping to the matched timestamp on Enter.",
+            &[("birthday cake", "Search video moments")],
+        ),
+        scope(
+            Scope::Programs,
+            "Lists desktop applications matching by name, generic name, keywords, or comment. Without a prefix, System Settings pages and lock, sleep, restart, shut down and log out are found too.",
+            &[
+                ("", "List all installed programs"),
+                ("browser", "Filter apps by keyword"),
             ],
-            icon: IconName::AppWindow,
-            action: CommandAction::Scope(Scope::Programs),
-        },
-        Command {
-            id: "scope:clipboard".into(),
-            group: CommandGroup::Scope,
-            title: "Clipboard".into(),
-            prefix: ":cb".into(),
-            aliases: vec![":clip".into(), ":clipboard".into()],
-            summary: "Search copied text & screenshots".into(),
-            detail: "Browse and semantically search Wayland clipboard history stored locally with private permissions.".into(),
-            examples: vec![
-                (":cb".into(), "Browse recent copies".into()),
-                (":cb last:24h".into(), "Copies from the last 24 hours".into()),
-                (":cb type:image".into(), "Copied screenshots & images".into()),
+        ),
+        scope(
+            Scope::Clipboard,
+            "Browse and semantically search Wayland clipboard history stored locally with private permissions.",
+            &[
+                ("", "Browse recent copies"),
+                ("last:24h", "Copies from the last 24 hours"),
+                ("type:image", "Copied screenshots & images"),
             ],
-            icon: IconName::Clipboard,
-            action: CommandAction::Scope(Scope::Clipboard),
-        },
-        Command {
-            id: "scope:recent".into(),
-            group: CommandGroup::Scope,
-            title: "Recent files".into(),
-            prefix: ":recent".into(),
-            aliases: Vec::new(),
-            summary: "Lately opened or modified files".into(),
-            detail: "Files by when you last opened them from here or changed them, newest first. Words narrow by name and text; filters work too.".into(),
-            examples: vec![
-                (":recent".into(), "Everything, newest first".into()),
-                (":recent ext:pdf".into(), "Recent PDFs".into()),
-                (":recent invoice".into(), "Recent files saying invoice".into()),
+        ),
+        scope(
+            Scope::Recent,
+            "Files by when you last opened them from here or changed them, newest first. Words narrow by name and text; filters work too.",
+            &[
+                ("", "Everything, newest first"),
+                ("ext:pdf", "Recent PDFs"),
+                ("invoice", "Recent files saying invoice"),
             ],
-            icon: IconName::Clock,
-            action: CommandAction::Scope(Scope::Recent),
-        },
+        ),
+    ];
+
+    let act = |name, detail: &str, examples: &[(&str, &str)]| {
+        named(&config, name, detail, examples, CommandAction::Act(name))
+    };
+    let mut settings = act(
+        "settings",
+        "Opens the settings window, or one of its tabs.",
+        &[],
+    );
+    let prefix = settings.prefix.clone();
+    settings.examples = settings_window::TABS
+        .iter()
+        .map(|tab| {
+            (
+                format!("{prefix} {}", tab.to_lowercase()),
+                format!("The {tab} tab"),
+            )
+        })
+        .collect();
+    let mut mode = act(
+        "mode",
+        "Sets how hard indexing works the machine, as the tray menu does. Searches are never slowed.",
+        &[
+            ("low", "Rest longest between batches"),
+            ("medium", "The default"),
+            ("high", "Flat out"),
+        ],
+    );
+    if let Some(effort) = effort {
+        mode.summary = format!("{} · now {}", mode.summary, effort_label(effort));
+    }
+    let mut theme = act(
+        "theme",
+        "Switches the colours, saved as Settings does.",
+        &[
+            ("dark", "Dark"),
+            ("light", "Light"),
+            ("system", "Follow the desktop"),
+        ],
+    );
+    theme.summary = format!(
+        "{} · now {}",
+        theme.summary,
+        crate::ui::notice::capitalized(config.theme().name().into())
+    );
+    let actions = vec![
+        settings,
+        act(
+            "pause",
+            "Stops indexing until you resume it. Searching still works.",
+            &[],
+        ),
+        act(
+            "resume",
+            "Starts indexing again, ending a pause or a snooze.",
+            &[],
+        ),
+        act(
+            "snooze",
+            "Pauses indexing, then resumes by itself. Without a time, for an hour.",
+            &[
+                ("30m", "For 30 minutes"),
+                ("1h", "For an hour"),
+                ("3h", "For 3 hours"),
+            ],
+        ),
+        mode,
+        theme,
+        act(
+            "quit",
+            "Quits where-gemma: no indexing or clipboard history until it starts again.",
+            &[],
+        ),
     ];
 
     let filters = vec![
@@ -816,7 +1067,7 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
         })
         .collect();
 
-    let mut out = Vec::with_capacity(scopes.len() + filters.len() + plugin_cmds.len());
+    let mut out = Vec::new();
     if filters_first {
         out.extend(filters);
         out.extend(scopes);
@@ -825,6 +1076,7 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool) -> Vec<Command> {
         out.extend(filters);
     }
     out.extend(plugin_cmds);
+    out.extend(actions);
     out
 }
 
@@ -1008,12 +1260,10 @@ impl Launcher {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("No matching command"),
                         )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(p.ink3)
-                                .child("Try /ext, /in, /last, /code, or /="),
-                        ),
+                        .child(div().text_size(px(13.)).text_color(p.ink3).child(format!(
+                            "Try :ext, :in, :last, {}, or =",
+                            Scope::Code.prefix()
+                        ))),
                 )
                 .child(shortcuts);
         };
@@ -1118,9 +1368,13 @@ impl Launcher {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{
-        CommandAction, CommandGroup, PaletteMode, PaletteState, match_palette, palette_child_index,
+        Act, CommandAction, CommandGroup, PaletteMode, PaletteState, match_palette,
+        palette_child_index, parse_act,
     };
+    use crate::config::{Effort, ThemeChoice};
     use crate::index::store::{FilterFacets, Scope};
     use crate::plugins::PluginInfo;
     use crate::ui::launcher::Chip;
@@ -1165,7 +1419,7 @@ mod tests {
     #[test]
     fn leading_colon_lists_scopes_filters_and_plugins_and_handles_misses() {
         let f = FilterFacets::default();
-        let pal = match_palette(":", None, &plugins(), &f, false).unwrap();
+        let pal = match_palette(":", None, &plugins(), &f, false, None).unwrap();
         assert_eq!(pal.mode, PaletteMode::Leading);
         assert!(pal.commands.iter().any(|c| c.id == "scope:code"));
         assert!(pal.commands.iter().any(|c| c.id == "scope:clipboard"));
@@ -1177,7 +1431,7 @@ mod tests {
         assert!(pal.commands.iter().any(|c| c.id == "plugin:quick-uuid"));
 
         // `:repo` looks up the Repositories command whose inserted prefix stays `:repo`.
-        let repo = match_palette(":repo", None, &plugins(), &f, false).unwrap();
+        let repo = match_palette(":repo", None, &plugins(), &f, false, None).unwrap();
         assert_eq!(repo.commands[0].id, "plugin:repo");
         assert_eq!(repo.commands[0].prefix, ":repo");
         assert_eq!(
@@ -1190,10 +1444,13 @@ mod tests {
         );
 
         // Once whitespace follows `:repo `, palette yields so prefix splitting can commit the chip.
-        assert_eq!(match_palette(":repo ", None, &plugins(), &f, false), None);
+        assert_eq!(
+            match_palette(":repo ", None, &plugins(), &f, false, None),
+            None
+        );
 
         // Non-matching `:zzz` stays in Leading mode with 0 commands instead of searching files.
-        let miss = match_palette(":zzz", None, &plugins(), &f, false).unwrap();
+        let miss = match_palette(":zzz", None, &plugins(), &f, false, None).unwrap();
         assert_eq!(miss.mode, PaletteMode::Leading);
         assert!(miss.commands.is_empty());
     }
@@ -1201,18 +1458,25 @@ mod tests {
     #[test]
     fn leading_colon_ranks_prefixes_and_puts_filters_first_when_scoped() {
         let f = FilterFacets::default();
-        let unscoped = match_palette(":", None, &plugins(), &f, false).unwrap();
+        let unscoped = match_palette(":", None, &plugins(), &f, false, None).unwrap();
         assert_eq!(unscoped.commands[0].group, CommandGroup::Scope);
 
-        let scoped =
-            match_palette(":", Some(&Chip::Only(Scope::Code)), &plugins(), &f, false).unwrap();
+        let scoped = match_palette(
+            ":",
+            Some(&Chip::Only(Scope::Code)),
+            &plugins(),
+            &f,
+            false,
+            None,
+        )
+        .unwrap();
         assert_eq!(scoped.commands[0].group, CommandGroup::Filter);
 
-        let ext = match_palette(":ex", None, &plugins(), &f, false).unwrap();
+        let ext = match_palette(":ex", None, &plugins(), &f, false, None).unwrap();
         assert_eq!(ext.commands[0].prefix, "ext:");
         assert_eq!(ext.commands[0].action, CommandAction::Filter("ext:".into()));
 
-        let neg = match_palette(":-in", None, &plugins(), &f, false).unwrap();
+        let neg = match_palette(":-in", None, &plugins(), &f, false, None).unwrap();
         assert_eq!(neg.commands[0].prefix, "-in:");
         assert_eq!(neg.commands[0].action, CommandAction::Filter("-in:".into()));
     }
@@ -1220,7 +1484,7 @@ mod tests {
     #[test]
     fn trailing_colon_autofills_filters_only_and_falls_through_on_non_filters() {
         let f = FilterFacets::default();
-        let pal = match_palette("invoice :la", None, &plugins(), &f, false).unwrap();
+        let pal = match_palette("invoice :la", None, &plugins(), &f, false, None).unwrap();
         assert_eq!(
             pal.mode,
             PaletteMode::Trailing {
@@ -1236,6 +1500,7 @@ mod tests {
             &plugins(),
             &f,
             false,
+            None,
         )
         .unwrap();
         assert!(
@@ -1252,7 +1517,8 @@ mod tests {
                 Some(&Chip::Only(Scope::Code)),
                 &plugins(),
                 &f,
-                false
+                false,
+                None
             ),
             None
         );
@@ -1262,7 +1528,8 @@ mod tests {
                 Some(&Chip::Only(Scope::Code)),
                 &plugins(),
                 &f,
-                false
+                false,
+                None
             ),
             None
         );
@@ -1274,7 +1541,8 @@ mod tests {
                 Some(&Chip::Only(Scope::Code)),
                 &plugins(),
                 &f,
-                false
+                false,
+                None
             ),
             Some(PaletteState {
                 mode: PaletteMode::Leading,
@@ -1288,7 +1556,8 @@ mod tests {
                 Some(&Chip::Only(Scope::Code)),
                 &plugins(),
                 &f,
-                false
+                false,
+                None
             ),
             None
         );
@@ -1299,7 +1568,8 @@ mod tests {
                 Some(&Chip::Only(Scope::Programs)),
                 &plugins(),
                 &f,
-                false
+                false,
+                None
             ),
             None
         );
@@ -1309,7 +1579,7 @@ mod tests {
     fn filter_value_autofill_handles_ext_in_negations_quotes_and_last() {
         let f = facets();
         // Opening `ext:` suggests extensions sorted by count.
-        let pal = match_palette("invoice ext:", None, &plugins(), &f, false).unwrap();
+        let pal = match_palette("invoice ext:", None, &plugins(), &f, false, None).unwrap();
         assert_eq!(
             pal.mode,
             PaletteMode::FilterValue {
@@ -1323,20 +1593,20 @@ mod tests {
         );
 
         // While already in value palette, typing `p` filters to pdf/png; finishing `pdf` closes.
-        let narrowed = match_palette("invoice ext:p", None, &plugins(), &f, true).unwrap();
+        let narrowed = match_palette("invoice ext:p", None, &plugins(), &f, true, None).unwrap();
         assert_eq!(narrowed.commands.len(), 2);
         assert_eq!(
-            match_palette("invoice ext:pdf", None, &plugins(), &f, true),
+            match_palette("invoice ext:pdf", None, &plugins(), &f, true, None),
             None
         );
         // Pre-filled example or `find` does not re-open on partial values.
         assert_eq!(
-            match_palette("invoice ext:p", None, &plugins(), &f, false),
+            match_palette("invoice ext:p", None, &plugins(), &f, false, None),
             None
         );
 
         // Comma chaining opens fresh suggestions excluding already picked types.
-        let chained = match_palette("ext:pdf,", None, &plugins(), &f, false).unwrap();
+        let chained = match_palette("ext:pdf,", None, &plugins(), &f, false, None).unwrap();
         assert_eq!(chained.commands.len(), 2);
         assert_eq!(
             chained.commands[0].action,
@@ -1344,7 +1614,7 @@ mod tests {
         );
 
         // `-in:` quotes folders containing spaces and supports mid-quote typing.
-        let neg_in = match_palette("invoice -in:\"My ", None, &plugins(), &f, true).unwrap();
+        let neg_in = match_palette("invoice -in:\"My ", None, &plugins(), &f, true, None).unwrap();
         assert_eq!(
             neg_in.mode,
             PaletteMode::FilterValue {
@@ -1357,19 +1627,22 @@ mod tests {
         );
         // Closing quote dismisses the suggestions.
         assert_eq!(
-            match_palette("invoice -in:\"My Notes\"", None, &plugins(), &f, true),
+            match_palette("invoice -in:\"My Notes\"", None, &plugins(), &f, true, None),
             None
         );
 
         // `last:` offers presets while incomplete and closes once a valid duration is typed.
-        let last_open = match_palette("last:", None, &plugins(), &f, false).unwrap();
+        let last_open = match_palette("last:", None, &plugins(), &f, false, None).unwrap();
         assert_eq!(last_open.commands[0].title, "last:1h");
-        let last_sub = match_palette("last:7", None, &plugins(), &f, true).unwrap();
+        let last_sub = match_palette("last:7", None, &plugins(), &f, true, None).unwrap();
         assert_eq!(
             last_sub.commands[0].action,
             CommandAction::Filter("last:7d ".into())
         );
-        assert_eq!(match_palette("last:7d", None, &plugins(), &f, true), None);
+        assert_eq!(
+            match_palette("last:7d", None, &plugins(), &f, true, None),
+            None
+        );
 
         // Inside `Scope::Clipboard`, `type:` suggests `image` and `text` even when file facets are empty.
         let cb_type = match_palette(
@@ -1378,10 +1651,102 @@ mod tests {
             &plugins(),
             &FilterFacets::default(),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(cb_type.commands[0].title, "image");
         assert_eq!(cb_type.commands[1].title, "text");
+    }
+
+    #[test]
+    fn action_arguments_are_read_forgivingly() {
+        let mins = |m: u64| Some(Act::Snooze(Duration::from_secs(m * 60)));
+        for (arg, want) in [
+            ("", mins(60)),
+            ("30m", mins(30)),
+            ("45m", mins(45)),
+            ("1 h", mins(60)),
+            ("2h", mins(120)),
+            ("3H", mins(180)),
+            ("90 min", mins(90)),
+            ("0m", None),
+            ("25h", None),
+            ("30", None),
+            ("soon", None),
+            ("99999999999999999999h", None),
+        ] {
+            assert_eq!(parse_act("snooze", arg), want, "{arg:?}");
+        }
+        assert_eq!(parse_act("mode", "Hi"), Some(Act::Mode(Effort::High)));
+        assert_eq!(parse_act("mode", " low "), Some(Act::Mode(Effort::Low)));
+        assert_eq!(parse_act("mode", ""), None);
+        assert_eq!(parse_act("mode", "turbo"), None);
+        assert_eq!(
+            parse_act("theme", "LIGHT"),
+            Some(Act::Theme(ThemeChoice::Light))
+        );
+        assert_eq!(
+            parse_act("theme", "sys"),
+            Some(Act::Theme(ThemeChoice::System))
+        );
+        assert_eq!(parse_act("theme", ""), None);
+        assert_eq!(parse_act("settings", ""), Some(Act::Settings(None)));
+        assert_eq!(
+            parse_act("settings", "Folders"),
+            Some(Act::Settings(Some(0)))
+        );
+        assert_eq!(parse_act("settings", "index"), Some(Act::Settings(Some(1))));
+        assert_eq!(
+            parse_act("settings", "general"),
+            Some(Act::Settings(Some(2)))
+        );
+        assert_eq!(parse_act("settings", "wifi"), None);
+        assert_eq!(parse_act("pause", ""), Some(Act::Pause));
+        assert_eq!(parse_act("pause", "now"), None);
+        assert_eq!(parse_act("quit", ""), Some(Act::Quit));
+    }
+
+    #[test]
+    fn an_action_trigger_with_words_keeps_the_palette_on_that_action() {
+        let f = FilterFacets::default();
+        let pal = |input| match_palette(input, None, &plugins(), &f, false, Some(Effort::Medium));
+        let mode = pal(":mode low").unwrap();
+        assert_eq!(mode.commands.len(), 1);
+        assert_eq!(mode.commands[0].action, CommandAction::Act("mode"));
+        assert_eq!(
+            mode.commands[0].summary,
+            "How hard indexing works the machine · now Medium"
+        );
+        assert_eq!(mode.commands[0].examples[0].0, ":mode low");
+        // An alias, and an argument it doesn't take: still the action, saying so.
+        let bad = pal(":effort turbo").unwrap();
+        assert_eq!(bad.commands[0].action, CommandAction::Act("mode"));
+        assert!(bad.commands[0].summary.contains("turbo"));
+        // Never a web search: bare, the action ranks first.
+        for typed in [
+            ":settings",
+            ":prefs",
+            ":settings folders",
+            ":settings ",
+            ":quit",
+        ] {
+            let first = &pal(typed).unwrap().commands[0];
+            assert_eq!(first.group, CommandGroup::Action, "{typed}");
+        }
+        let mo = pal(":mo").unwrap();
+        assert_eq!(mo.commands[0].action, CommandAction::Act("mode"));
+        // A scope's trigger and words still commit the scope.
+        assert_eq!(pal(":code retry"), None);
+    }
+
+    #[test]
+    fn every_command_with_triggers_has_its_looks_in_the_same_place() {
+        let looks: Vec<&str> = super::LOOKS.iter().map(|l| l.0).collect();
+        let commands: Vec<&str> = crate::config::triggers::COMMANDS
+            .iter()
+            .map(|c| c.0)
+            .collect();
+        assert_eq!(looks, commands);
     }
 
     #[test]

@@ -785,16 +785,7 @@ impl Menu {
             .h(px(24.))
             .text_size(px(12.5))
             .on_click(cx.listener(move |this, _, _, cx| {
-                // During a schedule block the pick is only until it ends, so nothing to save.
-                if this.core.control.pick_effort(effort) {
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Err(e) = config::save_key("effort", effort.name()) {
-                                eprintln!("where-gemma: effort not saved: {e:#}");
-                            }
-                        })
-                        .detach();
-                }
+                pick_effort(&this.core, effort, cx);
                 this.changed(cx);
             }))
         });
@@ -882,6 +873,20 @@ impl Menu {
             )
             .child("·")
             .child(quiet(1, "Quit", "Quit where-gemma").on_click(|_, _, cx| cx.quit()))
+    }
+}
+
+/// Puts `effort` on and saves it; during a schedule block the pick is only until it ends, so
+/// nothing is saved.
+pub fn pick_effort(core: &Core, effort: Effort, cx: &App) {
+    if core.control.pick_effort(effort) {
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(e) = config::save_key("effort", effort.name()) {
+                    eprintln!("where-gemma: effort not saved: {e:#}");
+                }
+            })
+            .detach();
     }
 }
 

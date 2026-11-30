@@ -163,6 +163,7 @@ impl Launcher {
             &self.core.plugins.list(),
             &self.facets,
             was_value_palette,
+            self.core.control.shown_effort(),
         );
         if let Some(pal) = &mut self.palette {
             commands::add_saved(pal, &crate::history::load().saved);
@@ -294,7 +295,7 @@ impl Launcher {
             return;
         }
         if self.clipboard() {
-            let full = format!(":cb {query}");
+            let full = format!("{} {query}", Scope::Clipboard.prefix());
             let (_, _, stripped) = crate::app::parse_query(&full);
             let empty_words = stripped.is_empty();
             let typed = (!empty_words).then(|| full.clone());

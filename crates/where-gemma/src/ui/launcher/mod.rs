@@ -36,6 +36,7 @@ mod plugins;
 mod search;
 
 use catalog::Catalog;
+pub(crate) use commands::LOOKS;
 use grid::Grid;
 use search::{Job, Trouble};
 
@@ -499,6 +500,7 @@ impl Launcher {
                         &this.core.plugins.list(),
                         &this.facets,
                         in_val,
+                        this.core.control.shown_effort(),
                     )
                 {
                     this.palette = Some(pal);
@@ -873,9 +875,9 @@ impl Launcher {
         let words = self.value(cx);
         let words = words.trim();
         let prefix = match &self.scope {
-            None => "",
+            None => String::new(),
             Some(Chip::Only(only)) => only.prefix(),
-            Some(Chip::Plugin { prefix, .. }) => prefix,
+            Some(Chip::Plugin { prefix, .. }) => prefix.clone(),
             Some(Chip::Similar(_) | Chip::SimilarImage { .. }) => return None,
         };
         (!words.is_empty()).then(|| format!("{prefix} {words}").trim_start().to_string())
@@ -1404,6 +1406,19 @@ impl Launcher {
             return;
         };
         let mode = pal.mode;
+        if let commands::CommandAction::Act(name) = cmd.action {
+            let value = self.value(cx);
+            let arg = value.trim_start().split_once(char::is_whitespace);
+            let arg = arg.map_or("", |(_, arg)| arg).trim();
+            match commands::parse_act(name, arg) {
+                Some(act) => self.run_act(act, window, cx),
+                // Picked from a few letters: its trigger in the field, and its examples.
+                None if arg.is_empty() => self.prefill_example(cmd.prefix, window, cx),
+                // A word it doesn't take: the palette stays up, saying so.
+                None => {}
+            }
+            return;
+        }
         self.palette = None;
         match cmd.action {
             commands::CommandAction::Scope(scope) => {
@@ -1438,8 +1453,40 @@ impl Launcher {
                 self.clear(cx);
                 self.prefill_example(query, window, cx);
             }
+            commands::CommandAction::Act(_) => {}
         }
         self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Does what an action says, through the tray menu's and Settings' own paths, and closes.
+    fn run_act(&mut self, act: commands::Act, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let appearance = window.appearance();
+        close(window, cx);
+        match act {
+            commands::Act::Settings(None) => settings_window::show(core, cx),
+            commands::Act::Settings(Some(tab)) => settings_window::show_tab(core, tab, cx),
+            commands::Act::Pause => core.control.set_user_paused(true),
+            commands::Act::Resume => core.control.set_user_paused(false),
+            commands::Act::Snooze(long) => core.control.snooze(long),
+            commands::Act::Mode(effort) => crate::ui::menu::pick_effort(&core, effort, cx),
+            commands::Act::Theme(choice) => {
+                let saved = cx
+                    .background_executor()
+                    .spawn(async move { config::save_key("theme", choice.name()) });
+                let app: &mut App = cx;
+                app.spawn(async move |cx| match saved.await {
+                    Ok(()) => {
+                        config::reload();
+                        cx.update(|cx| theme::apply(appearance, cx));
+                    }
+                    Err(e) => eprintln!("where-gemma: theme not saved: {e:#}"),
+                })
+                .detach();
+            }
+            commands::Act::Quit => cx.quit(),
+        }
+        crate::desktop::tray::refresh();
     }
 
     fn prefill_example(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
