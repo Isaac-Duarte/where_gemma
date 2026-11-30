@@ -246,7 +246,7 @@ pub fn track(p: Palette) -> Div {
 /// what a click does; a click is also what Enter and Space give a focused one.
 pub fn segment(
     id: impl Into<ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     on: bool,
     p: Palette,
 ) -> Stateful<Div> {
@@ -270,7 +270,7 @@ pub fn segment(
                 .font_weight(FontWeight::SEMIBOLD)
         })
         .focus_visible(move |s| s.border_color(ring))
-        .child(label)
+        .child(label.into())
 }
 
 /// A ring at `percent`. A new id per value: the ring jumps to it, where under one id it would

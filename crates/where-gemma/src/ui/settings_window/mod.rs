@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
+use chrono::{NaiveTime, Timelike as _};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::time_field::{HourCycle, TimeFieldEvent, TimeFieldState};
 use gpui_kit::*;
 
 use crate::app::Core;
@@ -44,24 +46,32 @@ struct BlockRow {
     id: usize,
     /// As in `Row`.
     at: Option<usize>,
-    from: Entity<InputState>,
-    to: Entity<InputState>,
+    from: Entity<TimeFieldState>,
+    to: Entity<TimeFieldState>,
     effort: Option<Effort>,
     _subs: [Subscription; 2],
 }
 
 impl BlockRow {
     fn new(id: usize, row: &Row, window: &mut Window, cx: &mut Context<View>) -> Self {
-        let [from, to] = [&row.from, &row.to].map(|time| {
-            // The row is 24-hour, as the file is; the input is as the system writes it.
-            let time = schedule::minutes(time).map_or_else(|| time.clone(), schedule::show);
+        // Rows come from the file read, so their times are good.
+        let [from, to] = [&row.from, &row.to].map(|text| {
+            let minute = schedule::minutes(text).unwrap_or_default();
             cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(schedule::show(22 * 60))
-                    .default_value(time)
+                // The field counts hours as the system writes them, as the rest of the window does.
+                let cycle = if *schedule::TWELVE_HOUR {
+                    HourCycle::H12
+                } else {
+                    HourCycle::H23
+                };
+                let mut field = TimeFieldState::new(window, cx).hour_cycle(cycle);
+                let time = NaiveTime::from_hms_opt((minute / 60).into(), (minute % 60).into(), 0);
+                field.set_time(time.unwrap_or_default(), window, cx);
+                field
             })
         });
-        let _subs = [&from, &to].map(|input| cx.observe(input, |_, _, cx| cx.notify()));
+        let _subs = [&from, &to]
+            .map(|field| cx.subscribe(field, |_, _, _: &TimeFieldEvent, cx| cx.notify()));
         Self {
             id,
             at: row.at,
@@ -549,9 +559,9 @@ impl View {
     }
 
     fn row(&self, block: &BlockRow, cx: &App) -> Row {
-        let time = |input: &Entity<InputState>| {
-            let typed = input.read(cx).value().trim().to_string();
-            schedule::minutes(&typed).map_or(typed, schedule::hhmm)
+        let time = |field: &Entity<TimeFieldState>| {
+            let time = field.read(cx).time();
+            schedule::hhmm((time.hour() * 60 + time.minute()) as u16)
         };
         Row {
             at: block.at,
@@ -585,7 +595,7 @@ impl View {
         if let Some((i, block)) = self.removed.take() {
             let from = block.from.clone();
             self.blocks.insert(i.min(self.blocks.len()), block);
-            from.update(cx, |input, cx| input.focus(window, cx));
+            from.update(cx, |field, cx| field.focus(window, cx));
             cx.notify();
         }
     }

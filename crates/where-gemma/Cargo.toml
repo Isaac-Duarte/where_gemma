@@ -19,6 +19,8 @@ async-io = "2"
 ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 async-channel = "2"
 calamine = "0.38"
+# Already in gpui-kit's tree; what a time field holds.
+chrono = { version = "0.4", default-features = false }
 encoding_rs = "0.8" # already compiled for calamine; decodes RTF \'hh bytes
 gpui-kit = "0.10"
 # Already in gpui's tree; decodes images for embedding.

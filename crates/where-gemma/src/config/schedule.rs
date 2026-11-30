@@ -135,6 +135,15 @@ pub fn show(minute: u16) -> String {
     written(minute, *TWELVE_HOUR)
 }
 
+/// An hour on its own, as the system writes it: "18" or "6 PM".
+pub fn show_hour(hour: u16) -> String {
+    if !*TWELVE_HOUR {
+        return format!("{hour:02}");
+    }
+    let half = if hour < 12 { "AM" } else { "PM" };
+    format!("{} {half}", (hour + 11) % 12 + 1)
+}
+
 fn written(minute: u16, twelve_hour: bool) -> String {
     if !twelve_hour {
         return hhmm(minute);
@@ -146,7 +155,7 @@ fn written(minute: u16, twelve_hour: bool) -> String {
 
 /// Read from a locale object of our own: the process's locale stays "C", so nothing else changes
 /// how it formats or parses. 24-hour if `LC_TIME` names a locale that isn't installed.
-static TWELVE_HOUR: LazyLock<bool> = LazyLock::new(|| {
+pub static TWELVE_HOUR: LazyLock<bool> = LazyLock::new(|| {
     // SAFETY: the name is a C string, and the locale outlives the string borrowed from it.
     unsafe {
         let locale = libc::newlocale(libc::LC_TIME_MASK, c"".as_ptr(), std::ptr::null_mut());

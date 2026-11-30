@@ -2,10 +2,14 @@
 
 use std::time::SystemTime;
 
+use chrono::{NaiveTime, Timelike as _};
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, NumberInput};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::time_field::{TimeField, TimeFieldState};
 use gpui_kit::component::{Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -676,9 +680,9 @@ impl View {
             {
                 list = list.child(undo(what.clone(), cx));
             }
-            if let Some(row) = rows.get(i) {
+            if i < self.blocks.len() {
                 let fault = fault == Some(Field::Block(i));
-                list = list.child(self.block(i, row, &parsed, fault, p, cx));
+                list = list.child(self.block(i, &parsed, fault, p, cx));
             }
         }
         let list = list.child(
@@ -714,7 +718,6 @@ impl View {
     fn block(
         &self,
         i: usize,
-        row: &Row,
         parsed: &[Option<schedule::Block>],
         fault: bool,
         p: Palette,
@@ -722,14 +725,8 @@ impl View {
     ) -> impl IntoElement + use<> {
         let block = &self.blocks[i];
         let (id, n) = (block.id, i + 1);
-        let readable = |time: &str| schedule::minutes(time).is_some();
-        let time = |input: &Entity<InputState>, value: &str, end: &str| {
-            div().w(px(88.)).child(
-                Input::new(input)
-                    .aria_label(format!("Block {n} {end}"))
-                    .when(!readable(value), |input| input.border_color(p.error)),
-            )
-        };
+        let from = self.time(&block.from, ("from", id), format!("Block {n} starts"), cx);
+        let to = self.time(&block.to, ("to", id), format!("Block {n} ends"), cx);
         let levels = [
             None,
             Some(Effort::Low),
@@ -749,9 +746,6 @@ impl View {
         let next_day = parsed[i].is_some_and(|b| b.from > b.to);
         let lost = schedule::lost(parsed, i);
         let wrong = match () {
-            _ if !readable(&row.from) || !readable(&row.to) => {
-                Some(format!("Use a time like {}.", schedule::show(18 * 60)))
-            }
             _ if parsed[i].is_none() => Some("Start and end are the same.".into()),
             _ => lost.as_ref().map(warning),
         };
@@ -779,7 +773,7 @@ impl View {
                                 this.move_block(i, true, cx);
                                 // The button may be gone; stay with the block.
                                 let from = this.blocks[i - 1].from.clone();
-                                from.update(cx, |input, cx| input.focus(window, cx));
+                                from.update(cx, |field, cx| field.focus(window, cx));
                             })),
                     )
                 })
@@ -808,9 +802,9 @@ impl View {
                             .text_color(p.ink3)
                             .child(n.to_string()),
                     )
-                    .child(time(&block.from, &row.from, "starts"))
+                    .child(from)
                     .child(div().text_size(px(13.)).child("to"))
-                    .child(time(&block.to, &row.to, "ends"))
+                    .child(to)
                     .child(
                         div()
                             .w(px(20.))
@@ -830,6 +824,63 @@ impl View {
                     ),
             )
             .children(warn)
+    }
+
+    /// One end of a block: a field to type the time in, and a clock to pick it with the mouse.
+    fn time(
+        &self,
+        field: &Entity<TimeFieldState>,
+        id: impl Into<ElementId>,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (view, time) = (cx.entity().downgrade(), field.clone());
+        let clock = Popover::new("clock")
+            .trigger(
+                Button::new("clock-button")
+                    .ghost()
+                    .icon(theme::icon(Lucide::Clock))
+                    .accessibility_label(format!("Pick when {}", label.to_lowercase())),
+            )
+            .content(move |_, _, cx| {
+                let p = palette(cx);
+                let now = time.read(cx).time();
+                let popover = cx.entity();
+                let cell =
+                    |id: (&'static str, usize), text: String, at: Option<NaiveTime>, close| {
+                        let (view, time, popover) = (view.clone(), time.clone(), popover.clone());
+                        let at = at.unwrap_or(now);
+                        theme::segment(id, text, at == now, p)
+                            .tab_index(0)
+                            .w(px(52.))
+                            .on_click(move |_, window, cx| {
+                                time.update(cx, |time, cx| time.set_time(at, window, cx));
+                                _ = view.update(cx, |_, cx| cx.notify());
+                                if close {
+                                    popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                                }
+                            })
+                    };
+                // Picking an hour keeps the minute; picking a minute is the last step.
+                let hours = (0..24u16).map(|h| {
+                    let at = now.with_hour(h.into());
+                    cell(("hour", h.into()), schedule::show_hour(h), at, false)
+                });
+                let minutes = [0u16, 15, 30, 45].map(|m| {
+                    let at = now.with_minute(m.into());
+                    cell(("minute", m.into()), format!("{m:02}"), at, true).flex_1()
+                });
+                v_flex()
+                    .gap_2()
+                    .child(div().grid().grid_cols(6).gap_0p5().children(hours))
+                    .child(theme::track(p).children(minutes))
+            });
+        h_flex()
+            .id(id)
+            .role(Role::Group)
+            .aria_label(label)
+            .child(TimeField::new(field))
+            .child(clock)
     }
 
     fn battery(&self, fault: bool, p: Palette, cx: &App) -> Div {

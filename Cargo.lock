@@ -7925,6 +7925,7 @@ dependencies = [
  "async-channel",
  "async-io",
  "calamine",
+ "chrono",
  "encoding_rs",
  "futures-lite",
  "gpui-kit",
