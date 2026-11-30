@@ -316,6 +316,7 @@ icon_assets!(
         Layers,
         Lock,
         LogOut,
+        Mail,
         Moon,
         Pause,
         Pin,

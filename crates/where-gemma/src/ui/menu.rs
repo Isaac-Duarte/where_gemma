@@ -5,11 +5,13 @@
 //! The output and size are settled before the window exists and it is never resized: resizing to
 //! whatever output gpui said it was on looped forever where a neighbor overlapped.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,16 +21,17 @@ use uuid::Uuid;
 use crate::app::Core;
 use crate::config::power::Mode;
 use crate::config::schedule;
-use crate::config::{self, Effort};
+use crate::config::{self, Effort, Kind};
 use crate::desktop::outputs::{self, Output};
 use crate::desktop::{shortcut, tray};
+use crate::history;
 use crate::ui::notice::{self, Header, Tone};
 use crate::ui::theme::{self, Palette, palette};
-use crate::ui::{launcher, settings_window};
+use crate::ui::{launcher, preview, settings_window};
 
 actions!(tray_menu, [NextRow, PrevRow, Left, Right, Close]);
 const CONTEXT: &str = "TrayMenu";
-const WIDTH: f32 = 304.;
+const WIDTH: f32 = 320.;
 /// Between the panel and the bar or screen edge.
 const GAP: f32 = 6.;
 /// Of an output's height, what a bar may take; the menu is never taller than the rest.
@@ -36,16 +39,19 @@ const GAP: f32 = 6.;
 const BAR_ROOM: f32 = 64.;
 
 /// The rows the keys move between, top to bottom.
-const SEARCH: usize = 0;
-const PAUSE: usize = 1;
-const SNOOZE: usize = 2;
-const EFFORT: usize = 3;
+const FIELD: usize = 0;
+/// The first of the recent files; while text is typed, the one row that opens the launcher.
+const RECENT: usize = 1;
+const RECENTS: usize = 4;
+/// Pause and Snooze, or the snooze choices and their close.
+const PAUSE: usize = RECENT + RECENTS;
+const EFFORT: usize = PAUSE + 1;
 /// "Use schedule", there while a pick overrides a block.
-const LINK: usize = 4;
-const SETTINGS: usize = 5;
-const QUIT: usize = 6;
+const LINK: usize = EFFORT + 1;
+/// Settings and Quit.
+const FOOTER: usize = LINK + 1;
 /// Places in each row.
-const PLACES: [usize; 7] = [1, 1, 3, 3, 1, 1, 1];
+const PLACES: [usize; FOOTER + 1] = [1, 1, 1, 1, 1, 4, 3, 1, 2];
 /// Minutes, what the button says, and what it is called.
 const SNOOZES: [(u64, &str, &str); 3] = [
     (30, "30 min", "Snooze for 30 minutes"),
@@ -63,13 +69,34 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// The row below `row`, or above it, going around; past the link while there is none.
-fn step(row: usize, down: bool, link: bool) -> usize {
+/// The row below `row`, or above it, going around; past recent rows beyond `recents` and past
+/// the link while there is none.
+fn step(row: usize, down: bool, recents: usize, link: bool) -> usize {
     let next = (row + if down { 1 } else { PLACES.len() - 1 }) % PLACES.len();
-    if next == LINK && !link {
-        step(next, down, link)
+    let absent = (RECENT + recents..PAUSE).contains(&next) || (next == LINK && !link);
+    if absent {
+        step(next, down, recents, link)
     } else {
         next
+    }
+}
+
+/// The newest opened files that are still there.
+fn recent() -> Vec<PathBuf> {
+    let mut opened: Vec<_> = history::load().opened.into_iter().collect();
+    opened.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+    let paths = opened.into_iter().map(|(path, _)| PathBuf::from(path));
+    paths.filter(|path| path.exists()).take(RECENTS).collect()
+}
+
+fn kind_icon(path: &Path) -> IconName {
+    match Kind::of(path) {
+        Some(Kind::Code) => IconName::FileCode,
+        Some(Kind::Images) => IconName::FileImage,
+        Some(Kind::Audio) => IconName::AudioLines,
+        Some(Kind::Video) => IconName::Film,
+        Some(Kind::Mail) => IconName::Mail,
+        Some(Kind::Documents) | None => IconName::FileText,
     }
 }
 
@@ -179,6 +206,9 @@ fn locate(outputs: &[Output], (x, y): (i32, i32)) -> Option<(&Output, f32, bool)
 #[derive(PartialEq)]
 struct Shown {
     header: Header,
+    /// "1,240 of 8,412 files", and the time left, for under the progress bar.
+    count: String,
+    left: Option<String>,
     /// The row says Resume rather than Pause.
     held: bool,
     /// When a Resume pressed now would end.
@@ -199,10 +229,15 @@ struct Menu {
     max_height: f32,
     /// How many files are searchable, counted once as the menu opens.
     files: Option<usize>,
-    /// One handle per place in each row.
-    rows: [Vec<FocusHandle>; 7],
+    input: Entity<InputState>,
+    /// Read once as the menu opens.
+    recent: Vec<PathBuf>,
+    /// The snooze choices stand in for Pause and Snooze.
+    snoozing: bool,
+    /// One handle per place in each row; the field's is the input's own.
+    rows: [Vec<FocusHandle>; FOOTER + 1],
     focus: FocusHandle,
-    _blur: Subscription,
+    _subs: [Subscription; 2],
     _ticker: Task<()>,
 }
 
@@ -215,8 +250,16 @@ impl Menu {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let rows = PLACES.map(|places| (0..places).map(|_| cx.focus_handle()).collect::<Vec<_>>());
-        window.focus(&rows[SEARCH][0], cx);
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files…"));
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let typed = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => this.find(window, cx),
+            _ => {}
+        });
+        let mut rows =
+            PLACES.map(|places| (0..places).map(|_| cx.focus_handle()).collect::<Vec<_>>());
+        rows[FIELD][0] = input.focus_handle(cx);
         let blur = cx.observe_window_activation(window, |_, window, _| {
             if !window.is_window_active() {
                 window.remove_window();
@@ -243,10 +286,41 @@ impl Menu {
             bottom,
             max_height: height - BAR_ROOM - 2. * GAP,
             files: None,
+            input,
+            recent: recent(),
+            snoozing: false,
             rows,
             focus: cx.focus_handle(),
-            _blur: blur,
+            _subs: [typed, blur],
         }
+    }
+
+    fn query(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    /// Closes the menu for the launcher, with the field's text typed in.
+    fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        window.remove_window();
+        if query.is_empty() {
+            launcher::show(self.core.clone(), cx);
+        } else {
+            launcher::find(self.core.clone(), query, cx);
+        }
+    }
+
+    /// Opens a recent file as the launcher opens a result.
+    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        window.remove_window();
+        cx.background_executor()
+            .spawn(async move {
+                match crate::desktop::open::open(&path, "") {
+                    Ok(()) => history::opened(&path),
+                    Err(e) => eprintln!("where-gemma: can't open {}: {e:#}", path.display()),
+                }
+            })
+            .detach();
     }
 
     /// The row and place in it that has the keys.
@@ -257,12 +331,22 @@ impl Menu {
         })
     }
 
+    /// How many recent rows there are: the one launcher row while text is typed.
+    fn recents(&self, cx: &App) -> usize {
+        if self.query(cx).is_empty() {
+            self.recent.len()
+        } else {
+            1
+        }
+    }
+
     fn move_row(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         let status = self.core.control.status();
         let link = status.scheduled.is_some_and(|b| b.overridden);
+        let recents = self.recents(cx);
         let row = self
             .at(window)
-            .map_or(SEARCH, |(row, _)| step(row, down, link));
+            .map_or(FIELD, |(row, _)| step(row, down, recents, link));
         // The effort row starts on the level in force.
         let shown = self.core.control.shown_effort();
         let place = match row {
@@ -275,8 +359,12 @@ impl Menu {
 
     fn move_place(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((row, place)) = self.at(window) {
+            let places = match row {
+                PAUSE if !self.snoozing => 2,
+                _ => PLACES[row],
+            };
             let next = if right {
-                (place + 1).min(PLACES[row] - 1)
+                (place + 1).min(places - 1)
             } else {
                 place.saturating_sub(1)
             };
@@ -285,7 +373,18 @@ impl Menu {
         }
     }
 
-    /// The menu stays open, so that the header shows what came of it.
+    /// Esc: the snooze choices first, then the menu.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snoozing {
+            self.snoozing = false;
+            window.focus(&self.rows[PAUSE][1], cx);
+            cx.notify();
+        } else {
+            window.remove_window();
+        }
+    }
+
+    /// The menu stays open, so that the status shows what came of it.
     fn changed(&self, cx: &mut Context<Self>) {
         tray::refresh();
         cx.notify();
@@ -314,6 +413,12 @@ impl Menu {
             .map(|(at, effort)| (schedule::show(at), effort));
         Shown {
             header,
+            count: format!(
+                "{} of {} files",
+                crate::app::thousands(status.done),
+                crate::app::thousands(status.total)
+            ),
+            left: status.eta.map(crate::app::time_left),
             held,
             // Resuming during an off block runs it until the block ends.
             resume_until: block_until.clone().filter(|_| held && effort.is_none()),
@@ -324,91 +429,286 @@ impl Menu {
         }
     }
 
-    fn header(&self, header: Header, p: Palette) -> Div {
+    fn field(&self, window: &Window, p: Palette) -> Div {
+        let focused = self.rows[FIELD][0].is_focused(window);
+        h_flex()
+            .flex_none()
+            .h(px(36.))
+            .pl(px(10.))
+            .pr(px(6.))
+            .gap_2()
+            .items_center()
+            .rounded(px(theme::RADIUS_BOX))
+            .bg(p.well)
+            .border_1()
+            .border_color(if focused { p.ink } else { p.line })
+            .child(
+                theme::icon(IconName::Search)
+                    .size(px(16.))
+                    .flex_none()
+                    .text_color(p.ink3),
+            )
+            .child(
+                Input::new(&self.input)
+                    .appearance(false)
+                    .aria_label("Search files")
+                    .flex_1(),
+            )
+            .children(
+                shortcut::bound().map(|key| theme::keycap(key, p).flex_none().text_color(p.ink3)),
+            )
+    }
+
+    /// A file-like row: icon, name, and the folder it is in.
+    fn item(
+        &self,
+        row: usize,
+        icon: IconName,
+        name: String,
+        folder: Option<String>,
+        p: Palette,
+    ) -> Stateful<Div> {
+        let in_folder = folder.is_some();
+        h_flex()
+            .id(("item", row))
+            .role(Role::Button)
+            .aria_label(name.clone())
+            .track_focus(&self.rows[row][0])
+            .flex_none()
+            .h(px(32.))
+            .px(px(10.))
+            .gap(px(10.))
+            .text_size(px(13.))
+            .items_center()
+            .rounded(px(theme::RADIUS_ROW))
+            .hover(|s| s.bg(p.well))
+            .focus(|s| s.bg(p.chip))
+            .child(
+                theme::icon(icon)
+                    .size(px(16.))
+                    .flex_none()
+                    .text_color(p.ink2),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(in_folder, |d| d.flex_none().max_w(px(160.)))
+                    .when(!in_folder, |d| d.flex_1())
+                    .child(name),
+            )
+            .children(folder.map(|folder| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(p.ink3)
+                    .child(folder)
+            }))
+    }
+
+    /// The recent files, or while text is typed, the row that takes it to the launcher.
+    fn recents_section(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let query = self.query(cx);
+        if !query.is_empty() {
+            let row = self
+                .item(
+                    RECENT,
+                    IconName::ArrowRight,
+                    format!("Open the launcher with “{query}”"),
+                    None,
+                    p,
+                )
+                .bg(p.well)
+                .child(theme::keycap("Enter", p).flex_none().text_color(p.ink3))
+                .on_click(cx.listener(|this, _, window, cx| this.find(window, cx)));
+            return Some(v_flex().pt(px(6.)).pb_0p5().child(row).child(
+                div().pl(px(36.)).pr(px(10.)).pt_1().child(hint(
+                    "The menu closes and the launcher keeps your text.".into(),
+                    p,
+                )),
+            ));
+        }
+        if self.recent.is_empty() {
+            return None;
+        }
+        let rows = self.recent.iter().enumerate().map(|(i, path)| {
+            let folder = path.parent().map(preview::tilde);
+            let open = path.clone();
+            self.item(
+                RECENT + i,
+                kind_icon(path),
+                preview::file_name(path),
+                folder,
+                p,
+            )
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.open_file(open.clone(), window, cx)),
+            )
+        });
+        Some(
+            v_flex()
+                .child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(10.))
+                        .pb_1()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.ink3)
+                        .child("Recent"),
+                )
+                .children(rows),
+        )
+    }
+
+    /// The state, with a progress bar while files are waiting.
+    fn card(&self, shown: &Shown, p: Palette) -> Div {
+        let header = &shown.header;
         let (bg, fg) = match header.tone {
             Tone::Plain => (p.well, p.ink),
             Tone::Warn => (p.warn_bg, p.warn),
             Tone::Error => (p.error_bg, p.error),
         };
-        let glyph = match (header.progress, header.icon) {
-            (Some(percent), _) => Some(theme::ring(percent, 32., p).into_any_element()),
-            (None, Some(icon)) => Some(theme::icon(icon).size(px(32.)).into_any_element()),
-            (None, None) => None,
+        let progress = header.progress;
+        // The count gets its own line under the bar, so the title needn't say the time too.
+        let (title, detail) = match progress {
+            Some(_) if header.detail == shown.count => (
+                "Indexing".to_string(),
+                shown.left.clone().unwrap_or_else(|| "Estimating…".into()),
+            ),
+            _ => (header.title.clone(), header.detail.clone()),
         };
-        h_flex()
+        let small = |text: String| div().text_size(px(12.5)).child(text);
+        v_flex()
             .flex_none()
-            .gap_3()
-            .p(px(10.))
+            .gap_2()
+            .px(px(14.))
+            .py(px(12.))
             .rounded(px(theme::RADIUS_BOX))
             .bg(bg)
-            .text_color(fg)
-            .children(glyph.map(|glyph| div().flex_none().child(glyph)))
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(header.title))
-                    .child(div().text_size(px(12.)).child(header.detail)),
-            )
-    }
-
-    /// A full-width row: icon, label, and an optional trailing hint.
-    fn row(
-        &self,
-        row: usize,
-        icon: IconName,
-        label: &'static str,
-        muted: bool,
-        p: Palette,
-    ) -> Stateful<Div> {
-        h_flex()
-            .id(("row", row))
-            .role(Role::Button)
-            .aria_label(label)
-            .track_focus(&self.rows[row][0])
-            .flex_none()
-            .h(px(36.))
-            .px(px(10.))
-            .justify_between()
-            .items_center()
-            .rounded(px(theme::RADIUS_ROW))
-            .hover(|s| s.bg(p.chip))
-            .focus(|s| s.bg(p.chip))
             .child(
                 h_flex()
-                    .gap_2p5()
+                    .gap_2()
                     .items_center()
+                    .text_color(fg)
                     .child(
-                        theme::icon(icon)
-                            .size(px(16.))
-                            .flex_none()
-                            .text_color(p.ink3),
+                        theme::icon(header.icon.unwrap_or(IconName::RotateCw))
+                            .size(px(18.))
+                            .flex_none(),
                     )
-                    .child(div().when(muted, |d| d.text_color(p.ink2)).child(label)),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(16.))
+                            .line_height(px(21.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    ),
             )
+            .map(|card| match progress {
+                Some(percent) => card
+                    .child(
+                        div()
+                            .id("progress")
+                            .role(Role::ProgressIndicator)
+                            .aria_label(format!("Indexing progress, {percent}%"))
+                            .h(px(6.))
+                            .rounded(px(3.))
+                            .bg(p.line)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded(px(3.))
+                                    .bg(p.ink)
+                                    .w(relative(f32::from(percent) / 100.)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_between()
+                            .text_color(p.ink2)
+                            .child(small(shown.count.clone()))
+                            .child(small(detail).whitespace_nowrap()),
+                    ),
+                None => card.child(small(detail).truncate().text_color(
+                    if header.tone == Tone::Plain {
+                        p.ink2
+                    } else {
+                        fg
+                    },
+                )),
+            })
     }
 
-    fn pause(&self, shown: &Shown, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let held = shown.held;
-        let (icon, label) = if held {
-            (IconName::Play, "Resume indexing")
+    /// A big button in the Pause/Snooze row.
+    fn big(
+        &self,
+        place: usize,
+        icon: IconName,
+        label: String,
+        primary: bool,
+        p: Palette,
+    ) -> Stateful<Div> {
+        let (bg, fg, hover, ring) = if primary {
+            (p.select, p.select_ink, p.select, p.select_ink2)
         } else {
-            (IconName::Pause, "Pause indexing")
+            (p.well, p.ink, p.chip, p.ink)
         };
-        let until = shown
-            .resume_until
-            .as_ref()
-            .map(|until| format!("until {until}"));
-        self.row(PAUSE, icon, label, false, p)
-            .children(until.map(|until| hint(until, p)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.core.control.set_user_paused(!held);
-                this.changed(cx);
-            }))
+        v_flex()
+            .id(("big", place))
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .track_focus(&self.rows[PAUSE][place])
+            .flex_1()
+            .min_w_0()
+            .h(px(56.))
+            .justify_center()
+            .items_center()
+            .gap_1()
+            .rounded(px(theme::RADIUS_ROW))
+            .border_2()
+            .border_color(transparent_black())
+            .bg(bg)
+            .text_color(fg)
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .hover(move |s| s.bg(hover))
+            .focus(move |s| s.border_color(ring))
+            .child(theme::icon(icon).size(px(16.)))
+            .child(div().truncate().child(label))
     }
 
-    /// Pauses that end by themselves.
-    fn snooze(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    /// Pause/Resume and Snooze, or the snooze choices in their place.
+    fn buttons(&self, shown: &Shown, p: Palette, cx: &mut Context<Self>) -> Div {
+        if !self.snoozing {
+            let held = shown.held;
+            let (icon, label) = match (held, &shown.resume_until) {
+                (false, _) => (IconName::Pause, "Pause".to_string()),
+                (true, None) => (IconName::Play, "Resume".to_string()),
+                (true, Some(until)) => (IconName::Play, format!("Resume until {until}")),
+            };
+            return h_flex()
+                .flex_none()
+                .gap(px(6.))
+                .child(self.big(0, icon, label, held, p).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.core.control.set_user_paused(!held);
+                        this.changed(cx);
+                    },
+                )))
+                .child(
+                    self.big(1, IconName::Moon, "Snooze".into(), false, p)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.snoozing = true;
+                            window.focus(&this.rows[PAUSE][0], cx);
+                            cx.notify();
+                        })),
+                );
+        }
         let choices = SNOOZES
             .iter()
             .enumerate()
@@ -417,50 +717,59 @@ impl Menu {
                     .id(("snooze", i))
                     .role(Role::Button)
                     .aria_label(name)
-                    .track_focus(&self.rows[SNOOZE][i])
-                    .w(px(56.))
-                    .h(px(26.))
-                    .justify_center()
+                    .track_focus(&self.rows[PAUSE][i])
+                    .flex_none()
+                    .h(px(30.))
+                    .px(px(10.))
                     .items_center()
                     .rounded(px(theme::RADIUS_ROW))
                     .border_1()
-                    .border_color(p.edge)
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.ink2)
-                    .hover(|s| s.bg(p.chip).text_color(p.ink))
-                    .focus(|s| s.bg(p.chip).text_color(p.ink))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .border_color(p.line)
+                    .bg(p.surface)
+                    .text_size(px(12.5))
+                    .whitespace_nowrap()
+                    .hover(|s| s.bg(p.chip))
+                    .focus(|s| s.bg(p.chip).border_color(p.ink))
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.core.control.snooze(Duration::from_secs(minutes * 60));
+                        this.snoozing = false;
+                        window.focus(&this.rows[PAUSE][0], cx);
                         this.changed(cx);
                     }))
                     .child(label)
             });
+        let close = h_flex()
+            .id("snooze-close")
+            .role(Role::Button)
+            .aria_label("Close snooze")
+            .track_focus(&self.rows[PAUSE][3])
+            .flex_none()
+            .size(px(26.))
+            .justify_center()
+            .items_center()
+            .rounded(px(4.))
+            .text_color(p.ink3)
+            .hover(|s| s.text_color(p.ink))
+            .focus(|s| s.bg(p.chip).text_color(p.ink))
+            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
+            .child(theme::icon(IconName::Close).size(px(12.)));
         h_flex()
             .flex_none()
-            .h(px(36.))
+            .h(px(56.))
             .pl(px(10.))
-            .pr_1()
-            .justify_between()
+            .pr(px(6.))
+            .gap(px(6.))
             .items_center()
-            .child(
-                h_flex()
-                    .gap_2p5()
-                    .items_center()
-                    .child(
-                        theme::icon(IconName::Moon)
-                            .size(px(16.))
-                            .flex_none()
-                            .text_color(p.ink3),
-                    )
-                    .child("Snooze"),
-            )
-            .child(h_flex().gap_1p5().children(choices))
+            .rounded(px(theme::RADIUS_ROW))
+            .bg(p.well)
+            .child(div().flex_1().child(hint("Snooze for".into(), p)))
+            .children(choices)
+            .child(close)
     }
 
     fn effort(&self, shown: &Shown, p: Palette, cx: &mut Context<Self>) -> Div {
         let label = shown.block_until.as_ref().map_or_else(
-            || "Indexing effort".to_string(),
+            || "Effort".to_string(),
             |until| format!("Effort until {until}"),
         );
         let chosen = shown.effort;
@@ -473,6 +782,8 @@ impl Menu {
             )
             .track_focus(&self.rows[EFFORT][i])
             .flex_1()
+            .h(px(24.))
+            .text_size(px(12.5))
             .on_click(cx.listener(move |this, _, _, cx| {
                 // During a schedule block the pick is only until it ends, so nothing to save.
                 if this.core.control.pick_effort(effort) {
@@ -494,12 +805,14 @@ impl Menu {
                 .aria_label("Use schedule")
                 .track_focus(&self.rows[LINK][0])
                 .flex_none()
-                .px_1()
+                .px_0p5()
                 .rounded(px(4.))
                 .underline()
-                .text_color(p.ink)
-                .hover(|s| s.bg(p.chip))
-                .focus(|s| s.bg(p.chip))
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.ink2)
+                .hover(|s| s.text_color(p.ink))
+                .focus(|s| s.bg(p.chip).text_color(p.ink))
                 .child("Use schedule")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.core.control.use_schedule();
@@ -510,21 +823,65 @@ impl Menu {
         });
         v_flex()
             .flex_none()
-            .px(px(10.))
-            .py_2()
-            .gap(px(6.))
-            .border_t_1()
-            .border_b_1()
-            .border_color(p.line)
-            .child(hint(label, p))
-            .child(theme::track(p).children(choices))
+            .px_1()
+            .pt_1()
+            .gap(px(5.))
+            .child(
+                h_flex()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.5))
+                            .text_color(p.ink2)
+                            .child(label),
+                    )
+                    .child(theme::track(p).flex_1().children(choices)),
+            )
             .child(
                 h_flex()
                     .gap_2()
                     .justify_between()
                     .child(hint(shown.caption.clone(), p))
-                    .children(link.map(|link| link.text_size(px(12.)))),
+                    .children(link),
             )
+    }
+
+    /// Settings · Quit, as quiet text.
+    fn footer(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let quiet = |place: usize, label: &'static str, name: &'static str| {
+            div()
+                .id(("footer", place))
+                .role(Role::Button)
+                .aria_label(name)
+                .track_focus(&self.rows[FOOTER][place])
+                .px_1()
+                .py_0p5()
+                .rounded(px(4.))
+                .hover(|s| s.text_color(p.ink))
+                .focus(|s| s.bg(p.chip).text_color(p.ink))
+                .child(label)
+        };
+        h_flex()
+            .flex_none()
+            .mt_0p5()
+            .pt(px(7.))
+            .px_1()
+            .gap(px(6.))
+            .items_center()
+            .border_t_1()
+            .border_color(p.line)
+            .text_size(px(12.5))
+            .text_color(p.ink3)
+            .child(
+                quiet(0, "Settings", "Settings").on_click(cx.listener(|this, _, window, cx| {
+                    window.remove_window();
+                    settings_window::show(this.core.clone(), cx);
+                })),
+            )
+            .child("·")
+            .child(quiet(1, "Quit", "Quit where-gemma").on_click(|_, _, cx| cx.quit()))
     }
 }
 
@@ -550,7 +907,7 @@ pub fn effort_text(effort: Effort) -> &'static str {
 }
 
 impl Render for Menu {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (left, bottom) = (self.left, self.bottom);
         let p = palette(cx);
         let shown = self.shown();
@@ -558,31 +915,27 @@ impl Render for Menu {
             .id("body")
             .flex_1()
             .min_h_0()
-            .gap_0p5()
-            // Only where an output is shorter than the menu: the header stays.
+            // Only where an output is shorter than the menu.
             .overflow_y_scroll()
+            .child(self.field(window, p))
+            .children(self.recents_section(p, cx))
             .child(
-                self.row(SEARCH, IconName::Search, "Search files", false, p)
-                    .children(shortcut::bound().map(|key| theme::keycap(key, p)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        window.remove_window();
-                        launcher::show(this.core.clone(), cx);
-                    })),
+                div()
+                    .flex_none()
+                    .h(px(1.))
+                    .mx_1()
+                    .mt(px(6.))
+                    .mb_2()
+                    .bg(p.line),
             )
-            .child(self.pause(&shown, p, cx))
-            .child(self.snooze(p, cx))
-            .child(self.effort(&shown, p, cx))
             .child(
-                self.row(SETTINGS, IconName::Settings, "Settings…", false, p)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        window.remove_window();
-                        settings_window::show(this.core.clone(), cx);
-                    })),
-            )
-            .child(div().h(px(1.)).mx_2().my_0p5().bg(p.line))
-            .child(
-                self.row(QUIT, IconName::Power, "Quit where-gemma", true, p)
-                    .on_click(|_, _, cx| cx.quit()),
+                v_flex()
+                    .flex_none()
+                    .gap_2()
+                    .child(self.card(&shown, p))
+                    .child(self.buttons(&shown, p, cx))
+                    .child(self.effort(&shown, p, cx))
+                    .child(self.footer(p, cx)),
             );
         let panel = v_flex()
             .absolute()
@@ -596,8 +949,7 @@ impl Render for Menu {
                     panel.top(px(GAP))
                 }
             })
-            .p(px(6.))
-            .gap_0p5()
+            .p_2()
             .bg(p.surface)
             .border_1()
             .border_color(p.edge)
@@ -605,7 +957,6 @@ impl Render for Menu {
             .shadow_lg()
             .occlude()
             .on_mouse_down_out(|_, window, _| window.remove_window())
-            .child(self.header(shown.header, p))
             .child(body);
 
         div()
@@ -617,7 +968,7 @@ impl Render for Menu {
             )
             .on_action(cx.listener(|this, _: &Left, window, cx| this.move_place(false, window, cx)))
             .on_action(cx.listener(|this, _: &Right, window, cx| this.move_place(true, window, cx)))
-            .on_action(cx.listener(|_, _: &Close, window, _| window.remove_window()))
+            .on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx)))
             .size_full()
             // No Root here to set these.
             .font_family(cx.theme().font_family.clone())
@@ -631,15 +982,22 @@ impl Render for Menu {
 #[cfg(test)]
 mod tests {
     // Not `*`: gpui's own `test` attribute would come with it.
-    use super::{EFFORT, GAP, LINK, Output, QUIT, SEARCH, SETTINGS, WIDTH, locate, step};
+    use super::{EFFORT, FIELD, FOOTER, GAP, LINK, Output, PAUSE, RECENT, WIDTH, locate, step};
 
     #[test]
-    fn keys_go_around_the_rows_past_a_link_that_is_not_there() {
-        assert_eq!(step(EFFORT, true, true), LINK);
-        assert_eq!(step(EFFORT, true, false), SETTINGS);
-        assert_eq!(step(SETTINGS, false, false), EFFORT);
-        assert_eq!(step(QUIT, true, false), SEARCH);
-        assert_eq!(step(SEARCH, false, false), QUIT);
+    fn keys_go_around_the_rows_past_ones_that_are_not_there() {
+        // Field, two recent files, the buttons, effort, the link, the footer.
+        assert_eq!(step(FIELD, true, 2, false), RECENT);
+        assert_eq!(step(RECENT + 1, true, 2, false), PAUSE);
+        assert_eq!(step(PAUSE, false, 2, false), RECENT + 1);
+        assert_eq!(step(FIELD, true, 0, false), PAUSE);
+        assert_eq!(step(PAUSE, false, 0, false), FIELD);
+        assert_eq!(step(PAUSE, true, 0, false), EFFORT);
+        assert_eq!(step(EFFORT, true, 0, true), LINK);
+        assert_eq!(step(EFFORT, true, 0, false), FOOTER);
+        assert_eq!(step(FOOTER, false, 0, false), EFFORT);
+        assert_eq!(step(FOOTER, true, 4, false), FIELD);
+        assert_eq!(step(FIELD, false, 4, false), FOOTER);
     }
 
     #[test]
