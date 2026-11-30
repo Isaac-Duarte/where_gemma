@@ -6,7 +6,6 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, NumberInput};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1259,16 +1258,17 @@ impl Render for View {
         let fault = refused.as_ref().map(|r| r.0);
         let body = match &self.saved {
             Ok(_) => {
-                // One tab stop: the arrows move along it, Enter or Space picks.
-                let tabs = TabBar::new("tabs")
-                    .underline()
-                    .px_6()
-                    .selected_index(self.tab)
-                    .children(TABS.map(|name| Tab::new().label(name)))
-                    .on_click(cx.listener(|this, &tab: &usize, _, cx| {
-                        this.tab = tab;
-                        cx.notify();
-                    }));
+                let tabs = div().px_4().py_3().child(theme::track(p).children(
+                    TABS.into_iter().enumerate().map(|(i, name)| {
+                        theme::segment(("tab", i), name, self.tab == i, p)
+                            .tab_index(0)
+                            .flex_1()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.tab = i;
+                                cx.notify();
+                            }))
+                    }),
+                ));
                 let sections = match self.tab {
                     FOLDERS_TAB => Vec::new(),
                     INDEXING_TAB => vec![
