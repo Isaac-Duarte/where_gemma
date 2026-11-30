@@ -980,6 +980,7 @@ impl Launcher {
             .take(FIRST_RUN_FOLDERS)
             .enumerate()
             .map(|(i, f)| {
+                let f = &f.path;
                 let status = self.first_run_counts.get(f).copied();
                 let missing = status == Some(None);
                 let (count_text, count_color) = match status {

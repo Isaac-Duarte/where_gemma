@@ -1047,7 +1047,11 @@ impl Launcher {
         }
         self.first_run_done = Some(done);
         let core = self.core.clone();
-        let folders = config::get().folders.clone();
+        let folders: Vec<String> = config::get()
+            .folders
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
         cx.spawn(async move |this, cx| {
             let counts: HashMap<String, Option<usize>> = cx
                 .background_executor()

@@ -238,15 +238,6 @@ pub fn on_path(tool: impl AsRef<Path>) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(&tool).is_file()))
 }
 
-/// Directories never walked: hidden, build output, dependency caches.
-pub fn skip_dir(name: &str) -> bool {
-    name.starts_with('.')
-        || matches!(
-            name,
-            "node_modules" | "target" | "__pycache__" | "venv" | "build" | "dist" | "vendor"
-        )
-}
-
 /// Files never read: hidden files and anything that looks like a secret.
 pub fn skip_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");

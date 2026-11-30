@@ -6,15 +6,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
 use notify::{ErrorKind, EventKindMask, PathOp, Watcher as _};
 use rusqlite::Connection;
 
-use crate::config;
 use crate::config::power::Mode;
+use crate::config::{self, Config, Verdict, Why};
 use crate::index::catching;
 use crate::index::control::{Control, Msg};
 use crate::index::embed::{self, Embedder, Part, Unavailable};
@@ -318,14 +318,10 @@ impl Indexer<'_> {
     /// Walks the roots and indexes what changed since it was stored. False if the mode left
     /// Full before the end.
     fn reconcile(&mut self, roots: &[PathBuf]) -> Result<bool> {
-        let mut sorted: Vec<PathBuf> = roots.to_vec();
-        sorted.sort_by_key(|p| p.components().count());
-        let mut unique: Vec<PathBuf> = Vec::with_capacity(sorted.len());
-        for r in sorted {
-            if !unique.iter().any(|prev| r.starts_with(prev)) {
-                unique.push(r);
-            }
-        }
+        // A folder inside another is left out of that one's walk and walked under its own rules.
+        let mut unique = roots.to_vec();
+        unique.sort();
+        unique.dedup();
         let mut known = self.store.known(&self.conn)?;
         let mut todo = Vec::new();
         let ctl = self.ctl;
@@ -369,13 +365,10 @@ impl Indexer<'_> {
         let mut by_dir: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
         let mut deferred = false;
         let mode = self.ctl.mode();
+        let config = config::get();
         for path in dirty.drain() {
-            if path
-                .ancestors()
-                .filter_map(|a| a.file_name()?.to_str())
-                .any(extract::skip_dir)
-                || config::get().excluded(&path, path.is_dir())
-            {
+            // A deleted path is let through: what was under it may be indexed.
+            if path.exists() && !config.verdict(&path, path.is_dir()).index {
                 continue;
             }
             if path.is_dir() {
@@ -591,14 +584,15 @@ fn embed_batch(
 }
 
 /// Drops what the settings no longer cover. At once, whatever the battery: something just
-/// excluded should stop showing up. `folders` is every one listed, so a folder that is only
-/// missing (an unplugged drive) keeps its files.
-fn prune(store: &Store, folders: &[PathBuf], excluded: impl Fn(&Path) -> bool) -> Result<()> {
+/// excluded should stop showing up. The rules don't look at the disk beyond `.git`, so a folder
+/// that is only missing (an unplugged drive) keeps its files.
+fn prune(store: &Store, config: &Config) -> Result<()> {
     let mut conn = store.conn()?;
+    let has_git = git_cache();
     let gone: Vec<PathBuf> = store
         .known(&conn)?
         .into_keys()
-        .filter(|path| !folders.iter().any(|f| path.starts_with(f)) || excluded(path))
+        .filter(|path| !config.judge(path, false, &has_git).index)
         .collect();
     store.remove_many(&mut conn, &gone)
 }
@@ -623,22 +617,48 @@ fn stat(path: &Path) -> Option<Stamp> {
     })
 }
 
-/// Builder honoring `.gitignore`, our skip rules, and `config::get().excluded`, without
-/// following symlinks.
-fn walk_builder(dir: &Path, depth: Option<usize>) -> ignore::Walk {
-    let cfg = config::get();
+/// Whether a directory holds a `.git`, looked at once per directory.
+fn git_cache() -> impl Fn(&Path) -> bool + Send + Sync + 'static {
+    let seen = Mutex::new(HashMap::new());
+    move |dir: &Path| {
+        let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        *seen
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| dir.join(".git").exists())
+    }
+}
+
+/// Builder honoring `.gitignore` and `cfg`'s verdicts, without following symlinks or going into
+/// what is left out; `out` hears of each entry left out. A listed folder inside `dir` is left
+/// to its own walk.
+fn walk_builder(
+    cfg: Arc<Config>,
+    dir: &Path,
+    depth: Option<usize>,
+    out: impl Fn(&Path, Verdict) + Send + Sync + 'static,
+) -> ignore::Walk {
+    let has_git = git_cache();
+    let listed: HashSet<PathBuf> = cfg.listed().into_iter().collect();
     ignore::WalkBuilder::new(dir)
         .max_depth(depth)
+        // The verdict judges hidden names, and the estimate counts them.
+        .hidden(false)
         .filter_entry(move |e| {
             let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-            !(is_dir && extract::skip_dir(&e.file_name().to_string_lossy()))
-                && !cfg.excluded(e.path(), is_dir)
+            if is_dir && listed.contains(e.path()) {
+                return false;
+            }
+            let verdict = cfg.judge(e.path(), is_dir, &has_git);
+            let index = verdict.index;
+            if !index {
+                out(e.path(), verdict);
+            }
+            index
         })
         .build()
 }
 
-/// Indexable files under `dir`, `depth` levels deep, honoring .gitignore, our skip rules and the
-/// config's `exclude`.
+/// Files under `dir` the settings index, `depth` levels deep, honoring .gitignore.
 /// Symlinks aren't followed.
 fn walk(dir: &Path, depth: Option<usize>, f: &mut dyn FnMut(&Path)) {
     walk_until(dir, depth, &|| false, f);
@@ -651,29 +671,86 @@ fn walk_until(
     stop: &dyn Fn() -> bool,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
-    for entry in walk_builder(dir, depth).flatten() {
+    for entry in walk_builder(config::get(), dir, depth, |_, _| {}).flatten() {
         if stop() {
             return false;
         }
-        if entry.file_type().is_some_and(|t| t.is_file()) && extract::indexable(entry.path()) {
+        if entry.file_type().is_some_and(|t| t.is_file()) {
             f(entry.path());
         }
     }
     true
 }
 
+/// What a folder would put in the index under some settings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Estimate {
+    pub files: usize,
+    pub repos: usize,
+    /// What left entries out (`Why::label`), and how many; most first. A directory counts once.
+    pub skipped: Vec<(String, usize)>,
+    /// A few files indexed, then the first entry each reason left out.
+    pub samples: Vec<(PathBuf, Verdict)>,
+}
+
+/// Walks `folder` as the indexer would under `config`, never into what it leaves out. Stops with
+/// what it has once `stop()`.
+pub fn estimate(config: &Config, folder: &Path, stop: &dyn Fn() -> bool) -> Estimate {
+    #[derive(Default)]
+    struct Out {
+        skipped: Vec<(String, usize)>,
+        first: Vec<(PathBuf, Verdict)>,
+        repos: HashSet<PathBuf>,
+    }
+    let tally = Arc::new(Mutex::new(Out::default()));
+    let seen = tally.clone();
+    let cfg = Arc::new(config.clone());
+    let walk = walk_builder(cfg, folder, None, move |path, verdict| {
+        let mut out = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let repo = match &verdict.why {
+            Why::Git => path.parent(),
+            Why::Repo(root) => Some(root.as_path()),
+            _ => None,
+        };
+        if let Some(repo) = repo {
+            out.repos.insert(repo.to_path_buf());
+        }
+        let label = verdict.why.label();
+        match out.skipped.iter_mut().find(|(l, _)| *l == label) {
+            Some((_, n)) => *n += 1,
+            None => {
+                out.skipped.push((label, 1));
+                out.first.push((path.to_path_buf(), verdict));
+            }
+        }
+    });
+    let mut est = Estimate::default();
+    for entry in walk.flatten() {
+        if stop() {
+            break;
+        }
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            est.files += 1;
+            if est.samples.len() < 4 {
+                let verdict = config.verdict(entry.path(), false);
+                est.samples.push((entry.into_path(), verdict));
+            }
+        }
+    }
+    let out = std::mem::take(&mut *tally.lock().unwrap_or_else(PoisonError::into_inner));
+    est.repos = out.repos.len();
+    est.skipped = out.skipped;
+    est.skipped.sort_by_key(|(_, n)| Reverse(*n));
+    est.samples.extend(out.first);
+    est
+}
+
+/// Whether an event's path can matter. A deleted one can: what was under it may be indexed.
 fn notify_path_relevant(path: &Path) -> bool {
-    if path
-        .ancestors()
-        .filter_map(|a| a.file_name()?.to_str())
-        .any(extract::skip_dir)
-    {
-        return false;
+    match std::fs::metadata(path) {
+        Err(_) => true,
+        Ok(m) => config::get().verdict(path, m.is_dir()).index,
     }
-    if path.is_file() {
-        return extract::indexable(path);
-    }
-    true
 }
 
 fn unwatch_subtree(
@@ -708,7 +785,7 @@ fn watch_dirs(
         if !root.is_dir() {
             continue;
         }
-        for entry in walk_builder(root, None).flatten() {
+        for entry in walk_builder(config::get(), root, None, |_, _| {}).flatten() {
             if stop() {
                 return true;
             }
@@ -758,7 +835,7 @@ fn dir_accepted(path: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return true;
     };
-    walk_builder(parent, Some(1))
+    walk_builder(config::get(), parent, Some(1), |_, _| {})
         .flatten()
         .any(|entry| entry.path() == path)
 }
@@ -779,8 +856,7 @@ pub fn start(store: Arc<Store>, embedder: Embedder, ctl: Arc<Control>) {
             loop {
                 let res = catching(|| {
                     if stale {
-                        let config = config::get();
-                        prune(&store, &config.listed(), |p| config.excluded(p, false))?;
+                        prune(&store, &config::get())?;
                         stale = false;
                     }
                     run(&store, &embedder, &config::get().roots(), &ctl, true)
@@ -930,17 +1006,65 @@ mod tests {
             size: 0,
             mods: 0,
         };
-        for p in ["/n/a", "/n/secret/b", "/unplugged/c", "/removed/d", "/nx/e"] {
-            store
-                .put(&mut conn, Path::new(p), stamp, false, &[], &[])
-                .unwrap();
+        let put =
+            |conn: &mut Connection, p: &Path| store.put(conn, p, stamp, false, &[], &[]).unwrap();
+        for p in [
+            "/n/a.md",
+            "/n/secret/b.md",
+            "/unplugged/c.md",
+            "/removed/d.md",
+            "/nx/e.md",
+        ] {
+            put(&mut conn, Path::new(p));
         }
         // `/unplugged` isn't there, but it is still listed.
-        let folders = ["/n".into(), "/unplugged/".into()];
-        prune(&store, &folders, |p| p.starts_with("/n/secret")).unwrap();
-        let mut left: Vec<_> = store.known(&conn).unwrap().into_keys().collect();
-        left.sort();
-        assert_eq!(left, ["/n/a", "/unplugged/c"].map(PathBuf::from));
+        let settings = |repos| config::Settings {
+            folders: vec![
+                config::Folder::new("/n"),
+                config::Folder::new("/unplugged/"),
+                config::Folder {
+                    repos,
+                    ..config::Folder::new(dir.display().to_string())
+                },
+            ],
+            exclude: vec!["/n/secret".into()],
+            ..Default::default()
+        };
+        let left = || {
+            let mut left: Vec<_> = store
+                .known(&store.conn().unwrap())
+                .unwrap()
+                .into_keys()
+                .collect();
+            left.sort();
+            left
+        };
+        prune(
+            &store,
+            &Config::from_settings(&settings(config::Repos::Index)),
+        )
+        .unwrap();
+        assert_eq!(left(), ["/n/a.md", "/unplugged/c.md"].map(PathBuf::from));
+
+        // A repository's files go once its folder skips repositories.
+        std::fs::create_dir_all(dir.join("repo/.git")).unwrap();
+        put(&mut conn, &dir.join("repo/src/main.rs"));
+        put(&mut conn, &dir.join("notes.md"));
+        prune(
+            &store,
+            &Config::from_settings(&settings(config::Repos::Index)),
+        )
+        .unwrap();
+        assert_eq!(left().len(), 4);
+        prune(
+            &store,
+            &Config::from_settings(&settings(config::Repos::Skip)),
+        )
+        .unwrap();
+        assert!(
+            !left().contains(&dir.join("repo/src/main.rs"))
+                && left().contains(&dir.join("notes.md"))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1231,6 +1355,51 @@ mod tests {
         assert!(!watched.contains(&fresh));
         assert!(watched.contains(&root));
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_estimate_counts_without_going_into_what_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("wg-estimate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in [
+            "repo/src/main.rs",
+            "repo/.git/config",
+            "repo/.git/HEAD",
+            "repo/target/x",
+            "repo/README.md",
+            "Documents/vendor/invoice.pdf",
+            ".ssh/id_rsa",
+            "a.exe",
+        ] {
+            let path = dir.join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let settings = config::Settings {
+            folders: vec![config::Folder::new(dir.display().to_string())],
+            ..Default::default()
+        };
+        let est = estimate(&Config::from_settings(&settings), &dir, &|| false);
+        assert_eq!((est.files, est.repos), (2, 1));
+        let mut skipped = est.skipped.clone();
+        skipped.sort();
+        let want = [
+            (".git", 1),
+            ("hidden", 1),
+            ("other files", 1),
+            ("target", 1),
+            ("vendor", 1),
+        ];
+        assert_eq!(skipped, want.map(|(l, n)| (l.to_string(), n)));
+        assert_eq!(est.samples.len(), 2 + want.len());
+        assert!(est.samples[..2].iter().all(|(_, v)| v.index));
+        let git = est.samples.iter().find(|(_, v)| v.why == Why::Git).unwrap();
+        assert_eq!(git.0, dir.join("repo/.git"));
+        assert_eq!(
+            estimate(&Config::from_settings(&settings), &dir, &|| true).files,
+            0
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

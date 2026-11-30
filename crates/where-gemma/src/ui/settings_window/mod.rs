@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -13,9 +14,10 @@ use gpui_kit::*;
 
 use crate::app::Core;
 use crate::config::schedule;
-use crate::config::{self, Effort, Field, Row, Settings};
+use crate::config::{self, Config, Effort, Field, Row, Settings, Verdict};
 use crate::desktop::{open, outputs, tray};
 use crate::index::embed;
+use crate::index::indexer::{self, Estimate};
 use crate::index::store::Store;
 use crate::ui::notice;
 use crate::ui::theme;
@@ -122,6 +124,16 @@ impl Facts {
     }
 }
 
+/// What a folder's estimate depends on: its rules and the global ones.
+type Key = (config::Folder, Vec<String>, Vec<String>);
+
+fn key(s: &Settings, folder: &config::Folder) -> Key {
+    (folder.clone(), s.exclude.clone(), s.unskip.clone())
+}
+
+/// Everything the tester's answer depends on.
+type Rules = (Vec<config::Folder>, Vec<String>, Vec<String>);
+
 const TABS: [&str; 3] = ["Folders", "Indexing", "General"];
 /// Places in `TABS`.
 const FOLDERS_TAB: usize = 0;
@@ -130,7 +142,9 @@ pub const GENERAL_TAB: usize = 2;
 
 fn tab_of(field: Field) -> usize {
     match field {
-        Field::Pattern(_) => FOLDERS_TAB,
+        Field::Pattern(_) | Field::Folder(_) | Field::FolderPattern(..) | Field::Unskip(_) => {
+            FOLDERS_TAB
+        }
         Field::Levels | Field::Block(_) => INDEXING_TAB,
         Field::Model => GENERAL_TAB,
     }
@@ -140,7 +154,10 @@ fn tab_of(field: Field) -> usize {
 fn unapplied(saved: &Settings, now: &Settings, typed: bool) -> Vec<&'static str> {
     let indexing = |s: &Settings| (s.effort, s.full_above, s.pause_below, s.plugged_in_only);
     let changed = [
-        typed || now.folders != saved.folders || now.exclude != saved.exclude,
+        typed
+            || now.folders != saved.folders
+            || now.exclude != saved.exclude
+            || now.unskip != saved.unskip,
         indexing(now) != indexing(saved) || now.schedule != saved.schedule,
         now.model != saved.model || now.theme != saved.theme,
     ];
@@ -200,7 +217,11 @@ fn put(
     core.control.set_effort(config.effort());
     core.control.set_limits(config.limits());
     core.control.set_schedule(config.schedule());
-    if written.folders != old.folders || written.exclude != old.exclude {
+    // Any rule: the folders carry theirs.
+    if written.folders != old.folders
+        || written.exclude != old.exclude
+        || written.unskip != old.unskip
+    {
         core.control.reload();
     }
     tray::refresh();
@@ -277,10 +298,11 @@ fn open_window(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(600.), px(height)),
+            size(px(760.), px(height)),
             cx,
         ))),
-        window_min_size: Some(size(px(480.), px(360.))),
+        // The Folders tab's list and pane side by side.
+        window_min_size: Some(size(px(680.), px(360.))),
         titlebar: Some(TitlebarOptions {
             title: Some("where-gemma settings".into()),
             ..Default::default()
@@ -306,6 +328,21 @@ struct View {
     /// What is being edited that isn't in an input or a block row.
     draft: Settings,
     pattern: Entity<InputState>,
+    /// A pattern for the selected folder's own `exclude`.
+    folder_pattern: Entity<InputState>,
+    /// The selected folder's depth while limited.
+    depth: Entity<InputState>,
+    /// A path to explain.
+    tester: Entity<InputState>,
+    /// What the tester last said, for the path and the rules it was asked with.
+    answer: Option<(String, Rules, Verdict)>,
+    /// The Folders tab's pick: a folder's place, or `None` for the rules of all folders.
+    selected: Option<usize>,
+    /// What folders would index, by the rules that make it; `None` while counting.
+    estimates: Vec<(Key, Option<Estimate>)>,
+    counting: Task<()>,
+    /// Bumped to stop the counts under way.
+    generation: Arc<AtomicUsize>,
     model: Entity<InputState>,
     full_above: Entity<InputState>,
     pause_below: Entity<InputState>,
@@ -328,7 +365,13 @@ struct View {
     applying: bool,
     /// Moves the strip's "now" along, and looks at the disk again.
     _clock: Task<()>,
-    _subs: [Subscription; 7],
+    _subs: [Subscription; 11],
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl View {
@@ -343,6 +386,16 @@ impl View {
         let pattern = cx.new(|cx| {
             InputState::new(window, cx).placeholder("node_modules, *.iso or a full path")
         });
+        let folder_pattern = cx.new(|cx| InputState::new(window, cx).placeholder("drafts/, *.tmp"));
+        let depth = cx.new(|cx| {
+            InputState::new(window, cx)
+                .step(1.)
+                .min(1.)
+                .max(99.)
+                .default_value("3")
+        });
+        let tester =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Why is this path in or out?"));
         let model = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("The default, in ~/.local/share/where-gemma")
@@ -362,14 +415,38 @@ impl View {
                 this.add_pattern(window, cx);
             }
         });
+        let folder_enter =
+            cx.subscribe_in(&folder_pattern, window, |this, _, event, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.add_folder_pattern(window, cx);
+                }
+            });
+        // Typed or stepped: the limit of a folder whose depth is limited.
+        let levels = cx.observe(&depth, |this, depth, cx| {
+            let levels = depth.read(cx).value().trim().parse::<u32>().ok();
+            let folder = this.selected.and_then(|i| this.draft.folders.get_mut(i));
+            if let (Some(folder), Some(n)) = (folder, levels.filter(|n| *n >= 1))
+                && folder.depth.is_some_and(|d| d != n)
+            {
+                folder.depth = Some(n);
+                cx.notify();
+            }
+        });
         let typed = cx.subscribe_in(&model, window, |this, _, event, _, cx| {
             if let InputEvent::Change = event {
                 this.look(cx);
             }
         });
         // Typing changes whether there is anything to apply.
-        let [a, b, c, d] = [&pattern, &model, &full_above, &pause_below]
-            .map(|input| cx.observe(input, |_, _, cx| cx.notify()));
+        let [a, b, c, d, e, f] = [
+            &pattern,
+            &model,
+            &full_above,
+            &pause_below,
+            &folder_pattern,
+            &tester,
+        ]
+        .map(|input| cx.observe(input, |_, _, cx| cx.notify()));
         let blocks: Vec<BlockRow> = draft
             .schedule
             .iter()
@@ -412,6 +489,14 @@ impl View {
             saved,
             draft,
             pattern,
+            folder_pattern,
+            depth,
+            tester,
+            answer: None,
+            selected: None,
+            estimates: Vec::new(),
+            counting: Task::ready(()),
+            generation: Arc::default(),
             model,
             full_above,
             pause_below,
@@ -420,7 +505,7 @@ impl View {
             note: None,
             applying: false,
             _clock,
-            _subs: [enter, typed, a, b, c, d, lost],
+            _subs: [enter, folder_enter, levels, typed, a, b, c, d, e, f, lost],
         };
         this.look(cx);
         this
@@ -429,7 +514,12 @@ impl View {
     /// Looks at the folders and the model again; only the latest look counts.
     fn look(&mut self, cx: &mut Context<Self>) {
         let store = self.core.store.clone();
-        let folders = self.draft.folders.clone();
+        let folders = self
+            .draft
+            .folders
+            .iter()
+            .map(|f| f.path.clone())
+            .collect::<Vec<_>>();
         let model = config::model_file(self.model.read(cx).value().trim());
         let facts = cx
             .background_executor()
@@ -519,6 +609,130 @@ impl View {
         cx.notify();
     }
 
+    fn add_folder_pattern(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pattern = self.folder_pattern.read(cx).value().trim().to_string();
+        if let Some(folder) = self.selected.and_then(|i| self.draft.folders.get_mut(i))
+            && !pattern.is_empty()
+            && !folder.exclude.contains(&pattern)
+        {
+            folder.exclude.push(pattern);
+        }
+        self.folder_pattern
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Shows folder `i`, or the rules of all folders.
+    fn select(&mut self, i: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_folder_pattern(window, cx);
+        self.selected = i;
+        let levels = i
+            .and_then(|i| self.draft.folders.get(i))
+            .and_then(|f| f.depth)
+            .unwrap_or(3);
+        self.depth.update(cx, |input, cx| {
+            input.set_value(levels.to_string(), window, cx)
+        });
+        cx.notify();
+    }
+
+    fn remove_folder(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.folder_pattern
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.draft.folders.remove(i);
+        let next = (!self.draft.folders.is_empty()).then(|| i.min(self.draft.folders.len() - 1));
+        self.select(next, window, cx);
+    }
+
+    /// A folder's estimate: `None` if not asked for, `Some(None)` while counting.
+    fn estimate(&self, folder: &config::Folder) -> Option<&Option<Estimate>> {
+        let key = key(&self.draft, folder);
+        self.estimates
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, e)| e)
+    }
+
+    /// Counts what each folder would index under the draft, once edits pause. A new count stops
+    /// the one under way; what is counted is kept, so going back to earlier rules costs nothing.
+    fn recount(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<Key> = self
+            .draft
+            .folders
+            .iter()
+            .map(|f| key(&self.draft, f))
+            .collect();
+        if keys
+            .iter()
+            .all(|k| self.estimates.iter().any(|(e, _)| e == k))
+        {
+            return;
+        }
+        // Unfinished counts stop below; the ones still wanted start again.
+        self.estimates.retain(|(_, e)| e.is_some());
+        let wanted: Vec<Key> = keys
+            .into_iter()
+            .filter(|k| !self.estimates.iter().any(|(e, _)| e == k))
+            .collect();
+        self.estimates
+            .extend(wanted.iter().map(|k| (k.clone(), None)));
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = self.generation.clone();
+        let config = Arc::new(Config::from_settings(&self.draft));
+        self.counting = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            for key in wanted {
+                let (config, now) = (config.clone(), now.clone());
+                let folder = config::untilde(&key.0.path);
+                let stop = move || now.load(Ordering::Relaxed) != generation;
+                let estimate = cx
+                    .background_executor()
+                    .spawn(async move { indexer::estimate(&config, &folder, &stop) })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.generation.load(Ordering::Relaxed) != generation {
+                        return;
+                    }
+                    if let Some(entry) = this.estimates.iter_mut().find(|(k, _)| *k == key) {
+                        entry.1 = Some(estimate);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// What the tester says about what is typed in it, under the draft's rules.
+    fn answer(&mut self, cx: &App) -> Option<Verdict> {
+        let typed = self.tester.read(cx).value().trim().to_string();
+        if typed.is_empty() {
+            return None;
+        }
+        let rules: Rules = (
+            self.draft.folders.clone(),
+            self.draft.exclude.clone(),
+            self.draft.unskip.clone(),
+        );
+        if let Some((path, at, verdict)) = &self.answer
+            && *path == typed
+            && *at == rules
+        {
+            return Some(verdict.clone());
+        }
+        // Asked again only when the path or the rules change: it looks at the disk.
+        let verdict = config::explain(
+            &Config::from_settings(&self.draft),
+            &config::untilde(&typed),
+        );
+        self.answer = Some((typed, rules, verdict.clone()));
+        Some(verdict)
+    }
+
     /// Asks the desktop's file chooser, then hands what was picked to `take`.
     fn pick(
         &mut self,
@@ -554,11 +768,16 @@ impl View {
             multiple: true,
             prompt: Some("Add".into()),
         };
-        self.pick(options, window, cx, |this, paths, _, _| {
+        self.pick(options, window, cx, |this, paths, window, cx| {
+            let mut first = None;
             for path in paths {
-                if !this.draft.folders.contains(&path) {
-                    this.draft.folders.push(path);
+                if !this.draft.folders.iter().any(|f| f.path == path) {
+                    this.draft.folders.push(config::Folder::new(path));
+                    first = first.or(Some(this.draft.folders.len() - 1));
                 }
+            }
+            if first.is_some() {
+                this.select(first, window, cx);
             }
         });
     }
@@ -576,13 +795,13 @@ impl View {
             let Some(new) = paths.into_iter().next() else {
                 return;
             };
-            let Some(i) = folders.iter().position(|f| *f == old) else {
+            let Some(i) = folders.iter().position(|f| f.path == old) else {
                 return;
             };
-            if folders.contains(&new) {
+            if folders.iter().any(|f| f.path == new) {
                 folders.remove(i);
             } else {
-                folders[i] = new.clone();
+                folders[i].path = new.clone();
                 this.located.insert(new, old);
             }
         });
@@ -600,6 +819,7 @@ impl View {
         self.applying = true;
         // A pattern typed but not added yet is meant too.
         self.add_pattern(window, cx);
+        self.add_folder_pattern(window, cx);
         let new = self.edited(cx);
         self.note = None;
         self.refused = None;
@@ -616,6 +836,13 @@ impl View {
                     Ok(written) => this.saved_as(old, written, window, cx),
                     Err((Some(field), e)) => {
                         this.tab = tab_of(field);
+                        match field {
+                            Field::Folder(i) | Field::FolderPattern(i, _) => {
+                                this.select(Some(i), window, cx)
+                            }
+                            Field::Pattern(_) | Field::Unskip(_) => this.select(None, window, cx),
+                            _ => {}
+                        }
                         let why = notice::capitalized(format!("{e:#}."));
                         this.refused = Some((new, field, why));
                     }
@@ -648,6 +875,7 @@ impl View {
         self.removed = None;
         self.located.clear();
         self.draft = new.clone();
+        self.selected = self.selected.filter(|&i| i < self.draft.folders.len());
         self.saved = Ok(new);
         let note = if model {
             "Saved. The new model is used once where-gemma restarts."
@@ -695,7 +923,7 @@ mod tests {
     #[test]
     fn the_footer_names_the_tabs_with_changes() {
         let saved = Settings {
-            folders: vec!["~/Notes".into()],
+            folders: vec![crate::config::Folder::new("~/Notes")],
             ..Settings::default()
         };
         let none: [&str; 0] = [];

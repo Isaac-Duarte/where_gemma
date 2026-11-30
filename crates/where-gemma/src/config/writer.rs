@@ -9,13 +9,17 @@ use anyhow::Context as _;
 use ignore::gitignore::GitignoreBuilder;
 use toml_edit::{DocumentMut, Item, Table};
 
-use super::{Effort, Row, ThemeChoice, from_text, model_file, path, schedule};
+use super::{
+    BUILTIN_SKIPS, Effort, Folder, Row, ThemeChoice, from_text, model_file, path, schedule,
+};
 
 /// What the settings window shows and changes, as written in the file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
-    pub folders: Vec<String>,
+    pub folders: Vec<Folder>,
     pub exclude: Vec<String>,
+    /// `BUILTIN_SKIPS` walked after all.
+    pub unskip: Vec<String>,
     /// Empty for the default model.
     pub model: String,
     pub effort: Effort,
@@ -45,6 +49,7 @@ fn parse(text: &str) -> anyhow::Result<Settings> {
         model: config.model.unwrap_or_default(),
         folders: config.folders,
         exclude: config.exclude,
+        unskip: config.unskip,
     })
 }
 
@@ -56,6 +61,12 @@ pub enum Field {
     Block(usize),
     /// A place in `Settings::exclude`.
     Pattern(usize),
+    /// A place in `Settings::folders`, for a rule that makes no sense.
+    Folder(usize),
+    /// A folder's place, and the place of its pattern in its `exclude`.
+    FolderPattern(usize, usize),
+    /// A place in `Settings::unskip`.
+    Unskip(usize),
     Model,
 }
 
@@ -84,6 +95,36 @@ pub fn check(old: &Settings, new: &Settings) -> Result<(), (Field, anyhow::Error
             .add_line(None, p)
             .with_context(|| format!("bad exclude pattern {p:?}"))
             .map_err(|e| (Field::Pattern(i), e))?;
+    }
+    for (i, f) in new.folders.iter().enumerate() {
+        let rules = || {
+            anyhow::ensure!(f.depth != Some(0), "{}: depth starts at 1", f.path);
+            anyhow::ensure!(
+                f.kinds.contains(&true),
+                "{}: pick a kind of file to index",
+                f.path
+            );
+            Ok(())
+        };
+        rules().map_err(|e| (Field::Folder(i), e))?;
+        for (j, p) in f.exclude.iter().enumerate() {
+            patterns
+                .add_line(None, p)
+                .with_context(|| format!("bad exclude pattern {p:?} in {}", f.path))
+                .map_err(|e| (Field::FolderPattern(i, j), e))?;
+        }
+    }
+    if let Some(i) = new
+        .unskip
+        .iter()
+        .position(|u| !BUILTIN_SKIPS.contains(&u.as_str()))
+    {
+        let why = anyhow::anyhow!(
+            "{:?} isn't a built-in skip; those are {}",
+            new.unskip[i],
+            BUILTIN_SKIPS.join(", ")
+        );
+        return Err((Field::Unskip(i), why));
     }
     // A model that can't be opened would keep the app, and this window, from starting.
     let model = || {
@@ -135,10 +176,35 @@ fn edit(file: &Path, change: impl FnOnce(&mut DocumentMut)) -> anyhow::Result<()
 
 fn change(doc: &mut DocumentMut, old: &Settings, new: &Settings) {
     if new.folders != old.folders {
-        set_list(doc, "folders", &old.folders, &new.folders);
+        set_list(
+            doc,
+            "folders",
+            &old.folders,
+            &new.folders,
+            |f| &f.path,
+            Folder::value,
+        );
     }
+    let plain = |s: &String| -> toml_edit::Value { s.as_str().into() };
     if new.exclude != old.exclude {
-        set_list(doc, "exclude", &old.exclude, &new.exclude);
+        set_list(
+            doc,
+            "exclude",
+            &old.exclude,
+            &new.exclude,
+            String::as_str,
+            plain,
+        );
+    }
+    if new.unskip != old.unskip {
+        set_list(
+            doc,
+            "unskip",
+            &old.unskip,
+            &new.unskip,
+            String::as_str,
+            plain,
+        );
     }
     if new.model != old.model {
         if new.model.is_empty() {
@@ -244,34 +310,57 @@ fn set(table: &mut Table, key: &str, mut value: toml_edit::Value) {
 }
 
 /// Like `set`, but takes out and adds only what changed from `old` to `new`, in place: an entry
-/// added by hand meanwhile stays, and so do the comment lines above the others.
+/// added by hand meanwhile stays, and so do the comment lines above the others. Entries are told
+/// apart by `name`: a string, or a table's `path`.
 /// shortcut: toml_edit files a comment after an entry's comma under the next one, so removing
 /// that one drops it; move such comments over first if anyone loses one.
-fn set_list(doc: &mut DocumentMut, key: &str, old: &[String], new: &[String]) {
+fn set_list<T: PartialEq>(
+    doc: &mut DocumentMut,
+    key: &str,
+    old: &[T],
+    new: &[T],
+    name: impl Fn(&T) -> &str,
+    value: impl Fn(&T) -> toml_edit::Value,
+) {
     let Some(array) = doc.get_mut(key).and_then(|i| i.as_array_mut()) else {
-        return set(doc, key, new.iter().collect::<toml_edit::Array>().into());
+        return set(
+            doc,
+            key,
+            new.iter().map(value).collect::<toml_edit::Array>().into(),
+        );
     };
-    // An entry changed in its place (a folder located again) keeps the comment above it.
-    for (was, now) in old.iter().zip(new) {
-        if new.contains(was) || old.contains(now) {
-            continue;
-        }
-        let at = array.iter().position(|v| v.as_str() == Some(was));
+    let named = |list: &[T], n: &str| list.iter().any(|t| name(t) == n);
+    let entry = |v: &toml_edit::Value| {
+        v.as_str()
+            .or_else(|| v.as_inline_table()?.get("path")?.as_str())
+            .map(String::from)
+    };
+    // Keeps the comment above the entry it replaces.
+    let replace = |array: &mut toml_edit::Array, was: &str, now: &T| {
+        let at = array.iter().position(|v| entry(v).as_deref() == Some(was));
         if let Some(i) = at
             && let Some(decor) = array.get(i).map(|v| v.decor().clone())
         {
-            let mut value = toml_edit::Value::from(now.as_str());
+            let mut value = value(now);
             *value.decor_mut() = decor;
             array.replace_formatted(i, value);
         }
+    };
+    // An entry changed in its place: a folder located again, or its rules edited.
+    for (was, now) in old.iter().zip(new) {
+        if !named(new, name(was)) && !named(old, name(now)) {
+            replace(array, name(was), now);
+        }
     }
-    array.retain(|v| {
-        v.as_str()
-            .is_none_or(|s| !old.iter().any(|o| o == s) || new.iter().any(|n| n == s))
-    });
-    for entry in new.iter().filter(|n| !old.contains(n)) {
-        if !array.iter().any(|v| v.as_str() == Some(entry)) {
-            array.push(entry);
+    for now in new {
+        if old.iter().any(|was| name(was) == name(now) && was != now) {
+            replace(array, name(now), now);
+        }
+    }
+    array.retain(|v| entry(v).is_none_or(|s| !named(old, &s) || named(new, &s)));
+    for now in new.iter().filter(|n| !named(old, name(n))) {
+        if !array.iter().any(|v| entry(v).as_deref() == Some(name(now))) {
+            array.push(value(now));
         }
     }
 }
@@ -297,7 +386,7 @@ mod tests {
         assert_eq!(edited(&old, &old), mine, "nothing changed");
 
         let mut new = old.clone();
-        new.folders = vec!["~/Notes".into(), "/srv/new".into()];
+        new.folders = vec![Folder::new("~/Notes"), Folder::new("/srv/new")];
         new.exclude = vec!["*.iso".into()];
         new.effort = Effort::Low;
         new.pause_below = 30;
@@ -315,12 +404,12 @@ mod tests {
 
         // An entry added by hand since the window read the file stays.
         let mut stale = old.clone();
-        stale.folders = vec!["~/Notes".into()];
+        stale.folders = vec![Folder::new("~/Notes")];
         let mut removed = stale.clone();
         removed.folders.clear();
         assert_eq!(
             parse(&edited(&stale, &removed)).unwrap().folders,
-            ["/srv/old"]
+            [Folder::new("/srv/old")]
         );
 
         // A wrong switch value reads as off and keeps the rest.
@@ -359,7 +448,7 @@ mod tests {
         assert_eq!(old.theme, ThemeChoice::Light);
         let mut new = old.clone();
         new.theme = ThemeChoice::System;
-        new.folders[0] = "/mnt/new".into();
+        new.folders[0].path = "/mnt/new".into();
         let mut doc: DocumentMut = mine.parse().unwrap();
         change(&mut doc, &old, &new);
         assert_eq!(
@@ -367,6 +456,44 @@ mod tests {
             mine.replace("/mnt/old", "/mnt/new")
                 .replace("\"Light\"", "\"system\"")
         );
+    }
+
+    #[test]
+    fn folder_rules_round_trip_keeping_comments() {
+        use crate::config::Repos;
+        let mine = "folders = [\n  # notes\n  \"~/Notes\",\n  # work\n  { path = \"~/code\", repos = \"skip\" },\n  \"~/Pictures\",\n]\nunskip = [\"vendor\"] # php\n";
+        let old = parse(mine).unwrap();
+        assert_eq!(old.folders[1].repos, Repos::Skip);
+        assert_eq!(old.unskip, ["vendor"]);
+        let written = |new: &Settings| {
+            let mut doc: DocumentMut = mine.parse().unwrap();
+            change(&mut doc, &old, new);
+            doc.to_string()
+        };
+        assert_eq!(written(&old), mine, "nothing changed");
+
+        // Rules on, rules back to the defaults (a plain string again), and in place.
+        let mut new = old.clone();
+        new.folders[0].depth = Some(2);
+        new.folders[1].repos = Repos::Index;
+        new.folders[2].exclude = vec!["Screenshots/".into()];
+        new.unskip.push("build".into());
+        let text = written(&new);
+        assert_eq!(
+            text,
+            "folders = [\n  # notes\n  { path = \"~/Notes\", depth = 2 },\n  # work\n  \"~/code\",\n  { path = \"~/Pictures\", exclude = [\"Screenshots/\"] },\n]\nunskip = [\"vendor\", \"build\"] # php\n"
+        );
+        assert_eq!(parse(&text).unwrap(), new);
+
+        let at = |new: &Settings| check(&old, new).err().map(|(field, _)| field);
+        new.folders[2].exclude.push("a{".into());
+        assert_eq!(at(&new), Some(Field::FolderPattern(2, 1)));
+        new.folders[2].exclude.pop();
+        new.folders[1].kinds = [false; 6];
+        assert_eq!(at(&new), Some(Field::Folder(1)));
+        new.folders[1].kinds = [true; 6];
+        new.unskip.push(".git".into());
+        assert_eq!(at(&new), Some(Field::Unskip(2)));
     }
 
     #[test]
@@ -440,7 +567,7 @@ mod tests {
             \n[[schedule]]\nfrom = \"9:00\"\nto = \"9:00\"\neffort = \"low\"\n\
             \n[[schedule]]\nfrom = \"12:00\"\nto = \"13:00\"\neffort = \"off\"\n";
         let old = parse(mine).unwrap();
-        assert_eq!(old.folders, ["/srv"]);
+        assert_eq!(old.folders, [Folder::new("/srv")]);
         let row = |at, from: &str, to: &str, effort| Row {
             at,
             from: from.into(),
@@ -506,7 +633,7 @@ mod tests {
         let cfg = load(&dir, Path::new("/home/u"));
         assert_eq!(
             (cfg.folders.clone(), cfg.schedule().len()),
-            (vec!["/srv".to_string()], 0)
+            (vec![Folder::new("/srv")], 0)
         );
         std::fs::remove_dir_all(&dir).unwrap();
 

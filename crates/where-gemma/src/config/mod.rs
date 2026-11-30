@@ -8,22 +8,29 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer};
 
 pub mod power;
+mod rules;
 pub mod schedule;
 mod writer;
 
 use power::Limits;
+pub use rules::{BUILTIN_SKIPS, Folder, Kind, Kinds, Repos, Verdict, Why, explain};
 use schedule::Block;
 pub use writer::{Field, Settings, check, read, save_key, write};
 
 const HEADER: &str = "\
 # where-gemma settings, also in the tray menu's Settings window. Hand edits apply on restart:
 # systemctl --user restart where-gemma
-# folders: indexed recursively (code too; search it with the code: prefix).
+# folders: indexed recursively (code too; search it with the code: prefix). An entry is a path,
+#          or a table with rules: { path = \"~/code\", repos = \"skip\" } leaves out git repositories;
+#          kinds = [\"documents\", \"code\", \"images\", \"audio\", \"video\", \"mail\"] reads only those;
+#          depth = 2 goes two levels down at most; exclude = [\"Spam/\"] is rooted at the folder.
 # exclude: gitignore-style patterns on top of the built-in skips: names (node_modules),
 #          globs (*.iso) or absolute paths (/home/me/Downloads/old).
+# unskip:  built-in skips to walk after all: node_modules, target, __pycache__, venv, build,
+#          dist, vendor. Hidden folders, .git and keys are never read.
 # model:   EmbeddingGemma 2 GGUF (default ~/.local/share/where-gemma/embeddinggemma-2-BF16.gguf);
 #          the WHERE_GEMMA_MODEL environment variable overrides it.
 # effort:  how hard indexing works the machine: \"low\", \"medium\" (default) or \"high\". Lower
@@ -53,9 +60,10 @@ const HEADER: &str = "\
 ";
 
 /// The keys an array table (`[[schedule]]` / `[[search_engines]]`) above them would take in.
-const TOP_KEYS: [&str; 9] = [
+const TOP_KEYS: [&str; 10] = [
     "folders",
     "exclude",
+    "unskip",
     "model",
     "battery_full_above",
     "battery_pause_below",
@@ -194,41 +202,60 @@ impl ThemeChoice {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub folders: Vec<String>,
+    #[serde(deserialize_with = "folders")]
+    pub folders: Vec<Folder>,
     pub exclude: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `BUILTIN_SKIPS` walked after all.
+    pub unskip: Vec<String>,
     pub model: Option<String>,
     /// Any value, so a misspelled one can't fail the whole file and put the default folders in
     /// place of the user's.
-    #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<toml::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     battery_full_above: Option<toml::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     battery_pause_below: Option<toml::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     plugged_in_only: Option<toml::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     clipboard_history: Option<toml::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     schedule: Option<toml::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     theme: Option<toml::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     search_engine: Option<toml::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     search_engines: Option<toml::Value>,
     #[serde(skip)]
     home: PathBuf,
     #[serde(skip)]
     matcher: Option<Gitignore>,
+    /// Each folder expanded, and its `exclude` patterns rooted there.
+    #[serde(skip)]
+    rules: Vec<(PathBuf, Option<Gitignore>)>,
 }
 
-static CONFIG: LazyLock<RwLock<Arc<Config>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(load(&config_dir(), &home()))));
+/// `folders`, skipping (and reporting) entries that make no sense rather than failing the file.
+fn folders<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Folder>, D::Error> {
+    let entries = Vec::<toml::Value>::deserialize(d)?;
+    Ok(entries.iter().filter_map(Folder::read).collect())
+}
+
+static CONFIG: LazyLock<RwLock<Arc<Config>>> = LazyLock::new(|| RwLock::new(Arc::new(initial())));
+
+#[cfg(not(test))]
+fn initial() -> Config {
+    load(&config_dir(), &home())
+}
+
+/// Tests index their temp dirs, and never read or write the real file.
+#[cfg(test)]
+fn initial() -> Config {
+    let folder = Folder::new(std::env::temp_dir().display().to_string());
+    finish(
+        Config {
+            folders: vec![folder],
+            ..Default::default()
+        },
+        &home(),
+    )
+}
 
 pub fn get() -> Arc<Config> {
     CONFIG.read().unwrap().clone()
@@ -274,7 +301,19 @@ impl Config {
 
     /// Every folder listed, there or not, with `~/` expanded.
     pub fn listed(&self) -> Vec<PathBuf> {
-        self.folders.iter().map(|f| self.expand(f)).collect()
+        self.folders.iter().map(|f| self.expand(&f.path)).collect()
+    }
+
+    /// The config a draft would make, without touching the disk, so unapplied edits can be
+    /// previewed.
+    pub fn from_settings(s: &Settings) -> Config {
+        let draft = Config {
+            folders: s.folders.clone(),
+            exclude: s.exclude.clone(),
+            unskip: s.unskip.clone(),
+            ..Default::default()
+        };
+        finish(draft, &home())
     }
 
     /// The battery settings; the defaults for values that make no sense together or alone.
@@ -446,7 +485,7 @@ impl Config {
 /// user dirs. A broken file is reported and left alone; the defaults apply until it's fixed.
 fn load(dir: &Path, home: &Path) -> Config {
     let file = dir.join("config.toml");
-    let mut cfg = match std::fs::read_to_string(&file) {
+    let cfg = match std::fs::read_to_string(&file) {
         Ok(text) => from_text(&text).unwrap_or_else(|e| {
             // A typo in a block (`effort = off`) mustn't cost the folders above it.
             let above = text
@@ -459,7 +498,7 @@ fn load(dir: &Path, home: &Path) -> Config {
             };
             eprintln!("where-gemma: {}: {e}; {instead}", file.display());
             above.unwrap_or_else(|| Config {
-                folders: default_folders(home),
+                folders: default_folders(home).into_iter().map(Folder::new).collect(),
                 ..Default::default()
             })
         }),
@@ -474,7 +513,7 @@ fn load(dir: &Path, home: &Path) -> Config {
                 })
                 .unwrap_or_else(|_| default_folders(home));
             let cfg = Config {
-                folders,
+                folders: folders.into_iter().map(Folder::new).collect(),
                 ..Default::default()
             };
             if let Err(e) = save(&cfg, &file) {
@@ -483,15 +522,29 @@ fn load(dir: &Path, home: &Path) -> Config {
             cfg
         }
     };
+    finish(cfg, home)
+}
+
+/// `cfg` with `~/` meaning `home` and its patterns compiled.
+fn finish(mut cfg: Config, home: &Path) -> Config {
     cfg.home = home.to_path_buf();
-    // Rooted at `/` so a leading-slash pattern is an absolute path and a bare name matches anywhere.
-    let mut b = GitignoreBuilder::new("/");
-    for pat in &cfg.exclude {
-        if let Err(e) = b.add_line(None, pat) {
-            eprintln!("where-gemma: bad exclude pattern {pat:?}: {e}");
+    let matcher = |root: &Path, patterns: &[String]| {
+        let mut b = GitignoreBuilder::new(root);
+        for pat in patterns {
+            if let Err(e) = b.add_line(None, pat) {
+                eprintln!("where-gemma: bad exclude pattern {pat:?}: {e}");
+            }
         }
-    }
-    cfg.matcher = b.build().ok();
+        b.build().ok()
+    };
+    // Rooted at `/` so a leading-slash pattern is an absolute path and a bare name matches anywhere.
+    cfg.matcher = matcher(Path::new("/"), &cfg.exclude);
+    cfg.rules = (cfg.listed().into_iter().zip(&cfg.folders))
+        .map(|(root, f)| {
+            let m = matcher(&root, &f.exclude);
+            (root, m)
+        })
+        .collect();
     cfg
 }
 
@@ -519,7 +572,9 @@ fn from_text(text: &str) -> Result<Config, toml::de::Error> {
     table.try_into()
 }
 
-fn read_search_engine(block: &toml::Value) -> anyhow::Result<where_gemma_builtins::SearchEngineConfig> {
+fn read_search_engine(
+    block: &toml::Value,
+) -> anyhow::Result<where_gemma_builtins::SearchEngineConfig> {
     let str_field = |key| -> anyhow::Result<String> {
         block
             .get(key)
@@ -569,7 +624,15 @@ fn read_search_engine(block: &toml::Value) -> anyhow::Result<where_gemma_builtin
 fn save(cfg: &Config, file: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))?;
     let tmp = file.with_extension("toml.tmp");
-    std::fs::write(&tmp, format!("{HEADER}\n{}", toml::to_string(cfg)?))?;
+    let mut doc = toml_edit::DocumentMut::new();
+    doc["folders"] = toml_edit::value(
+        cfg.folders
+            .iter()
+            .map(Folder::value)
+            .collect::<toml_edit::Array>(),
+    );
+    doc["exclude"] = toml_edit::value(cfg.exclude.iter().collect::<toml_edit::Array>());
+    std::fs::write(&tmp, format!("{HEADER}\n{doc}"))?;
     std::fs::rename(tmp, file)?;
     Ok(())
 }
@@ -656,8 +719,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("folders"), "# comment\n~/Notes\n\n/srv/docs\n").unwrap();
 
+        let paths = |cfg: &Config| {
+            cfg.folders
+                .iter()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>()
+        };
         let cfg = load(&dir, home);
-        assert_eq!(cfg.folders, ["~/Notes", "/srv/docs"]);
+        assert_eq!(paths(&cfg), ["~/Notes", "/srv/docs"]);
         assert_eq!(cfg.expand("~/Notes"), Path::new("/home/u/Notes"));
 
         // The second start reads the written file, plus hand edits.
@@ -670,7 +739,7 @@ mod tests {
         )
         .unwrap();
         let cfg = load(&dir, home);
-        assert_eq!(cfg.folders, ["~/Notes", "/srv/docs"]);
+        assert_eq!(paths(&cfg), ["~/Notes", "/srv/docs"]);
         assert_eq!(cfg.model.as_deref(), Some("~/m.gguf"));
         assert!(cfg.excluded(Path::new("/home/u/Notes/app/node_modules/x.js"), false));
         assert!(cfg.excluded(Path::new("/home/u/Notes/disk.iso"), false));
