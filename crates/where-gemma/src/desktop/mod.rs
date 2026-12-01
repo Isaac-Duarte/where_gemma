@@ -10,6 +10,7 @@ pub mod outputs;
 pub mod shortcut;
 pub mod tray;
 pub mod upower;
+pub mod windows;
 
 fn env_set(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())

@@ -27,6 +27,7 @@ impl Launcher {
             "puzzle" => Some(IconName::Puzzle),
             "bookmark" => Some(IconName::Bookmark),
             "globe" => Some(IconName::Globe),
+            "app-window" => Some(IconName::AppWindow),
             _ => None,
         };
         if let Some(name) = bundled {

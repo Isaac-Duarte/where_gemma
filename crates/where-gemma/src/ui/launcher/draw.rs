@@ -40,6 +40,7 @@ impl Launcher {
                 Chip::Only(Scope::Programs) => "Programs".to_string(),
                 Chip::Only(Scope::Clipboard) => "Clipboard".to_string(),
                 Chip::Only(Scope::Recent) => "Recent".to_string(),
+                Chip::Only(Scope::Windows) => "Windows".to_string(),
                 Chip::Only(Scope::Files) => "Files".to_string(),
                 Chip::Plugin { name, .. } => name.clone(),
                 Chip::Similar(path) => format!("Similar to {}", file_name(path)),
@@ -284,7 +285,8 @@ impl Launcher {
             Some(Chip::Only(Scope::Video)) => "Meaning · video",
             // Programs, clipboard, and plugin scopes list no files, so this is never drawn there.
             Some(
-                Chip::Only(Scope::Files | Scope::Programs | Scope::Clipboard) | Chip::Plugin { .. },
+                Chip::Only(Scope::Files | Scope::Programs | Scope::Clipboard | Scope::Windows)
+                | Chip::Plugin { .. },
             )
             | None => "Meaning",
         }
@@ -511,6 +513,7 @@ impl Launcher {
         let line = match () {
             _ if self.recent() => "No recent file matches".to_string(),
             _ if programs => "No program has that name".to_string(),
+            _ if self.windows() => "No open window has that title".to_string(),
             _ if clipboard => {
                 if self.query.trim().is_empty() {
                     "Copy text or a screenshot to save it in clipboard history".to_string()
@@ -560,18 +563,21 @@ impl Launcher {
                     this.clear(cx);
                     this.search(cx);
                 }));
-            let folders =
-                (!programs && !clipboard && plugin_name.is_none() && unread == 0 && !held).then(
-                    || {
-                        Button::new("check-folders")
-                            .outline()
-                            .label("Check folders…")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                close(window, cx);
-                                settings_window::show(this.core.clone(), cx);
-                            }))
-                    },
-                );
+            let folders = (!programs
+                && !clipboard
+                && !self.windows()
+                && plugin_name.is_none()
+                && unread == 0
+                && !held)
+                .then(|| {
+                    Button::new("check-folders")
+                        .outline()
+                        .label("Check folders…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            close(window, cx);
+                            settings_window::show(this.core.clone(), cx);
+                        }))
+                });
             ctas = Some(h_flex().gap_2().child(switch).children(folders));
         }
         v_flex()

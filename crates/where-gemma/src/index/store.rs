@@ -129,11 +129,13 @@ pub enum Scope {
     Clipboard,
     /// Files lately opened or modified, newest first.
     Recent,
+    /// Open windows, from KWin: no files.
+    Windows,
 }
 
 impl Scope {
     /// The scopes a query can name.
-    const NAMED: [Self; 7] = [
+    const NAMED: [Self; 8] = [
         Self::Code,
         Self::Images,
         Self::Audio,
@@ -141,6 +143,7 @@ impl Scope {
         Self::Programs,
         Self::Clipboard,
         Self::Recent,
+        Self::Windows,
     ];
 
     /// Its name in the config's `triggers`; empty for every file.
@@ -154,6 +157,7 @@ impl Scope {
             Self::Programs => "programs",
             Self::Clipboard => "clipboard",
             Self::Recent => "recent",
+            Self::Windows => "windows",
         }
     }
 
@@ -2187,6 +2191,7 @@ mod tests {
             (Scope::Video, "video videos v"),
             (Scope::Programs, "programs program apps app p"),
             (Scope::Clipboard, "clipboard clip cb"),
+            (Scope::Windows, "windows window win"),
         ] {
             for word in words.split(' ') {
                 let typed = format!(":{word} dog");

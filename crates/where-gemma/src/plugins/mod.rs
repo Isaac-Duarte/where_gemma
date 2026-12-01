@@ -418,7 +418,7 @@ impl Registry {
     }
 }
 
-fn hit(plugin_id: &str, plugin_name: &str, item: Item) -> PluginHit {
+pub(crate) fn hit(plugin_id: &str, plugin_name: &str, item: Item) -> PluginHit {
     PluginHit {
         plugin_id: plugin_id.to_string(),
         plugin_name: plugin_name.to_string(),

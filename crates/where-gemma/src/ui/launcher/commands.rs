@@ -70,7 +70,7 @@ pub(super) enum Act {
 
 /// How each command of `config::triggers::COMMANDS` looks: icon, title and a line on what it
 /// does.
-pub(crate) const LOOKS: [(&str, IconName, &str, &str); 14] = [
+pub(crate) const LOOKS: [(&str, IconName, &str, &str); 15] = [
     (
         "code",
         IconName::FileCode,
@@ -112,6 +112,12 @@ pub(crate) const LOOKS: [(&str, IconName, &str, &str); 14] = [
         IconName::Clock,
         "Recent files",
         "Lately opened or modified files",
+    ),
+    (
+        "windows",
+        IconName::AppWindow,
+        "Windows",
+        "Switch to an open window",
     ),
     (
         "settings",
@@ -270,7 +276,8 @@ pub(super) fn match_palette(
         && !rest.contains(char::is_whitespace)
     {
         let q = rest.to_lowercase();
-        let filters_first = matches!(scope, Some(Chip::Only(s)) if *s != Scope::Programs);
+        let filters_first =
+            matches!(scope, Some(Chip::Only(s)) if !matches!(s, Scope::Programs | Scope::Windows));
         let all = catalog(plugins, filters_first, effort);
         let commands = filter_commands(all, &q, false, filters_first);
         return Some(PaletteState {
@@ -282,7 +289,7 @@ pub(super) fn match_palette(
 
     let allow_trailing = match scope {
         None => true,
-        Some(Chip::Only(s)) => *s != Scope::Programs,
+        Some(Chip::Only(s)) => !matches!(s, Scope::Programs | Scope::Windows),
         Some(Chip::Plugin { .. } | Chip::Similar(_) | Chip::SimilarImage { .. }) => false,
     };
     if !allow_trailing {
@@ -766,6 +773,14 @@ fn catalog(plugins: &[PluginInfo], filters_first: bool, effort: Option<Effort>) 
                 ("", "Everything, newest first"),
                 ("ext:pdf", "Recent PDFs"),
                 ("invoice", "Recent files saying invoice"),
+            ],
+        ),
+        scope(
+            Scope::Windows,
+            "Lists open windows by title, from KWin, and switches to the one you pick.",
+            &[
+                ("", "Every open window"),
+                ("firefox", "Windows titled firefox"),
             ],
         ),
     ];

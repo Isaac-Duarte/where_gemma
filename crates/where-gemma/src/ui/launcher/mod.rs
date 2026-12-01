@@ -15,6 +15,7 @@ use crate::app::Core;
 use crate::clipboard::{ClipHit, ClipKind};
 use crate::config::{self, Settings};
 use crate::desktop::apps::{self, App as Program, Kind};
+use crate::desktop::windows;
 use crate::history;
 use crate::index::filter;
 use crate::index::store::{FilterFacets, Hit, Scope};
@@ -708,6 +709,10 @@ impl Launcher {
         self.scope == Some(Chip::Only(Scope::Recent))
     }
 
+    fn windows(&self) -> bool {
+        self.scope == Some(Chip::Only(Scope::Windows))
+    }
+
     /// Has an on-demand plugin read what changed, off the UI thread, then asks it again.
     fn load_plugin(&mut self, id: String, cx: &mut Context<Self>) {
         let registry = self.core.plugins.clone();
@@ -1023,6 +1028,10 @@ impl Launcher {
                 let core = self.core.clone();
                 let exec = cx.background_executor().clone();
                 self.launch_in_bg(window, cx, move || {
+                    if plugin_id == windows::ID {
+                        windows::activate(&item_id)?;
+                        return Ok(None);
+                    }
                     let res = core.plugins.activate(&plugin_id, &item_id, secondary);
                     schedule_reap(&core.plugins, &exec);
                     match res? {
@@ -1661,6 +1670,7 @@ impl Launcher {
                 && !self.programs()
                 && !self.clipboard()
                 && !self.recent()
+                && !self.windows()
                 && !self.plugin_scoped()
                 && self.rows() == 0
                 && !self.searching()
@@ -1717,6 +1727,7 @@ impl Launcher {
             Some(Chip::Only(Scope::Programs)) => "Type a program's name".to_string(),
             Some(Chip::Only(Scope::Clipboard)) => "Search copied text & images".to_string(),
             Some(Chip::Only(Scope::Recent)) => "Filter recent files".to_string(),
+            Some(Chip::Only(Scope::Windows)) => "Type a window's title".to_string(),
             Some(Chip::Plugin { name, .. }) => format!("Search {name}"),
             _ if !self.core.model_missing => {
                 "Search files, apps, settings, or type / for commands".to_string()

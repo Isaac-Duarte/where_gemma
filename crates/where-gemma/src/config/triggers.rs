@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 /// Every command whose triggers can be changed: its name in `triggers`, and its built-in
 /// triggers, the one shown first.
-pub const COMMANDS: [(&str, &[&str]); 14] = [
+pub const COMMANDS: [(&str, &[&str]); 15] = [
     ("code", &[":code", ":c"]),
     ("images", &[":images", ":image", ":i"]),
     ("audio", &[":audio", ":a"]),
@@ -15,6 +15,8 @@ pub const COMMANDS: [(&str, &[&str]); 14] = [
     ),
     ("clipboard", &[":cb", ":clip", ":clipboard"]),
     ("recent", &[":recent"]),
+    // Not `:w`: that is Wikipedia's.
+    ("windows", &[":windows", ":window", ":win"]),
     ("settings", &[":settings", ":prefs", ":config"]),
     ("pause", &[":pause"]),
     ("resume", &[":resume"]),

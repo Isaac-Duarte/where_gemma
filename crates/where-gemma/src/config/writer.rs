@@ -575,11 +575,11 @@ mod tests {
         let at = |new: &Settings| check(&none, new).err().map(|(field, _)| field);
         let mut bad = none.clone();
         bad.triggers.insert("pause".into(), vec![":p".into()]);
-        assert_eq!(at(&bad), Some(Field::Trigger(8)));
+        assert_eq!(at(&bad), Some(Field::Trigger(9)));
         bad.triggers.insert("pause".into(), Vec::new());
-        assert_eq!(at(&bad), Some(Field::Trigger(8)));
+        assert_eq!(at(&bad), Some(Field::Trigger(9)));
         bad.triggers.insert("pause".into(), vec![":g".into()]);
-        assert_eq!(at(&bad), Some(Field::Trigger(8)), "google's prefix");
+        assert_eq!(at(&bad), Some(Field::Trigger(9)), "google's prefix");
         assert_eq!(at(&added), None);
     }
 

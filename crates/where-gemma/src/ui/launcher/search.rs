@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use gpui_kit::*;
 
+use super::catalog::Catalog;
 use super::{Chip, Launcher, Step, commands};
 use crate::app::Core;
 use crate::clipboard::ClipHit;
+use crate::desktop::windows;
 use crate::index::embed::{self, Unavailable};
 use crate::index::store::{Hit, Quick, Scope};
 
@@ -232,15 +234,19 @@ impl Launcher {
             Some(Chip::Plugin { id, .. }) => Some(id.clone()),
             _ => None,
         };
-        // With nothing typed, only the programs, clipboard, recent and plugin scopes have something
-        // to list.
+        // With nothing typed, only the programs, clipboard, recent, windows and plugin scopes have
+        // something to list.
         if query.is_empty()
             && !self.programs()
             && !self.clipboard()
             && !self.recent()
+            && !self.windows()
             && plugin_scope.is_none()
         {
             return self.clear(cx);
+        }
+        if self.windows() {
+            return self.list_windows(query, cx);
         }
         self.list_plugins_sync(&query);
         if (self.scope.is_none() || plugin_scope.is_some()) && self.core.plugins.has_external() {
@@ -520,6 +526,48 @@ impl Launcher {
         }
         self.search(cx);
         cx.notify();
+    }
+
+    /// Asks KWin for the open windows titled like `query`, off the UI thread, and lists them as
+    /// plugin rows.
+    fn list_windows(&mut self, query: String, cx: &mut Context<Self>) {
+        // No model answer is coming to finish a step back.
+        self.wanted = None;
+        self.plugin_gen += 1;
+        let pgen = self.plugin_gen;
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { windows::find(&query) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.plugin_gen != pgen || !this.windows() {
+                    return;
+                }
+                (this.builtin_hits, this.trouble) = match found {
+                    Ok(mut rows) => {
+                        let catalog = cx.try_global::<Catalog>();
+                        for row in &mut rows {
+                            if catalog.and_then(|c| c.icon_image(&row.item.icon)).is_none() {
+                                row.item.icon = "app-window".into();
+                            }
+                        }
+                        (rows, None)
+                    }
+                    Err(e) => {
+                        let trouble = Trouble {
+                            headline: "Window switching needs KWin".into(),
+                            detail: format!("{e}"),
+                            waiting: false,
+                        };
+                        (Vec::new(), Some(trouble))
+                    }
+                };
+                this.sync_plugins();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {

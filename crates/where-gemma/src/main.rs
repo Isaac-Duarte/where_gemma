@@ -124,6 +124,12 @@ fn search(query: &str) -> Result<()> {
         }
         return Ok(());
     }
+    if let Some((Scope::Windows, words)) = Scope::split(query) {
+        for row in desktop::windows::find(words)? {
+            println!("{}\t{}", row.item.title, row.item.subtitle);
+        }
+        return Ok(());
+    }
     // Neither needs the model.
     if let Some((Scope::Recent, _)) = Scope::split(query) {
         let core = Core::open_any(&data_dir().join("index.db"))?;
