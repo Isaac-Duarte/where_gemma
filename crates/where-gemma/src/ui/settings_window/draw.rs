@@ -1500,6 +1500,7 @@ impl Render for View {
             .on_action(cx.listener(|this, _: &NextTab, _, cx| this.switch_tab(1, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, _, cx| this.switch_tab(TABS.len() - 1, cx)))
             .size_full()
+            .bg(p.surface)
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(p.ink)

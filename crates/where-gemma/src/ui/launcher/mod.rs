@@ -270,7 +270,8 @@ fn open(core: Arc<Core>, cx: &mut App) -> Option<(AnyWindowHandle, Entity<Launch
             cx,
         ))),
         titlebar: None,
-        window_background: WindowBackgroundAppearance::Transparent,
+        // KWin and ext-background-effect compositors blur behind the frame; others show it plain.
+        window_background: WindowBackgroundAppearance::Blurred,
         app_id: Some(crate::app::APP_ID.into()),
         is_resizable: false,
         ..Default::default()

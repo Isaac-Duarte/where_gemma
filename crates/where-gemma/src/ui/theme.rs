@@ -1,5 +1,5 @@
 //! The design system, in one place for the launcher, the tray menu and the settings window:
-//! solid surfaces, ink for selection and actions, one yellow marker for evidence, IBM Plex,
+//! solid surfaces (the launcher's frame is frosted glass), ink for selection and actions, one yellow marker for evidence, IBM Plex,
 //! and no motion.
 
 use std::borrow::Cow;
@@ -154,7 +154,8 @@ fn style(t: &mut Theme, p: Palette) {
     t.motion.duration_normal = Duration::ZERO;
     t.motion.duration_slow = Duration::ZERO;
 
-    t.background = p.surface;
+    // Root's fill: translucent so the launcher's compositor blur shows; settings paints over it.
+    t.background = p.surface.opacity(0.82);
     t.foreground = p.ink;
     t.border = p.line;
     t.window_border = p.edge;
