@@ -155,7 +155,7 @@ fn style(t: &mut Theme, p: Palette) {
     t.motion.duration_slow = Duration::ZERO;
 
     // Root's fill: translucent so the launcher's compositor blur shows; settings paints over it.
-    t.background = p.surface.opacity(0.82);
+    t.background = p.surface.opacity(0.7);
     t.foreground = p.ink;
     t.border = p.line;
     t.window_border = p.edge;
@@ -215,6 +215,8 @@ pub fn keycap(key: impl Into<SharedString>, p: Palette) -> Div {
         .border_1()
         .border_b_2()
         .border_color(p.line)
+        // Solid, so the key still stands out on the launcher's glass.
+        .bg(p.surface)
         .font_family(MONO)
         .font_weight(FontWeight::MEDIUM)
         .text_size(px(11.))
